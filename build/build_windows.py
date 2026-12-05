@@ -33,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def fail(message: str) -> None:
-    print(f"[ОШИБКА] {message}")
+    print(f"[ERROR] {message}")
     raise SystemExit(1)
 
 
@@ -221,48 +221,48 @@ def main() -> int:
 
     step = parse_step()
     if step:
-        print(f"[СТАРТ] {step} · KRAKEN {version}")
+        print(f"[START] {step} - KRAKEN {version}")
         run_step(step, version)
-        print(f"[ГОТОВО] {step}")
+        print(f"[DONE] {step}")
         return 0
 
     print("=" * 66)
-    print(f"  СБОРКА KRAKEN {version}")
+    print(f"  KRAKEN {version}")
     print("=" * 66)
 
     if DIST.exists():
         shutil.rmtree(DIST)
     APP.mkdir(parents=True)
 
-    print("\n[1/5] PyInstaller: KRAKEN.exe и KRAKENUpdater.exe")
+    print("\n[1/5] PyInstaller: KRAKEN.exe + KRAKENUpdater.exe")
     build_executables()
 
-    print("\n[2/5] Файлы программы (web, скрипты, документация)")
+    print("\n[2/5] Program files (web, scripts, docs)")
     copy_program_files()
 
-    print("\n[3/5] Портативный архив")
+    print("\n[3/5] Portable archive")
     portable = make_portable(version)
     print(f"  {portable}")
 
-    print("\n[4/5] Установщик Inno Setup")
+    print("\n[4/5] Inno Setup installer")
     installer = make_installer(version)
     print(f"  {installer}")
 
-    print("\n[5/5] Манифест update.json")
+    print("\n[5/5] Manifest update.json")
     manifest = make_manifest(version, installer, portable)
     print(f"  {manifest}")
 
     print()
     print("=" * 66)
-    print("  ГОТОВО")
+    print("  DONE")
     print("=" * 66)
     for item in sorted(DIST.iterdir()):
         if item.is_file():
             size = item.stat().st_size / 1048576
-            print(f"  {item.name:42s} {size:8.1f} МБ")
+            print(f"  {item.name:42s} {size:8.1f} MB")
     print()
-    print("  Дальше: создать релиз на GitHub и загрузить эти три файла.")
-    print("  GitHub Actions делает это сам при пуше тега v" + version)
+    print("  Next: create a GitHub release and upload these three files.")
+    print("  GitHub Actions does this on tag push: v" + version)
     return 0
 
 
