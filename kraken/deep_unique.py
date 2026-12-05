@@ -89,9 +89,10 @@ def ffmpeg_path() -> str:
         return found
     names = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg",)
     here = Path(__file__).resolve().parent
-    roots = [here, here.parent, here / "bin", here.parent / "bin",
-             here / "ffmpeg", here.parent / "ffmpeg",
-             Path("/home/user/bin")]
+    from .paths import PROG_DIR
+    roots = [here, here.parent, PROG_DIR, here / "bin", here.parent / "bin",
+             PROG_DIR / "bin", here / "ffmpeg", here.parent / "ffmpeg",
+             PROG_DIR / "ffmpeg", Path("/home/user/bin")]
     for root in roots:
         for name in names:
             cand = root / name

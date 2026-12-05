@@ -21,24 +21,36 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import checker, folder_picker, media, proxies, tls
+from . import __version__, checker, folder_picker, media, proxies, tls, updater
 from .engines import ENGINES, make_engine
+from .paths import DATA_DIR, PROG_DIR, ensure_dirs, migrate_legacy_data
 from .stats import StatsCollector
 from .store import Store
 from .telegram_bot import TelegramNotifier, TelegramPoller
 from .worker import Runner
 
-ROOT = Path(__file__).resolve().parent.parent
-(ROOT / "logs").mkdir(exist_ok=True)
+# Код и данные разделены: в сборке KRAKEN.exe программа лежит в папке
+# установки, а state.db/сессии/логи — в %LOCALAPPDATA%\KRAKEN. Обновление
+# заменяет только файлы программы (см. kraken/updater.py).
+ensure_dirs()
+try:
+    _moved = migrate_legacy_data()
+    if _moved:
+        logging.getLogger("kraken.api").warning(
+            "данные перенесены из папки программы: %s", ", ".join(_moved))
+except Exception:  # noqa: BLE001
+    pass
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     handlers=[logging.StreamHandler(),
-              logging.FileHandler(ROOT / "logs" / "kraken.log", encoding="utf-8")])
+              logging.FileHandler(DATA_DIR / "logs" / "kraken.log",
+                                  encoding="utf-8")])
 log = logging.getLogger("kraken.api")
 
-store = Store(ROOT / "state.db")
-collector = StatsCollector(store, ROOT / "sessions")
+store = Store(DATA_DIR / "state.db")
+collector = StatsCollector(store, DATA_DIR / "sessions")
 
 
 def _notifier() -> TelegramNotifier:
@@ -48,7 +60,7 @@ def _notifier() -> TelegramNotifier:
 
 
 notifier = _notifier()
-runner = Runner(store, ROOT, notifier)
+runner = Runner(store, DATA_DIR, notifier)
 poller = TelegramPoller(notifier, store, collector, runner)
 
 # Воркер НЕ стартует сам: при запуске программа должна стоять и ждать,
@@ -65,8 +77,8 @@ if str(store.setting("autostart", "0")) == "1":
 else:
     log.info("⏸ воркер на паузе — нажми «▶ Запустить» в программе")
 
-app = FastAPI(title="KRAKEN", version="2.0.0")
-UPLOAD_DIR = ROOT / "creatives"
+app = FastAPI(title="KRAKEN", version=__version__)
+UPLOAD_DIR = DATA_DIR / "creatives"
 UPLOAD_DIR.mkdir(exist_ok=True)
 
 
@@ -180,7 +192,7 @@ class CreateProfile(BaseModel):
 
 @app.get("/")
 def index():
-    return FileResponse(ROOT / "web" / "index.html")
+    return FileResponse(PROG_DIR / "web" / "index.html")
 
 
 def _queue_wait() -> dict:
@@ -214,7 +226,9 @@ def _queue_wait() -> dict:
 @app.get("/api/state")
 def state():
     return {
-        "app": "KRAKEN", "version": "2.0.0",
+        "app": "KRAKEN", "version": __version__,
+        # обновление: кеш последней проверки (при старте — фоновую)
+        "update": updater.cached_status(),
         "running": store.sbool("running"),
         "busy": runner.busy_count,
         "busy_accounts": runner.busy_accounts,
@@ -712,7 +726,7 @@ def _sync_test_account(aid: int, engine: str = ""):
     if not acc:
         raise HTTPException(404, "нет аккаунта")
     kind = engine or acc.get("engine") or "api"
-    eng = make_engine(kind, acc, ROOT / "sessions", acc.get("proxy_dsn"),
+    eng = make_engine(kind, acc, DATA_DIR / "sessions", acc.get("proxy_dsn"),
                       store.settings())
     try:
         eng.login()
@@ -890,7 +904,7 @@ def uniquify_one(cid: int):
     if not c:
         raise HTTPException(404, "нет креатива")
     out, status = uniqueizer.process(
-        Path(c["path"]), ROOT / "work", enabled=True, mode="command",
+        Path(c["path"]), DATA_DIR / "work", enabled=True, mode="command",
         command=store.setting("uniqueizer_cmd", ""),
         timeout=store.sint("uniqueizer_timeout", 900))
     store.update_creative(cid, uniq_path=str(out), uniq_status=status)
@@ -2262,7 +2276,7 @@ def checker_export(kind: str):
             lines.append(r.raw)
     content = "\n".join(lines)
 
-    out_dir = ROOT / "storage"
+    out_dir = DATA_DIR / "storage"
     out_dir.mkdir(parents=True, exist_ok=True)
     fname = f"checker_{kind}_{int(time.time())}.txt"
     path = out_dir / fname
@@ -2520,6 +2534,20 @@ def _sync_telegram_test():
 def on_startup():
     if store.sbool("telegram_enabled"):
         poller.start()
+    # Проверка обновлений при запуске: в фоне, с таймаутом, падать не должна.
+    # Кеш попадает в /api/state, интерфейс рисует плашку «Доступна версия …».
+    if str(store.setting("update_auto_check", "1")) in ("1", "true", "True",
+                                                        "on", "yes"):
+        def _check_updates():
+            try:
+                info = updater.background_check()
+                if info.get("available"):
+                    log.info("доступно обновление KRAKEN %s (текущая %s) — %s",
+                             info.get("latest"), info.get("current"),
+                             updater.RELEASES_PAGE)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("проверка обновлений при старте: %s", exc)
+        threading.Thread(target=_check_updates, daemon=True).start()
     # порт может быть не 8000, если тот был занят — показываем настоящий
     port = 8000
     try:
@@ -2532,7 +2560,7 @@ def on_startup():
     log.info("🐙 KRAKEN готов: http://localhost:%s", port)
 
 
-app.mount("/static", StaticFiles(directory=ROOT / "web"), name="static")
+app.mount("/static", StaticFiles(directory=PROG_DIR / "web"), name="static")
 
 
 # ---------------- пачка ----------------
@@ -3038,7 +3066,7 @@ async def import_uploaded(files: list[UploadFile] = File(...),
                           paths: str = Form("")):
     """Файлы, выбранные через окно браузера, кладём в папку креативов."""
     dest_root = Path(store.setting("creatives_folder", "") or
-                     Path(__file__).resolve().parent.parent / "creatives")
+                     DATA_DIR / "creatives")
     dest_root.mkdir(parents=True, exist_ok=True)
     names = [n for n in paths.split("|") if n]
     added, skipped = [], []
@@ -3092,7 +3120,7 @@ def set_cookies(aid: int, body: CookiesIn):
         raise HTTPException(400, info["message"])
     store.update_account(aid, cookies=body.cookies)
     # старая сессия может конфликтовать с новыми куками
-    sess = ROOT / "sessions" / store.account(aid)["name"] / "session.json"
+    sess = DATA_DIR / "sessions" / store.account(aid)["name"] / "session.json"
     sess.unlink(missing_ok=True)
     return {"ok": True, **info}
 
@@ -3246,7 +3274,7 @@ def _repair_mojibake(text: str) -> str:
 
 
 def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
-    eng = make_engine(acc.get("engine", "api"), acc, ROOT / "sessions",
+    eng = make_engine(acc.get("engine", "api"), acc, DATA_DIR / "sessions",
                       proxy_dsn, _check_settings())
     # без колбэка шаги движка (TLS, устройство, прокси) в лог не попадают
     eng.on_step = lambda msg, stage="", level="info": store.step(
@@ -3401,7 +3429,7 @@ def _sync_check_all_accounts(body: AccCheckIn | None = None):
         for i, acc in enumerate(store.accounts(only_enabled=True)):
             # прокси по кругу: аккаунт никогда не выходит с IP машины
             px = proxies_dsn[i % len(proxies_dsn)] if proxies_dsn else ""
-            eng = make_engine(acc.get("engine", "api"), acc, ROOT / "sessions",
+            eng = make_engine(acc.get("engine", "api"), acc, DATA_DIR / "sessions",
                               px, _check_settings())
             try:
                 eng.login()
@@ -3460,7 +3488,7 @@ def _sync_check_all_accounts(body: AccCheckIn | None = None):
 
 # ---------------- пресеты ----------------
 
-PRESET_ROOT = ROOT / "storage" / "presets"
+PRESET_ROOT = DATA_DIR / "storage" / "presets"
 PRESET_ROOT.mkdir(parents=True, exist_ok=True)
 
 
@@ -3999,7 +4027,7 @@ async def preset_preview(body: PreviewIn):
     if not pres:
         raise HTTPException(404, "нет пресета для образца")
 
-    out_dir = ROOT / "data"
+    out_dir = DATA_DIR / "data"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if body.kind == "photo":
@@ -5125,7 +5153,7 @@ def browser_login_start(aid: int, body: BrowserLoginIn | None = None):
     if st.get("state") == "running":
         raise HTTPException(400, "окно уже открыто — закончи вход или отмени")
 
-    profile = (ROOT / "sessions" / acc["name"] / "browser") if body.keep_profile else None
+    profile = (DATA_DIR / "sessions" / acc["name"] / "browser") if body.keep_profile else None
 
     def worker_thread():
         try:
@@ -5139,7 +5167,7 @@ def browser_login_start(aid: int, body: BrowserLoginIn | None = None):
             store.update_account(aid, cookies=json.dumps(res["cookies"]),
                                  auth_mode="auto")
             # старая сессия может конфликтовать с новыми куками
-            sf = ROOT / "sessions" / acc["name"] / "session.json"
+            sf = DATA_DIR / "sessions" / acc["name"] / "session.json"
             if sf.exists():
                 try:
                     sf.unlink()
@@ -5176,3 +5204,32 @@ def browser_login_cancel(aid: int):
     from . import browser_login as bl
     bl.cancel(aid)
     return {"ok": True}
+
+
+# ================= ОБНОВЛЕНИЕ ИЗ GITHUB =================
+
+@app.get("/api/update/check")
+def update_check():
+    """Проверить новую версию на GitHub (быстро, с таймаутом)."""
+    return updater.check(force=True)
+
+
+@app.get("/api/update/status")
+def update_status():
+    """Прогресс фонового обновления: idle/checking/downloading/…."""
+    return updater.job_status()
+
+
+@app.post("/api/update/apply")
+def update_apply():
+    """
+    Скачать и установить обновление.
+
+    Обновление завершает процесс и перезапускает программу: helper ждёт выхода
+    и подменяет файлы. Поэтому во время залива обновляться нельзя — иначе
+    оборвём публикацию на середине.
+    """
+    if runner.busy_count:
+        raise HTTPException(status_code=409,
+                            detail="Остановите залив перед обновлением")
+    return updater.begin_update()

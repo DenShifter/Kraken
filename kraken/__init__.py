@@ -1,6 +1,5 @@
 """KRAKEN — автозалив Reels через приватный API."""
 from .store import Store
+from .version import __codename__, __version__
 
-__all__ = ["Store"]
-__version__ = "2.0.0"
-__codename__ = "KRAKEN"
+__all__ = ["Store", "__version__", "__codename__"]

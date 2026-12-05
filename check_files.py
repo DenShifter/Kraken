@@ -43,6 +43,9 @@ REQUIRED: list[str] = [
     "kraken/engines/api_engine.py",
     "kraken/scenarios.py",
     "kraken/photos.py",
+    "kraken/paths.py",
+    "kraken/version.py",
+    "kraken/updater.py",
     "web/index.html",
 ]
 

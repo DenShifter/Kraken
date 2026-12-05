@@ -1,4 +1,4 @@
-﻿"""
+"""
 kraken/tls.py — ЕДИНСТВЕННЫЙ сетевой транспорт KRAKEN.
 
 Только `curl_cffi` + HTTP/2 + отпечаток Safari iOS. Никакого Python

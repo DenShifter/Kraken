@@ -830,6 +830,8 @@ hr.sep{border:none;border-top:1px solid var(--border);margin:16px 0}
     <div class="stat"><b id="s-views">0</b><span>просмотры</span></div>
   </div>
   <div class="spacer"></div>
+  <button id="update-badge" class="badge b-warn" style="display:none;cursor:pointer"
+          onclick="updOpen()" title="Доступно обновление — нажми, чтобы открыть">⬆ Обновление</button>
   <span id="run-badge" class="badge b-mute"><span class="dot"></span>Остановлен</span>
   <button id="btn-run" class="primary" onclick="toggleRun()">Запустить</button>
 </header>
@@ -1761,6 +1763,28 @@ user:pass@9.9.9.9:3128
          onclick="toast('Файл базы скачивается', 'info')">Скачать бэкап базы (state.db)</a>
       <span class="sub" id="backup-hint">Снимок делается на лету — программу останавливать не нужно</span>
     </div>
+  </div>
+
+  <div class="card">
+    <h3>Обновление <span class="hint">GitHub Releases</span></h3>
+    <div class="note">
+      Текущая версия: <b id="upd-current">—</b>.
+      Обновление заменяет только файлы программы: <b>state.db</b>, сессии,
+      логи и ваши пресеты остаются на месте. Во время залива обновляться
+      нельзя — программа перезапускается.
+    </div>
+    <div class="row" style="margin-top:12px;align-items:center">
+      <button class="sm" onclick="updCheck()">Проверить обновления</button>
+      <button class="primary" id="upd-install-btn" style="display:none" onclick="updApply()">Установить</button>
+      <span class="muted" id="upd-status" style="font-size:12px"></span>
+    </div>
+    <div id="upd-progress" style="display:none;margin-top:10px">
+      <div class="muted" id="upd-progress-text" style="font-size:12px"></div>
+      <div style="height:6px;border-radius:4px;background:rgba(255,255,255,.08);overflow:hidden;margin-top:4px">
+        <div id="upd-progress-fill" style="height:100%;width:0;background:var(--info,#59c2ff)"></div>
+      </div>
+    </div>
+    <label class="check" style="margin-top:12px"><input type="checkbox" id="set-update_auto_check"><span>Проверять обновления при запуске</span></label>
   </div>
 
   <div class="card">
@@ -5788,6 +5812,7 @@ async function refresh(){
     }
     if (typeof tkFillConfigs === 'function') tkFillConfigs();
     {const fw=$('ffmpeg-warn');if(fw)fw.style.display=S.ffmpeg?'none':'block';}
+    updRender();
   }catch(e){console.error(e);}
 }
 /* ==================== АККАУНТЫ: СПИСКИ ==================== */
@@ -6663,7 +6688,8 @@ function fillSettings(){
   ['delete_after_upload','uniqueizer_enabled','api_verify_upload','api_warmup_session',
    'share_to_feed','rotate_proxy_on_start','normalize','caption_spintax',
    'totp_clock_check','verbose_steps',
-   'autostart','auto_stats','log_http','proxy9_auto_replace'].forEach(k=>{
+   'autostart','auto_stats','log_http','proxy9_auto_replace',
+   'update_auto_check'].forEach(k=>{
       const el=$('set-'+k); if(el)el.checked=(s[k]??'1')==='1';});
   // команда уникализатора (на вкладке Креативы)
   {const uc=$('u-cmd');if(uc&&document.activeElement!==uc)uc.value=s.uniqueizer_cmd||'';}
@@ -7270,11 +7296,123 @@ async function saveSettings(){
   ['delete_after_upload','uniqueizer_enabled','api_verify_upload','api_warmup_session',
    'share_to_feed','rotate_proxy_on_start','normalize','caption_spintax',
    'totp_clock_check','verbose_steps',
-   'autostart','auto_stats','log_http','proxy9_auto_replace'
+   'autostart','auto_stats','log_http','proxy9_auto_replace',
+   'update_auto_check'
   ].forEach(k=>{const el=$('set-'+k);if(el)v[k]=el.checked?'1':'0';});
   await api('/api/settings','POST',{values:v});
   toast('✅ Настройки сохранены');
   refresh();
+}
+
+/* ================= ОБНОВЛЕНИЕ ИЗ GITHUB ================= */
+/* Плашка в шапке и карточка в настройках читают один и тот же S.update,
+   который приходит в /api/state (туда попадает результат фоновой проверки
+   при запуске). Кнопка «Проверить» дёргает /api/update/check вручную. */
+function updRender(info){
+  info = info || (S && S.update) || {};
+  const badge = $('update-badge');
+  const btn = $('upd-install-btn');
+  const status = $('upd-status');
+  const cur = $('upd-current');
+  if (cur) cur.textContent = info.current || (S && S.version) || '—';
+  const avail = !!(info && info.available && info.latest);
+  if (badge){
+    badge.style.display = avail ? '' : 'none';
+    badge.textContent = avail ? `⬆ Обновление ${info.latest}` : '';
+  }
+  if (btn) btn.style.display = avail ? '' : 'none';
+  if (status){
+    if (avail){
+      status.innerHTML = `Доступна версия <b>${esc(info.latest)}</b>` +
+        (info.notes ? `<br><span class="muted" style="font-size:11px">${esc(info.notes)}</span>` : '');
+    } else if (info && info.error){
+      status.innerHTML = '<span style="color:#ff6b6b">Не удалось проверить: ' +
+        esc(info.error) + '</span>';
+    } else if (info && info.ok){
+      status.textContent = 'Обновлений нет';
+    } else {
+      status.textContent = '';
+    }
+  }
+  const cb = $('set-update_auto_check');
+  if (cb && S && S.settings) cb.checked = (S.settings.update_auto_check ?? '1') === '1';
+}
+
+async function updCheck(){
+  const status = $('upd-status');
+  if (status) status.textContent = '⏳ проверяю…';
+  try{
+    const r = await api('/api/update/check');
+    S.update = r;
+    updRender(r);
+    if (r.available) showToast(`Доступно обновление ${r.latest}`, 'success', 6000);
+    else if (!r.ok) showToast('Проверка не удалась: ' + (r.error || ''), 'warn', 6000);
+  }catch(e){
+    if (status) status.textContent = '❌ ' + e.message;
+  }
+}
+
+async function updApply(){
+  const info = (S && S.update) || {};
+  if (!info.available){ await updCheck(); return; }
+  const ok = await askConfirm(
+    'Установить обновление ' + info.latest + '?',
+    'Программа закроется и перезапустится. Убедись, что залив остановлен. ' +
+    (info.notes ? 'Что нового: ' + info.notes : ''),
+    {confirmText: 'Установить', danger: false, cancelText: 'Отмена'});
+  if (ok !== true) return;
+  try{
+    await api('/api/update/apply', 'POST');
+    updPoll();
+  }catch(e){
+    showToast('Не удалось начать обновление: ' + e.message, 'error', 8000);
+  }
+}
+
+let UPD_POLL = null;
+function updStateText(st){
+  const mb = n => (n ? (n / 1048576).toFixed(1) + ' МБ' : '');
+  switch(st.state){
+    case 'checking': return '⏳ проверяю GitHub…';
+    case 'downloading': return `⬇ скачиваю ${mb(st.downloaded)} из ${mb(st.total)}…`;
+    case 'applying': return '🔧 устанавливаю файлы…';
+    case 'restarting': return '🔄 перезапуск…';
+    case 'downloaded': return '✅ архив скачан';
+    case 'up-to-date': return 'Обновлений нет';
+    case 'error': return '❌ ' + (st.error || 'ошибка');
+    default: return '';
+  }
+}
+
+function updPoll(){
+  if (UPD_POLL) clearInterval(UPD_POLL);
+  const box = $('upd-progress');
+  if (box) box.style.display = 'block';
+  UPD_POLL = setInterval(async () => {
+    let st;
+    try{ st = await api('/api/update/status'); }catch(e){ return; }
+    const fill = $('upd-progress-fill');
+    const txt = $('upd-progress-text');
+    if (fill) fill.style.width = (st.progress || 0) + '%';
+    if (txt) txt.textContent = updStateText(st);
+    if (st.state === 'restarting'){
+      if (txt) txt.textContent = '✅ обновление установлено — перезапуск…';
+      showToast('Обновление установлено. Перезапускаю…', 'success', 8000);
+      clearInterval(UPD_POLL); UPD_POLL = null;
+    } else if (st.state === 'error'){
+      showToast('Обновление не удалось: ' + (st.error || ''), 'error', 9000);
+      clearInterval(UPD_POLL); UPD_POLL = null;
+    } else if (st.state === 'up-to-date'){
+      showToast('У вас последняя версия', 'info');
+      clearInterval(UPD_POLL); UPD_POLL = null;
+    }
+  }, 800);
+}
+
+function updOpen(){
+  const tab = document.querySelector('.tab[data-p="settings"]');
+  if (tab) tab.click();
+  updCheck();
 }
 
 // ---------------- ЖИВАЯ ЛЕНТА ШАГОВ ----------------

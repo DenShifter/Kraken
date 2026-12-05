@@ -25,6 +25,10 @@ import uvicorn
 
 from pathlib import Path
 
+# Пути определяем до остального кода: в сборке KRAKEN.exe данные лежат
+# не рядом с кодом, а в %LOCALAPPDATA%\KRAKEN (см. kraken/paths.py).
+from kraken.paths import DATA_DIR, PROG_DIR, ensure_dirs, migrate_legacy_data
+
 DEFAULT_PORT = 8000
 HOST = "0.0.0.0"
 
@@ -62,7 +66,7 @@ class _NoPollNoise(logging.Filter):
             from kraken.store import Store
             st = getattr(_NoPollNoise, "_store", None)
             if st is None:
-                st = Store(str(Path(__file__).with_name("state.db")))
+                st = Store(str(DATA_DIR / "state.db"))
                 _NoPollNoise._store = st
             # Тумблер в интерфейсе называется log_http; http_debug —
             # старое имя из прошлых сборок, читаем оба
@@ -318,23 +322,28 @@ def _selfcheck() -> str | None:
 
     Возвращает текст проблемы или None, если всё в порядке.
     """
-    pkg = Path(__file__).resolve().parent / "kraken"
-    init = pkg / "__init__.py"
-    engines = pkg / "engines" / "__init__.py"
+    # В замороженной сборке файлы внутри exe — проверять их на диске
+    # бессмысленно, поэтому там только импорт. В исходниках — и файлы,
+    # и содержимое (частая беда: архив распаковали поверх старой версии).
+    frozen = getattr(sys, "frozen", False)
+    pkg = PROG_DIR / "kraken"
 
-    for f in (init, engines, pkg / "store.py",
-              pkg / "engines" / "base.py"):
-        if not f.exists():
-            return f"не хватает файла {f.relative_to(pkg.parent)}"
+    if not frozen:
+        init = pkg / "__init__.py"
+        engines = pkg / "engines" / "__init__.py"
+        for f in (init, engines, pkg / "store.py",
+                  pkg / "engines" / "base.py"):
+            if not f.exists():
+                return f"не хватает файла {f.relative_to(pkg.parent)}"
 
-    try:
-        # чужой маркер: в корневом __init__.py его быть не должно
-        if "from .base import" in init.read_text(encoding="utf-8",
-                                                 errors="replace"):
-            return ("файлы перемешаны: kraken/__init__.py содержит код от "
-                    "kraken/engines/__init__.py")
-    except OSError:
-        pass
+        try:
+            # чужой маркер: в корневом __init__.py его быть не должно
+            if "from .base import" in init.read_text(encoding="utf-8",
+                                                     errors="replace"):
+                return ("файлы перемешаны: kraken/__init__.py содержит код "
+                        "от kraken/engines/__init__.py")
+        except OSError:
+            pass
 
     try:
         import kraken  # noqa: F401
@@ -424,6 +433,16 @@ def _env_report() -> None:
 
 
 def main() -> int:
+    # папка данных и перенос базы из старой сборки (когда всё лежало в одной
+    # папке) — до самопроверки и до первого обращения к state.db
+    ensure_dirs()
+    try:
+        moved = migrate_legacy_data()
+        if moved:
+            print(f"  Данные перенесены в {DATA_DIR}: {', '.join(moved)}")
+    except Exception:  # noqa: BLE001
+        pass
+
     problem = _selfcheck()
     if problem:
         return _selfcheck_report(problem)
@@ -515,8 +534,8 @@ def _emergency_log(exc: BaseException) -> None:
     """
     import traceback
     try:
-        os.makedirs("logs", exist_ok=True)
-        with open(os.path.join("logs", "startup-error.txt"), "w",
+        (DATA_DIR / "logs").mkdir(parents=True, exist_ok=True)
+        with open(DATA_DIR / "logs" / "startup-error.txt", "w",
                   encoding="utf-8") as fh:
             fh.write("KRAKEN не смог запуститься\n")
             fh.write("=" * 50 + "\n")
@@ -530,6 +549,11 @@ def _emergency_log(exc: BaseException) -> None:
 
 
 if __name__ == "__main__":
+    # Режим установки обновления: основной exe перезапускают с флагом,
+    # если в папке нет отдельного KRAKENUpdater.exe (см. kraken/updater.py).
+    if "--update-apply" in sys.argv:
+        from kraken.updater import helper_main
+        sys.exit(helper_main())
     try:
         sys.exit(main())
     except SystemExit:

@@ -525,6 +525,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "creatives_folder": "",
     "delete_after_upload": "0",
     "make_thumbnail": "0",
+    # Проверять обновления на GitHub при запуске (кнопка в настройках).
+    # Выключается с интерфейса; само обновление по кнопке работает всегда.
+    "update_auto_check": "1",
 }
 
 

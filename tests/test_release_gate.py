@@ -18,7 +18,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path("/home/user/kraken")
+# корень проекта — папка рядом с tests/: так гейт работает и в /home/user/kraken,
+# и в любой другой папке чекаута (раньше путь был жёстко прописан)
+ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 OK, FAIL = [], []
