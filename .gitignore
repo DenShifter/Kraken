@@ -1,0 +1,76 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# --- Node (в репозиторий только package.json, не node_modules) ---
+node_modules/
+.npm/
+
+# --- Секреты / конфиги с токенами ---
+.env
+.env.*
+!.env.example
+*.session
+*.token
+cookies*.json
+*credentials*.json
+secrets*
+config.local.*
+*.key
+*.pem
+
+# --- Рантайм-данные KRAKEN ---
+state.db
+state.db-wal
+state.db-shm
+*.sqlite
+*.sqlite3
+*.db
+logs/*
+!logs/.gitkeep
+sessions/*
+!sessions/.gitkeep
+work/*
+!work/.gitkeep
+data/*
+!data/.gitkeep
+creatives/*
+!creatives/.gitkeep
+storage/presets/*
+!storage/presets/.gitkeep
+
+# --- Релизные артефакты ---
+*.zip
+*.exe
+*.msi
+build/dist/
+build/output/
+dist/
+
+# --- Тесты / кэши инструментов ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+htmlcov/
+coverage.xml
+
+# --- ОС / редакторы ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~

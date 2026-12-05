@@ -1,0 +1,1230 @@
+﻿"""
+kraken/tls.py — ЕДИНСТВЕННЫЙ сетевой транспорт KRAKEN.
+
+Только `curl_cffi` + HTTP/2 + отпечаток Safari iOS. Никакого Python
+`requests` в сетевом слое: ни импорта, ни адаптера, ни аварийного отк��та.
+
+Почему так
+----------
+Раньше транспорт legacy client (обычный `requests`) подменялся на HTTPAdapter,
+который внутри ходил через curl_cffi. Схема работала ровно до первой
+ошибки: стоило curl_cffi упасть на прокси (а он падал регулярно —
+`BoringSSL SSL_connect` через socks5 с локальным DNS), как срабатывал
+«безопасный откат» на обычный `requests`:
+
+    TLS: отпечаток не смог поднять CA — работаем обычным транспортом
+
+Дальше весь залив шёл через Python OpenSSL и HTTP/1.1 с заголовками
+iPhone. Для антифрода Instagram это однозначный признак скрипта: TLS
+ClientHello не совпадает с iOS-приложением. Отсюда теневые удаления и баны.
+
+Что здесь есть
+--------------
+• `IosSession` — сессия с интерфейсом requests-сессии (`headers`, `cookies`,
+  `proxies`, `verify`, `get`, `post`, `mount`), но запросы выполняет
+  libcurl с профилем Safari. `mount()`/`adapters` — заглушки: legacy client
+  любит перевешивать транспорт, а перевешивать больше не во что.
+• `to_curl_proxy()` — `socks5://` → `socks5h://` (DNS на стороне прокси).
+• `classify_transport_error()` — сетевые ошибки → `ErrorKind.PROXY`.
+• `check_http2()` — подтверждение, что соединение реально HTTP/2.
+
+Чего здесь НЕТ и не будет
+-------------------------
+• `import requests` (кроме `requests.cookies` для совместимости куки-банки)
+• проверки сертификата с чтением CA-файла: на Windows кириллица в пути
+  превращается в мусор (curl: (77)), поэтому SSL_VERIFYPEER/PROXY_SSL_*
+  снимаются на уровне libcurl ровно как и раньше — это не понижение
+  отпечатка, отпечаток формируется ClientHello, а не проверкой CA.
+"""
+
+from __future__ import annotations
+
+import logging
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from pathlib import Path
+from requests.structures import CaseInsensitiveDict
+from urllib.parse import parse_qsl, urlencode, urlparse
+
+log = logging.getLogger("kraken.tls")
+
+
+_SCHEMA_SECRET_KEYS = ("authorization", "cookie", "password", "sessionid",
+                       "csrftoken", "signature", "signed_body", "token",
+                       "upload_id")
+
+
+def _schema_dump_value(value, key: str = ""):
+    """Convert an outgoing request value to a JSON-loggable representation."""
+    if any(secret in str(key).lower() for secret in _SCHEMA_SECRET_KEYS):
+        return "<redacted>"
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    if isinstance(value, str) and ("=" in value or value.startswith("Bearer ")):
+        try:
+            pairs = parse_qsl(value, keep_blank_values=True) if "=" in value else []
+            if pairs and "&" in value:
+                return urlencode([(k, "<redacted>" if any(
+                    secret in k.lower() for secret in _SCHEMA_SECRET_KEYS
+                ) else v) for k, v in pairs])
+            if value.startswith("Bearer "):
+                return "<redacted>"
+        except Exception:  # noqa: BLE001
+            pass
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, dict):
+        return {str(key): _schema_dump_value(item, str(key))
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_schema_dump_value(item) for item in value]
+    return str(value)
+
+
+def _schema_dump(method: str, url: str, headers, params, data, json_body) -> None:
+    """Retained as a no-op compatibility hook after schema validation."""
+    return
+
+# Профиль Safari iOS. Требование ТЗ — строго safari18_0_ios; если сборка
+# curl_cffi его не знает, падаем на ближайший Safari и ГОВОРИМ об этом.
+REQUIRED_PROFILE = "safari18_0_ios"
+_FALLBACK_PROFILES = ("safari18_0_ios", "safari17_2_ios", "safari17_0")
+
+# HTTP/2 обязателен: HTTP/1.1 с отпечатком Safari iOS — противоречие.
+# ВНИМАНИЕ на константы: у libcurl CURL_HTTP_VERSION_1_1 == 2, а
+# CURL_HTTP_VERSION_2_0 == 3. Проверять «response.http_version == 2» как
+# «это h2» — грубая ошибка, именно на ней ловились ложные срабатывания.
+HTTP_VERSION_1_1 = 2
+HTTP_VERSION_2 = 3
+HTTP_VERSION_3 = 30
+DEFAULT_HTTP_VERSION = 2
+
+# Что просим у Instagram по сжатию.
+#
+# legacy client зовёт requests с "zstd, deflate, gzip, br", Instagram честно
+# отвечает zstd/br — и распаковывать должен уже curl, а он у нас отключён
+# (HTTP_CONTENT_DECODING=0). Просим ровно то, что умеем разобрать своим
+# кодом: gzip и deflate. Это и есть штатный Safari-заголовок на iPhone в
+# том же порядке — отпечаток не страдает.
+DEFAULT_ACCEPT_ENCODING = "gzip, deflate"
+
+# ─────────── ТАЙМАУТЫ: ОБЫЧНЫЕ API ≠ МЕДИА ───────────
+#
+# Живой прогон: ролики 20–30 МБ через прокси обрывались РОВНО на
+# «30000 ms» с curl: (28) Operation timed out, дальше три ретрая и бан.
+# Причина — один общий таймаут 30 с на ВСЁ, включая загрузку медиа:
+# 30 с хватает на JSON-запрос, но 25 МБ через мобильный прокси за 30 с
+# не уходят почти никогда.
+#
+# Поэтому таймаут выбирается по адресу запроса:
+#   • обычные API (feed, login, configure, ...)         — 30 с
+#   • загрузка медиа (rupload_igvideo/igphoto, clip)    — 180 с
+# Явно переданный timeout всегда главнее.
+API_TIMEOUT = 30
+MEDIA_TIMEOUT = 180
+
+# Признаки медиа-эндпоинта в URL. Проверяем по подстроке — в этих
+# адресах всегда есть имя ручки или /upload/ в пути.
+_MEDIA_URL_MARKERS = (
+    "rupload_igvideo",
+    "rupload_igphoto",
+    "rupload_igfile",
+    "clip_upload",
+    "/upload/",
+    "upload_photo",
+    "upload_video",
+    "video_upload",
+    "photo_upload",
+    "igtv_upload",
+    "segment_upload",
+)
+
+
+def timeout_for_url(url: str, fallback: int = API_TIMEOUT) -> int:
+    """
+    Сколько секунд ждать ответа для ЭТОГО адреса.
+
+    Медиа-загрузка получает 180 с, обычные API — 30 с. Функция
+    вызывается из IosSession.request(), когда legacy client не передал
+    свой таймаут явно.
+    """
+    low = str(url or "").lower()
+    for marker in _MEDIA_URL_MARKERS:
+        if marker in low:
+            return MEDIA_TIMEOUT
+    return fallback
+
+# Заголовки, которых у iOS-клиента НЕ БЫВАЕТ. legacy client собирает их из
+# Android-профиля в base_headers всегда, и они возвращаются при каждой
+# повторной инициализации клиента. Чистить их в пяти местах — заведомо
+# проигрышная затея: рано или поздно один путь останется. Поэтому фильтр
+# стоит в единственной точке, через которую проходит КАЖДЫЙ запрос.
+FORBIDDEN_HEADERS = (
+    "X-IG-Android-ID",
+    "X-IG-Capabilities",
+    "X-IG-Connection-Type",
+    "X-FB-HTTP-Engine",
+    "X-IG-Bandwidth-TotalBytes-B",
+    "X-IG-Bandwidth-TotalTime-MS",
+    "X-IG-Bandwidth-Speed-KBPS",
+    "X-IG-Nav-Chain",
+    "X-Device-Id",              # android-… ID; у iOS это в другом поле
+)
+
+# Поля тела/параметров, которые отправляет только Android.
+FORBIDDEN_PARAMS = (
+    "retry_context",
+    "xsharing_user_ids",
+    "is_sidecar",
+    "nav_chain",
+)
+
+# Заголовки маршрутизации, которые Instagram может обновить в ответе.
+# Имена ответа намеренно сопоставляются без учёта регистра.
+_SET_HEADER_MAP = {
+    "ig-set-authorization": "Authorization",
+    "x-ig-set-www-claim": "X-IG-WWW-Claim",
+    "ig-set-x-mid": "X-MID",
+    "ig-set-ig-u-ds-user-id": "ig-u-ds-user-id",
+    "ig-set-ig-u-rur": "ig-u-rur",
+    "ig-set-ig-u-shbid": "ig-u-shbid",
+    "ig-set-ig-u-shbts": "ig-u-shbts",
+    "ig-set-ig-u-ig-direct-region-hint": "ig-u-ig-direct-region-hint",
+}
+
+
+def sync_session_headers(client_or_session, response) -> dict[str, str]:
+    """Переносит динамические ig-set-* заголовки ответа в private.headers."""
+    session = getattr(client_or_session, "private", client_or_session)
+    headers = getattr(response, "headers", {}) or {}
+    target = getattr(session, "headers", None)
+    if target is None:
+        return {}
+    changes: dict[str, str] = {}
+    for key, value in dict(headers).items():
+        dest = _SET_HEADER_MAP.get(str(key).lower())
+        value = str(value or "").strip()
+        if not dest or not value:
+            continue
+        if dest == "Authorization" and not value.lower().startswith("bearer"):
+            continue
+        target[dest] = value
+        changes[dest] = value
+    return changes
+
+# Сколько запросов помнить для диагностики
+_HISTORY_LIMIT = 40
+
+
+class TransportUnavailable(RuntimeError):
+    """Отпечаток Safari недоступен. Работать без него НЕЛЬЗЯ."""
+
+
+def curl_cffi_available() -> bool:
+    try:
+        import curl_cffi
+        return bool(curl_cffi.__version__)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def http_version_name(value: int) -> str:
+    """Константа libcurl → человеческое имя (для лога и отчёта)."""
+    return {HTTP_VERSION_1_1: "HTTP/1.1", HTTP_VERSION_2: "HTTP/2",
+            HTTP_VERSION_3: "HTTP/3"}.get(int(value or 0), f"HTTP({value})")
+
+
+def pick_ios_profile() -> str:
+    """Первый профиль Safari iOS, который принимает установленная сборка."""
+    if not curl_cffi_available():
+        return ""
+    from curl_cffi.requests import Session
+    for name in _FALLBACK_PROFILES:
+        try:
+            Session(impersonate=name).close()
+            return name
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
+
+
+# ────────────────────────────────────────────────────────────────
+# прокси
+# ────────────────────────────────────────────────────────────────
+def to_curl_proxy(dsn: str) -> str:
+    """
+    Приводит прокси к виду, который понимает OUR curl_cffi.
+
+    `socks5://` → `socks5h://`: разбирать `i.instagram.com` должен
+    ПРОКСИ, а не компьютер пользователя. С локальным DNS запрос
+    уходил на IP, которого у Instagram нет для этой сессии, и падал с
+    `curl: (35) BoringSSL SSL_connect` ещё до всякого Instagram.
+    """
+    dsn = (dsn or "").strip()
+    if not dsn:
+        return ""
+    low = dsn.lower()
+    if low.startswith("socks5://"):
+        return "socks5h://" + dsn[len("socks5://"):]
+    if low.startswith("socks5h://"):
+        return dsn
+    if low.startswith("socks4://"):
+        return "socks4a://" + dsn[len("socks4://"):]
+    return dsn
+
+
+def proxy_dict(dsn: str) -> dict:
+    """Словарь прокси в формате curl_cffi."""
+    if not dsn:
+        return {}
+    dsn = to_curl_proxy(dsn)
+    return {"http": dsn, "https": dsn}
+
+
+def require_proxy(dsn: str) -> str:
+    """Normalize and validate an account proxy before any network request."""
+    normalized = to_curl_proxy(dsn)
+    if not normalized:
+        raise ValueError("proxy is required for iOS transport: empty proxy")
+    if "://" not in normalized or normalized.endswith("://"):
+        raise ValueError(f"invalid proxy DSN: {dsn!r}")
+    return normalized
+
+
+# ────────────────────────────────────────────────────────────────
+# расшифровка ответа
+# ────────────────────────────────────────────────────────────────
+_ENCODING_ALIASES = {
+    "x-gzip": "gzip", "gzip": "gzip", "deflate": "deflate",
+    "br": "br", "brotli": "br", "zstd": "zstd", "zstandard": "zstd",
+    "x-zstd": "zstd",
+}
+
+
+def decode_body(body: bytes, encoding: str) -> tuple[bytes, str]:
+    """Распаковка gzip/deflate/br/zstd силами Python (libcurl не распаковывает)."""
+    enc = (encoding or "").strip().lower()
+    applied = ""
+    for part in [p.strip() for p in enc.split(",") if p.strip()]:
+        name = _ENCODING_ALIASES.get(part, "")
+        if name:
+            applied = name
+    if not applied or not body:
+        return body, ""
+    try:
+        if applied == "gzip":
+            import gzip
+            return gzip.decompress(body), "gzip"
+        if applied == "deflate":
+            import zlib
+            try:
+                return zlib.decompress(body), "deflate"
+            except zlib.error:
+                return zlib.decompress(body, -zlib.MAX_WBITS), "deflate"
+        if applied == "br":
+            import brotli
+            return brotli.decompress(body), "br"
+        if applied == "zstd":
+            import zstandard
+            return zstandard.ZstdDecompressor().decompress(body), "zstd"
+    except ImportError as exc:
+        # Молча вернуть сжатое тело — значит отдать вызывающему бинарный
+        # мусор вместо JSON, и настоящая причина (нет пакета) потеряется
+        # за «JSONDecodeError». Говорим прямо, что установить.
+        pkg = {"br": "brotli", "zstd": "zstandard"}.get(applied, applied)
+        raise RuntimeError(
+            f"нет библиотеки для распаковки {applied} — "
+            f"выполните: pip install {pkg}") from exc
+    except Exception as exc:  # noqa: BLE001
+        # Do not pass compressed bytes to JSON parsing. Report the encoding
+        # failure directly instead of producing a misleading JSONDecodeError.
+        raise RuntimeError(f"не удалось распаковать {applied}: {exc}") from exc
+    return body, ""
+
+
+# ────────────────────────────────────────────────────────────────
+# ошибки транспорта → ErrorKind.PROXY
+# ────────────────────────────────────────────────────────────────
+# Всё, что говорит «проблема на пути к Instagram, а не у аккаунта».
+_PROXY_MARKERS = (
+    "407", "proxy authentication required",
+    "connect tunnel failed", "tunnel connection failed",
+    "cannot connect to proxy", "failed to connect to proxy",
+    "proxy connect aborted", "proxyerror", "proxy error",
+    "err_tunnel_connection_failed",
+    "curl: (35)", "curl: (56)", "curl: (7)", "curl: (52)", "curl: (28)",
+    "curl: (97)", "failed to receive socks response", "proxy closed connection",
+    "ssl_connect", "boringssl", "ssl connect error",
+    "connection reset by peer", "recv failure", "empty reply from server",
+    "could not resolve host", "failed to connect",
+)
+
+
+def classify_transport_error(exc: BaseException) -> str:
+    """
+    Возвращает разметку ошибки: "proxy" | "tls" | "other".
+
+    Нужна, чтобы движок отдал наверх ErrorKind.PROXY и воркер сменил
+    адрес, а не объявил аккаунт мёртвым.
+    """
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if any(m in text for m in _PROXY_MARKERS):
+        return "proxy"
+    if "ssl" in text or "tls" in text or "certificate" in text:
+        return "tls"
+    return "other"
+
+
+def is_transient_tls_error(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in (
+        "curl: (35)", "ssl_connect", "ssl_error_syscall",
+        "boringssl", "tls handshake",
+    ))
+
+
+def is_proxy_tunnel_error(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in (
+        "curl: (97)", "failed to receive socks response",
+        "proxy closed connection", "can't complete socks5 connection",
+    ))
+
+
+def scrub_headers(headers) -> tuple[dict, list]:
+    """
+    Убирает Android-заголовки. Возвращает (чистые, список удалённых).
+
+    Регистр не важен: legacy client и libcurl пишут по-разному.
+    """
+    if not headers:
+        return {}, []
+    bad = {h.lower() for h in FORBIDDEN_HEADERS}
+    out, gone = {}, []
+    for key, value in dict(headers).items():
+        if str(key).strip().lower() in bad:
+            gone.append(str(key))
+            continue
+        if value is None or isinstance(value, (dict, list, tuple, set)):
+            gone.append(str(key))
+            continue
+        value = str(value)
+        if any(ord(ch) >= 128 or ch in "\r\n" for ch in value):
+            gone.append(str(key))
+            continue
+        out[str(key)] = value
+    return out, gone
+
+
+def scrub_params(params) -> tuple[dict, list]:
+    """Убирает Android-поля из параметров запроса."""
+    if not isinstance(params, dict):
+        return params, []
+    out, gone = {}, []
+    for key, value in params.items():
+        if str(key).strip().lower() in {p.lower() for p in FORBIDDEN_PARAMS}:
+            gone.append(str(key))
+            continue
+        out[key] = value
+    return out, gone
+
+
+# ────────────────────────────────────────────────────────────────
+# ответ
+# ────────────────────────────────────────────────────────────────
+class _RequestInfo:
+    """Минимальная замена `response.request` (legacy client читает .method)."""
+
+    __slots__ = ("method", "url", "headers")
+
+    def __init__(self, method: str, url: str, headers: dict | None = None):
+        self.method = method
+        self.url = url
+        self.headers = dict(headers or {})
+
+
+class IosResponse:
+    """
+    Ответ в форме, которую ждёт legacy client.
+
+    `raise_for_status()` бросает НАСТОЯЩИЙ
+    `curl_cffi.requests.exceptions.HTTPError` — legacy client ловит именно
+    его (`except requests.HTTPError`) и по нему строит понятные ошибки:
+    LoginRequired, ChallengeRequired, BadPassword и т.д. Подделка класса
+    сломала бы разбор кода ответа.
+    """
+
+    def __init__(self, raw, method: str, url: str, elapsed: float = 0.0):
+        from curl_cffi.requests import exceptions as ce
+
+        self._ce = ce
+        self.status_code: int = int(getattr(raw, "status_code", 0) or 0)
+        self.url: str = str(getattr(raw, "url", "") or url)
+        self.reason: str = str(getattr(raw, "reason", "") or "")
+        self.elapsed = elapsed
+        self.http_version = int(getattr(raw, "http_version", 0) or 0)
+        self.headers = dict(raw.headers or {})
+        self.raw_headers = dict(self.headers)
+        self.raw_body = getattr(raw, "content", b"") or b""
+        body = self.raw_body
+        enc = ""
+        for k, v in self.headers.items():
+            if k.lower() == "content-encoding":
+                enc = str(v or "")
+                break
+        body, applied = decode_body(body, enc)
+        if applied:
+            self.headers = {k: v for k, v in self.headers.items()
+                            if k.lower() not in ("content-encoding",
+                                                 "content-length")}
+            self.headers["Content-Length"] = str(len(body))
+        self.content: bytes = body
+        # Content-Length выставляем ВСЕГДА по факту тела. libcurl при
+        # chunked/HTTP2 может не отдать заголовок, а legacy client сравнивает
+        # длину ответа с ним (ClientIncompleteReadError на public-путях).
+        self.headers.pop("Content-Length", None)
+        self.headers.pop("content-length", None)
+        self.headers["Content-Length"] = str(len(body))
+        try:
+            self.encoding = raw.encoding or "utf-8"
+        except Exception:  # noqa: BLE001
+            self.encoding = "utf-8"
+        self.decoded_body = self.content.decode(self.encoding, "replace")
+        self.request = _RequestInfo(method, self.url)
+
+    # --- то, что реально используется legacy client ---
+    @property
+    def text(self) -> str:
+        return self.decoded_body
+
+    @property
+    def ok(self) -> bool:
+        return self.status_code < 400
+
+    def json(self, **kw):
+        import json as _json
+        headers = {str(k).lower(): v for k, v in self.raw_headers.items()}
+        content_type = str(headers.get("content-type", ""))
+        is_json = "application/json" in content_type.lower()
+        if not is_json:
+            log.error(
+                "HTTP response is not JSON: final_url=%s status=%s "
+                "Content-Type=%r decoded_body=%r",
+                self.url, self.status_code, content_type, self.decoded_body[:500],
+            )
+        try:
+            return _json.loads(self.decoded_body, **kw)
+        except _json.JSONDecodeError:
+            log.error(
+                "HTTP JSONDecodeError: final_url=%s status=%s "
+                "Content-Type=%r decoded_body=%r",
+                self.url, self.status_code, content_type,
+                self.decoded_body[:500],
+            )
+            raise
+
+    def raise_for_status(self) -> None:
+        if self.status_code < 400:
+            return
+        raise self._ce.HTTPError(
+            f"{self.status_code} {self.reason} for {self.url}", response=self)
+
+    def close(self) -> None:
+        return None
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return f"<IosResponse [{self.status_code}] {self.url[:60]}>"
+
+
+# ────────────────────────────────────────────────────────────────
+# сессия
+# ────────────────────────────────────────────────────────────────
+class _NoopMount(dict):
+    """
+    Заглушка `adapters`.
+
+    Наследуемся от dict, потому что legacy client и наши тесты читают его
+    по ключу (`adapters["https://"]`) и ждут `.values()`. Настоящий
+    requests-адаптер вернуть нельзя — транспорт один и подменять его
+    запрещено, поэтому отдаём саму сессию: она умеет `request()`.
+    """
+
+    def __init__(self, session=None):
+        super().__init__()
+        self._session = session
+        if session is not None:
+            dict.__setitem__(self, "https://", session)
+            dict.__setitem__(self, "http://", session)
+
+
+class IosSession:
+    """
+    HTTP-сессия поверх `curl_cffi` с отпечатком Safari iOS.
+
+    Интерфейс повторяет то, что legacy client использует у requests-сессии:
+      headers, cookies, proxies, verify, get, post, request,
+      mount, adapters, close
+    """
+
+    def __init__(self, profile: str = "", proxy: str = "",
+                 verify: bool = False, http_version: int = DEFAULT_HTTP_VERSION):
+        if not curl_cffi_available():
+            raise TransportUnavailable(
+                "curl_cffi не установлен — работать без отпечатка Safari "
+                "iOS запрещено (это и есть причина теневых банов)")
+        from curl_cffi.requests import Session
+        from curl_cffi import CurlHttpVersion
+
+        self.profile = profile or pick_ios_profile()
+        if not self.profile:
+            raise TransportUnavailable(
+                "ни один профиль Safari iOS не поддерживается сборкой "
+                "curl_cffi — обновить curl_cffi")
+        if self.profile != REQUIRED_PROFILE:
+            log.warning("TLS: требуемый профиль %s недоступен, использую %s",
+                        REQUIRED_PROFILE, self.profile)
+
+        self._http_version = (CurlHttpVersion.V2_0 if http_version == 2
+                              else CurlHttpVersion.V1_1)
+        # HTTP_VERSION ставим и в curl_options, и после создания сессии:
+        # часть путей curl_cffi переписывает http_version при инициализации,
+        # и тогда запрос молча уходит по HTTP/1.1 — ровно то понижение
+        # отпечатка, от которого мы уходим.
+        self._curl_options = {
+            # libcurl не распаковывает: делаем сами, иначе json() не прочтёт
+            __import__("curl_cffi").CurlOpt.HTTP_CONTENT_DECODING: 0,
+            __import__("curl_cffi").CurlOpt.HTTP_VERSION: self._http_version,
+            # без этого libcurl может уйти в h3 по Alt-Svc
+            __import__("curl_cffi").CurlOpt.ALTSVC: "",
+        }
+        if not verify:
+            # Не понижение отпечатка: ClientHello формируется профилем.
+            # Причина — curl: (77) на кириллическом пути к cacert.pem в
+            # Windows и резидентские прокси со своим сертификатом.
+            co = __import__("curl_cffi").CurlOpt
+            self._curl_options.update({
+                co.SSL_VERIFYPEER: 0, co.SSL_VERIFYHOST: 0,
+                co.PROXY_SSL_VERIFYPEER: 0, co.PROXY_SSL_VERIFYHOST: 0,
+            })
+
+        self._session = Session(
+            impersonate=self.profile,
+            http_version=self._http_version,
+            curl_options=dict(self._curl_options),
+            trust_env=False,
+            default_headers=False,   # заголовки ставим сами, iOS-набором
+            discard_cookies=False,   # куки ведёт legacy client
+        )
+        self._session.verify = verify
+        self._lock_h2()
+        self._verify = verify
+        self._lock = threading.RLock()
+        self._mounts: dict = {}
+        self._adapters = _NoopMount(self)
+        self.history: list[dict] = []
+        # сколько раз транспорт не пустил Android-поля в сеть
+        self.stats = {"android_headers_blocked": 0,
+                      "android_params_blocked": 0}
+        self._proxy = ""
+        self._proxies: dict[str, str] = {}
+        if not proxy:
+            raise TransportUnavailable("прямой выход запрещён: proxy не задан")
+        self.set_proxy(proxy)
+        if not self._proxy or not self._proxies:
+            raise TransportUnavailable("прокси не применился — прямой выход запрещён")
+        log.info("TLS: proxy=%s · direct egress=blocked", self._proxy.rsplit("@", 1)[-1])
+
+    def _lock_h2(self) -> None:
+        """
+        Жёстко возвращает HTTP/2 в живую curl-сессию.
+
+        Вызывается после каждого места, где curl_cffi или legacy client
+        могли тронуть версию: повторная настройка, смена прокси,
+        восстановление транспорта. Молчаливое понижение запрещено.
+        """
+        try:
+            from curl_cffi import CurlHttpVersion
+            self._session.curl_options[
+                __import__("curl_cffi").CurlOpt.HTTP_VERSION] = \
+                CurlHttpVersion.V2_0
+            self._session.curl_options[
+                __import__("curl_cffi").CurlOpt.ALTSVC] = ""
+        except Exception as exc:  # noqa: BLE001
+            log.warning("TLS: не зафиксировал HTTP/2 (%s)", exc)
+
+    # --- совместимость с requests.Session ---
+    @property
+    def headers(self):
+        return self._session.headers
+
+    @headers.setter
+    def headers(self, value):
+        self._session.headers = value
+
+    @property
+    def cookies(self):
+        return self._session.cookies
+
+    @cookies.setter
+    def cookies(self, value):
+        self._session.cookies = value
+
+    @property
+    def proxies(self) -> dict:
+        return self._proxies
+
+    @proxies.setter
+    def proxies(self, value: dict | None):
+        d = ""
+        if isinstance(value, dict):
+            d = value.get("https") or value.get("http") or ""
+        self.set_proxy(d)
+
+    @property
+    def verify(self):
+        return self._verify
+
+    @verify.setter
+    def verify(self, value):
+        self._verify = value
+        try:
+            self._session.verify = value
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _recreate_transport(self) -> None:
+        """Recreate curl after a transient handshake failure, preserving state."""
+        from curl_cffi.requests import Session
+        old = self._session
+        headers = dict(getattr(old, "headers", {}) or {})
+        cookies = old.cookies
+        try:
+            old.close()
+        except Exception:
+            pass
+        self._session = Session(
+            impersonate=self.profile,
+            http_version=self._http_version,
+            curl_options=dict(self._curl_options),
+            trust_env=False,
+            default_headers=False,
+            discard_cookies=False,
+        )
+        self._session.verify = self._verify
+        self._session.headers.update(headers)
+        try:
+            self._session.cookies.update(cookies)
+        except Exception:
+            pass
+        self._session.proxies = dict(self._proxies)
+        self._lock_h2()
+        co = __import__("curl_cffi").CurlOpt
+        if self._verify:
+            self._curl_options.pop(co.SSL_VERIFYPEER, None)
+            self._curl_options.pop(co.SSL_VERIFYHOST, None)
+            self._curl_options.pop(co.PROXY_SSL_VERIFYPEER, None)
+            self._curl_options.pop(co.PROXY_SSL_VERIFYHOST, None)
+        else:
+            self._curl_options.update({
+                co.SSL_VERIFYPEER: 0, co.SSL_VERIFYHOST: 0,
+                co.PROXY_SSL_VERIFYPEER: 0, co.PROXY_SSL_VERIFYHOST: 0,
+            })
+        try:
+            self._session.curl_options.update(self._curl_options)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @property
+    def adapters(self):
+        return self._adapters
+
+    def mount(self, prefix: str, adapter) -> None:
+        """
+        Заглушка. legacy client монтирует адаптеры (в т.ч. свой curl-h2),
+        но транспорт у нас один и менять его нельзя — иначе отпечаток
+        молча подменится на Android/HTTP1.1.
+        """
+        self._mounts[prefix] = adapter
+
+    def close(self) -> None:
+        try:
+            self._session.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    # --- прокси ---
+    def set_proxy(self, dsn: str) -> None:
+        """Ставит прокси. Держится до явной смены — sticky на всю пачку."""
+        normalized = require_proxy(dsn)
+        new_proxies = proxy_dict(normalized)
+        try:
+            self._session.proxies = dict(new_proxies)
+        except Exception:  # noqa: BLE001
+            try:
+                self._session.proxies.clear()
+                self._session.proxies.update(new_proxies)
+            except Exception as exc:  # noqa: BLE001
+                raise TransportUnavailable(f"прокси не применился: {exc}") from exc
+        self._proxy = normalized
+        self._proxies = new_proxies
+
+    @property
+    def proxy(self) -> str:
+        return self._proxy
+
+    # --- запросы ---
+    def request(self, method: str, url: str, **kw):
+        method = (method or "GET").upper()
+        timeout = kw.pop("timeout", None)
+        headers = kw.pop("headers", None)
+        params = kw.pop("params", None)
+        data = kw.pop("data", None)
+        json_body = kw.pop("json", None)
+        content = kw.pop("content", None)
+        cookies = kw.pop("cookies", None)
+        allow_redirects = kw.pop("allow_redirects", True)
+        if urlparse(url).hostname == "i.instagram.com":
+            allow_redirects = False
+        stream = kw.pop("stream", False)
+        proxies = kw.pop("proxies", None)
+        verify = kw.pop("verify", None)
+
+        if verify is not None and verify != self._verify:
+            self.verify = verify
+        session_proxy = self._proxy
+        if proxies is not None:
+            d = (proxies.get("https") or proxies.get("http")
+                 if isinstance(proxies, dict) else str(proxies))
+            session_proxy = require_proxy(d)
+        if session_proxy != self._proxy:
+            # прокси запроса важен: legacy client передаёт .proxies в каждом
+            self._session.proxies = proxy_dict(session_proxy)
+
+        # Accept-Encoding приводим к тому, что умеем распаковать: см.
+        # DEFAULT_ACCEPT_ENCODING. Иначе ответ придёт zstd/br и json()
+        # развалится на бинарном мусоре.
+        merged = CaseInsensitiveDict()
+        merged.update(dict(getattr(self._session, "headers", {}) or {}))
+        if headers:
+            merged.update(dict(headers))
+        merged["Accept-Encoding"] = DEFAULT_ACCEPT_ENCODING
+        # ZERO-ANDROID: последний рубеж перед сетью
+        merged, android_gone = scrub_headers(merged)
+        if android_gone:
+            self.stats["android_headers_blocked"] += len(android_gone)
+            log.debug("TLS: заблокированы Android-заголовки: %s",
+                      ", ".join(android_gone[:4]))
+        if params:
+            params, params_gone = scrub_params(params)
+            if params_gone:
+                self.stats["android_params_blocked"] += len(params_gone)
+        headers = merged
+
+        # Capture the final wire-level schema after all iOS cleanup and
+        # request-specific headers have been applied. This covers both GET
+        # and POST rupload calls as well as upload_settings and configure.
+        # Request schema logging is intentionally disabled after validation.
+
+        started = time.time()
+        raw = None
+        transport_exc = None
+        for transport_attempt in range(2):
+            try:
+                with self._lock:
+                    raw = self._session.request(
+                        method, url,
+                        headers=headers, params=params, data=data,
+                        json=json_body, content=content, cookies=cookies,
+                        timeout=(timeout if timeout is not None
+                                 else timeout_for_url(url)),
+                        allow_redirects=allow_redirects,
+                    )
+                break
+            except Exception as exc:  # noqa: BLE001
+                transport_exc = exc
+                if transport_attempt == 0 and is_transient_tls_error(exc):
+                    log.warning("TLS: transient handshake failure, recreating curl session")
+                    self._recreate_transport()
+                    time.sleep(1.0)
+                    continue
+                break
+        if raw is None:
+            if session_proxy != self._proxy:
+                try:
+                    self._session.proxies = proxy_dict(self._proxy)
+                except Exception as restore_exc:  # noqa: BLE001
+                    log.warning("TLS: не восстановил базовый proxy после ошибки: %s",
+                                restore_exc)
+            exc = transport_exc or RuntimeError("empty transport response")
+            kind = classify_transport_error(exc)
+            self._remember(method, url, 0, kind, str(exc)[:200])
+            log.warning("TLS: %s %s — ошибка (%s): %s",
+                        method, url.split("?")[0][:90], kind,
+                        str(exc)[:180])
+            raise exc
+        if session_proxy != self._proxy:
+            self._session.proxies = proxy_dict(self._proxy)
+
+        resp = IosResponse(raw, method, url, time.time() - started)
+        if resp.http_version == HTTP_VERSION_1_1:
+            # Понижение до HTTP/1.1 — это уже не Safari. Не роняем запрос
+            # (ответ мог быть валидным), но об этом обязано быть в логе и
+            # в history: иначе «перевёз на h2» остаётся обещанием.
+            log.warning("TLS: %s ответил по HTTP/1.1, хотя запрошен HTTP/2",
+                        url.split("?")[0][:90])
+        self._remember(method, url, resp.status_code, "ok", "",
+                       resp.http_version)
+        sync_session_headers(self, resp)
+        if stream:
+            try:
+                resp.raw = raw
+            except Exception:  # noqa: BLE001
+                pass
+        return resp
+
+    def get(self, url: str, **kw):
+        return self.request("GET", url, **kw)
+
+    def post(self, url: str, **kw):
+        return self.request("POST", url, **kw)
+
+    # --- диагностика ---
+    def _remember(self, method, url, status, kind, error="", version=0):
+        self.history.append({
+            "ts": time.time(), "method": method, "url": url,
+            "status": status, "kind": kind, "error": error,
+            "http_version": version, "proxy": self._proxy,
+        })
+        if len(self.history) > _HISTORY_LIMIT:
+            del self.history[:-_HISTORY_LIMIT]
+
+    def http2_seen(self) -> bool:
+        """Был ли хотя бы один ответ по HTTP/2 (константа libcurl 3)."""
+        return any(h.get("http_version") == HTTP_VERSION_2
+                   for h in self.history)
+
+    def http1_downgrades(self) -> int:
+        """Сколько ответов пришло по HTTP/1.1 при запрошенном HTTP/2."""
+        return sum(1 for h in self.history
+                   if h.get("http_version") == HTTP_VERSION_1_1)
+
+
+class NativeHttpError(RuntimeError):
+    """HTTP response rejected by the native client."""
+
+    def __init__(self, response, message=None):
+        self.response = response
+        super().__init__(message or f"HTTP {response.status_code} {response.reason}: "
+                         f"{response.text[:300]}")
+
+
+def _redirect_error(response):
+    location = str(response.headers.get("Location", "") or "")
+    path = urlparse(location).path.lower()
+    if response.status_code not in (301, 302):
+        return None
+    if path == "/accounts/login/":
+        return "сессия отклонена: Instagram перенаправил на /accounts/login/"
+    if path in ("/challenge/", "/accounts/suspended/"):
+        return f"чекпоинт Instagram: перенаправление на {path}"
+    return None
+
+
+def _html_error(response):
+    content_type = str(response.headers.get("Content-Type", "") or "")
+    if "text/html" not in content_type.lower():
+        return None
+    title = ""
+    match = re.search(r"<title[^>]*>\s*(.*?)\s*</title>", response.text,
+                      re.IGNORECASE | re.DOTALL)
+    if match:
+        title = re.sub(r"\s+", " ", match.group(1)).strip()
+    detail = f"<title>: {title}" if title else f"final_url: {response.url}"
+    return f"получен HTML-ответ ({detail})"
+
+
+class NativeIosClient:
+    """Small native iOS API client backed exclusively by :class:`IosSession`."""
+
+    BASE_URL = "https://i.instagram.com"
+    APP_ID = "124024574287414"
+
+    def __init__(self, session_file, account=None, proxy=""):
+        self.session_file = Path(session_file)
+        self.account = dict(account or {})
+        self.session_file.parent.mkdir(parents=True, exist_ok=True)
+        self.state = self._load_state()
+        device = dict(self.state.get("device_settings") or {})
+        self.uuids = dict(device)
+        self.uuids.update(dict(self.state.get("uuids") or {}))
+        self.state.setdefault("uuids", dict(self.uuids))
+        self.headers = CaseInsensitiveDict()
+        self._build_headers()
+        self.private = IosSession(proxy=proxy)
+        self.private.headers.update(self.headers)
+        self.user_id = str(self.state.get("user_id") or
+                           self.uuids.get("ds_user_id") or "")
+
+    def _load_state(self):
+        try:
+            value = json.loads(self.session_file.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _build_headers(self):
+        s = self.state
+        u = self.uuids
+        ua = s.get("user_agent") or s.get("ua") or ""
+        locale = s.get("locale") or u.get("locale") or "en_US"
+        auth = s.get("authorization") or s.get("authorization_data") or {}
+        if isinstance(auth, dict):
+            token = auth.get("authorization") or auth.get("Authorization") or ""
+        else:
+            token = str(auth or "")
+        token = token or self.account.get("ios_token") or ""
+        self.headers.update({
+            "Accept": "*/*", "Accept-Language": s.get("accept_language", "id-ID, en-US"),
+            "Accept-Encoding": DEFAULT_ACCEPT_ENCODING, "User-Agent": ua,
+            "X-IG-App-ID": str(s.get("app_id") or u.get("app_id") or self.APP_ID),
+            "X-IG-Device-ID": u.get("device_id", ""),
+            "X-IG-Family-Device-ID": u.get("family_device_id", ""),
+            "X-IG-App-Locale": locale, "X-IG-Device-Locale": locale,
+            "X-IG-Mapped-Locale": locale, "X-IG-Network-Type": "WiFi",
+            "X-IG-WWW-Claim": s.get("www_claim") or s.get("ig_www_claim", ""),
+            "X-MID": s.get("mid", ""),
+            "X-Bloks-Is-Layout-RTL": "false", "X-Bloks-Is-Panorama-Enabled": "true",
+            "X-FB-Client-IP": "True", "X-FB-Server-Cluster": "True",
+            "X-Pigeon-Session-Id": u.get("pigeon_session_id", str(uuid.uuid4())),
+            "X-Tigon-Is-Retry": "False", "X-Zero-Balance": "INIT",
+            "X-Zero-Eh": "", "X-Zero-State": "unknown",
+            "Zero-HTTP-Network-Interface": "wifi", "Priority": "u=3",
+            "Connection": "keep-alive",
+        })
+        for key in ("ig-u-ds-user-id", "ig-u-ig-direct-region-hint",
+                    "ig-u-shbid", "ig-u-shbts", "ig-u-rur"):
+            if s.get(key):
+                self.headers[key] = s[key]
+        if token and not token.lower().startswith("bearer "):
+            token = "Bearer " + token
+        if token:
+            self.headers["Authorization"] = token
+
+    def _save_state(self):
+        self.state["authorization"] = self.headers.get("Authorization", "")
+        self.state["user_agent"] = self.headers.get("User-Agent", "")
+        self.state["uuids"] = dict(self.uuids)
+        tmp = self.session_file.with_suffix(self.session_file.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.state, ensure_ascii=False,
+                                  separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, self.session_file)
+
+    def _sync(self, response):
+        changes = sync_session_headers(self, response)
+        for key, value in changes.items():
+            if key.lower() == "authorization":
+                self.headers["Authorization"] = value
+            else:
+                self.state[key.lower()] = value
+        all_headers = dict(response.headers or {})
+        for key, value in all_headers.items():
+            if str(key).lower().startswith(("ig-set-", "x-ig-set-")):
+                self.state["response_" + str(key).lower()] = str(value)
+        if changes or any(str(k).lower().startswith(("ig-set-", "x-ig-set-"))
+                          for k in all_headers):
+            self._save_state()
+
+    def request(self, method, path, **kwargs):
+        headers = CaseInsensitiveDict(self.headers)
+        headers.update(kwargs.pop("headers", {}) or {})
+        kwargs.pop("allow_redirects", None)
+        response = self.private.request(method, self.BASE_URL + path,
+                                         headers=headers, allow_redirects=False,
+                                         **kwargs)
+        redirect_error = _redirect_error(response)
+        if redirect_error:
+            kind = "checkpoint" if "чекпоинт" in redirect_error else "session_error"
+            self.private._remember(method, response.url, response.status_code,
+                                   kind, redirect_error, response.http_version)
+            raise NativeHttpError(response, redirect_error)
+        html_error = _html_error(response)
+        if html_error:
+            raise NativeHttpError(response, html_error)
+        if self.headers.get("Authorization", "").lower().startswith("bearer"):
+            self.private.cookies.pop("ds_user_id", None)
+        self._sync(response)
+        if response.status_code >= 400:
+            self.private._remember(method, path, response.status_code,
+                                   "http_error", response.text[:200],
+                                   response.http_version)
+            log.error("Native API HTTP %s headers=%s body=%s",
+                      response.status_code, dict(response.headers), response.text[:1000])
+            raise NativeHttpError(response)
+        return response
+
+    def get_current_user(self):
+        return self.request("GET", "/api/v1/accounts/current_user/?edit=true").json()
+
+    def _form(self, path, payload, headers=None):
+        body = "signed_body=SIGNATURE." + json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"))
+        return self.request("POST", path, data=body, headers={
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            **(headers or {}),
+        }).json()
+
+    def init_upload_settings(self, upload_uuid, video_meta, user_id):
+        m = dict(video_meta or {})
+        ms = int(m.get("duration_ms") or round(float(m.get("duration_sec") or 0) * 1000))
+        body = {"composer_session_id": upload_uuid,
+                "upload_setting_properties": {
+                    "upload_settings_version": "v0.1", "codec": {},
+                    "context": {"source_attribution": None,
+                                "enable_video_dimension_upscale": False,
+                                "source_type": "clips", "quality": "",
+                                "target_id": int(user_id)},
+                    "video": {"video_height": int(m.get("height") or 0),
+                              "video_gop_size_sec": 0, "video_rotation_angle": 0,
+                              "video_width": int(m.get("width") or 0),
+                              "source_video_codec": None,
+                              "video_partial_frame_size_bytes": 0,
+                              "asset_id": str(m.get("asset_id") or uuid.uuid4().hex[:12]),
+                              "video_key_frame_size_bytes": 0,
+                              "target_duration": float(m.get("duration_sec") or ms / 1000),
+                              "video_original_file_size": int(m.get("size") or 0),
+                              "video_duration_milliseconds": ms,
+                              "audio_bit_rate_bps": -1, "video_bit_rate_bps": 0,
+                              "audio_codec_type": None, "video_fps": float(m.get("fps") or 0)},
+                    "creative_tools": {"transmuxing_eligible": False,
+                                       "transcoding_required": True},
+                    "network": {"download_latency_connection_quality": "ig_dummy",
+                                "network_connection_name": "ig_dummy",
+                                "download_bandwidth_connection_quality": "ig_dummy"}},
+                "preview_spec": {"spec_version": 1, "video_dur_ms": ms,
+                                 "audio_dur_ms": ms}}
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+        return self.request("POST", f"/upload_settings/{upload_uuid}", json=body,
+                            headers={"Content-Type": "application/json", "Offset": "0",
+                                     "X-Entity-Name": "upload_settings",
+                                     "X-Entity-Type": "application/json",
+                                     "X-Entity-Length": str(len(raw)),
+                                     "Content-Length": str(len(raw)),
+                                     "X_FB_VIDEO_WATERFALL_ID": f"{upload_uuid}_settings"}).json()
+
+    def upload_video(self, entity_name, video_bytes, upload_id, waterfall_id, video_meta):
+        m = dict(video_meta or {})
+        params = {"provenance_metadata": '{"origin":["EXTERNAL"]}',
+                  "upload_media_height": str(m.get("height") or 0), "share_type": "reels",
+                  "debug_segment_id": "0", "extract_cover_frame": "1",
+                  "upload_engine_config_enum": "0", "upload_media_width": str(m.get("width") or 0),
+                  "stella_data": "{}", "is_clips_video": "1", "is_optimistic_upload": "true",
+                  "upload_media_duration_ms": str(m.get("duration_ms") or 0),
+                  "content_tags": "use_default_cover", "upload_id": str(upload_id),
+                  "session_id": str(upload_id), "media_type": "2"}
+        url = f"/rupload_igvideo/{entity_name}"
+        self.request("GET", url, headers={"X-Entity-Type": "video/mp4",
+                    "Segment-Start-Offset": "0", "Segment-Type": "3",
+                    "X_FB_VIDEO_WATERFALL_ID": waterfall_id})
+        return self.request("POST", url, data=video_bytes, headers={
+            "Content-Type": "application/octet-stream", "X-Entity-Type": "video/mp4",
+            "X-Entity-Name": entity_name, "X-Entity-Length": str(len(video_bytes)),
+            "Content-Length": str(len(video_bytes)), "Offset": "0",
+            "Segment-Start-Offset": "0", "Segment-Type": "3",
+            "X_FB_VIDEO_WATERFALL_ID": waterfall_id,
+            "X-Instagram-Rupload-Params": json.dumps(params, separators=(",", ":"))}).json()
+
+    def upload_photo(self, entity_name, image_bytes, upload_id):
+        return self.request("POST", f"/rupload_igphoto/{entity_name}", data=image_bytes,
+            headers={"Content-Type": "application/octet-stream", "X-Entity-Type": "image/jpeg",
+                     "Offset": "0", "X-Entity-Name": entity_name,
+                     "X-Entity-Length": str(len(image_bytes)), "Content-Length": str(len(image_bytes)),
+                     "X_FB_PHOTO_WATERFALL_ID": str(uuid.uuid4()),
+                     "X-Instagram-Rupload-Params": json.dumps({"media_type": "1",
+                         "upload_id": str(upload_id), "image_compression":
+                         '{"lib_name":"moz","lib_version":"3.1.m","quality":"80"}'}, separators=(",", ":"))}).json()
+
+    def configure_clips(self, upload_id, caption, video_meta, session_uuids=None):
+        m = dict(video_meta or {})
+        u = dict(session_uuids or self.uuids)
+        ms = int(m.get("duration_ms") or 0)
+        payload = {"_uuid": u.get("device_id", ""), "device_id": u.get("phone_id", ""),
+                   "filter_type": "0", "timezone_offset": str(self.state.get("timezone_offset", 0)),
+                   "location": "{}", "source_type": "4", "caption": caption or "",
+                   "usertags": '{"in":[]}', "clips_share_preview_to_feed": "1",
+                   "upload_id": str(upload_id), "length": float(m.get("duration_sec") or ms / 1000),
+                   "clips_segments_metadata": {"num_segments": 1, "clips_segments": [{
+                       "index": 0, "face_effect_id": None, "speed": 100, "source_type": 4,
+                       "duration_ms": ms, "audio_type": "original", "from_draft": 0,
+                       "camera_position": -1, "media_folder": None, "media_type": "video",
+                       "original_media_type": 2, "original_segment_hash": None,
+                       "is_remix": False, "has_reusable_template_asset": False}]},
+                   "clips_audio_metadata": {"original": {"volume_level": 1.0}},
+                   "additional_audio_info": {"has_voiceover_attribution": 0},
+                   "edits": {"filter_type": 0, "filter_strength": 1.0},
+                   "capture_type": "clips_v2", "clips_creation_entry_point": "clips",
+                   "camera_entry_point": "71", "audience": "default",
+                   "include_e2ee_mentioned_user_list": "1", "hide_from_profile_grid": "false",
+                   "original_width": int(m.get("width") or 0), "original_height": int(m.get("height") or 0),
+                   "extra": {"source_width": int(m.get("width") or 0), "source_height": int(m.get("height") or 0)},
+                   "audio_muted": False, "poster_frame_index": 70}
+        return self._form("/api/v1/media/configure_to_clips/?video=1", payload)
+
+    def account_edit(self, **fields):
+        return self._form("/api/v1/accounts/edit_profile/", fields)
+
+    def set_biography(self, biography):
+        return self._form("/api/v1/accounts/set_biography/", {"raw_text": biography})
+
+    def change_profile_picture(self, image_bytes, upload_id):
+        self.upload_photo("profile_picture", image_bytes, upload_id)
+        return self._form("/api/v1/accounts/change_profile_picture/", {"upload_id": str(upload_id)})
+
+
+# ────────────────────────────────────────────────────────────────
+# установка на клиент legacy client
+# ────────────────────────────────────────────────────────────────
+def check_http2(session: IosSession, host: str = "i.instagram.com") -> bool:
+    """
+    Живая проверка: поднимается ли HTTP/2 до Instagram через текущий прокси.
+
+    Возвращает True только при реальном h2. На HTTP/1.1 — False и строка
+    в лог: молча ехать по HTTP/1.1 с отпечатком Safari нельзя.
+    """
+    try:
+        r = session.get(f"https://{host}/", timeout=20)
+        ok = r.http_version == HTTP_VERSION_2
+        if not ok:
+            log.warning("TLS: %s ответил версией %s, а не HTTP/2",
+                        host, r.http_version)
+        return ok
+    except Exception as exc:  # noqa: BLE001
+        log.warning("TLS: проверка HTTP/2 не прошла (%s): %s",
+                    host, str(exc)[:160])
+        return False
+
+
+def describe() -> dict:
+    """Что доступно в окружении — для настроек и отчёта."""
+    profile = pick_ios_profile()
+    return {
+        "curl_cffi": curl_cffi_available(),
+        "profile": profile,
+        "required_profile": REQUIRED_PROFILE,
+        "profile_ok": profile == REQUIRED_PROFILE,
+        "transport": "curl_cffi",
+        "http_version": DEFAULT_HTTP_VERSION,
+        "requests_fallback": False,
+        "ok": bool(profile),
+    }
+
