@@ -18,6 +18,10 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -36,21 +40,28 @@ jobs:
         run: choco install innosetup --yes --no-progress
 
       # Шаги разнесены по отдельным задачам: падение видно по названию шага,
-      # а не по общей команде «python build/build_windows.py».
+      # а не по общей команде «python build/build_windows.py». Обёртка
+      # ci_step.sh при падении публикует хвост лога в issue — логи Actions
+      # из песочницы недоступны, а причину иначе не увидеть.
       - name: 1/5 PyInstaller
-        run: python build/build_windows.py --step pyinstaller
+        shell: bash
+        run: bash build/ci_step.sh "1/5 PyInstaller" python build/build_windows.py --step pyinstaller
 
       - name: 2/5 Файлы программы
-        run: python build/build_windows.py --step files
+        shell: bash
+        run: bash build/ci_step.sh "2/5 Файлы программы" python build/build_windows.py --step files
 
       - name: 3/5 Портативный архив
-        run: python build/build_windows.py --step zip
+        shell: bash
+        run: bash build/ci_step.sh "3/5 Портативный архив" python build/build_windows.py --step zip
 
       - name: 4/5 Установщик Inno Setup
-        run: python build/build_windows.py --step installer
+        shell: bash
+        run: bash build/ci_step.sh "4/5 Установщик Inno Setup" python build/build_windows.py --step installer
 
       - name: 5/5 Манифест update.json
-        run: python build/build_windows.py --step manifest
+        shell: bash
+        run: bash build/ci_step.sh "5/5 Манифест update.json" python build/build_windows.py --step manifest
 
       - name: Версия
         id: ver
