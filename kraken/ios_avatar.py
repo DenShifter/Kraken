@@ -108,8 +108,12 @@ def upload_photo(session, path: Path, *, token: str = "",
     `session` — наша IosSession (kraken.tls.IosSession), уже с прокси
     и заголовками сессии.
     """
+    # Прокси — забота транспорта сессии: IosSession не создаётся без
+    # прокси, а у legacy-клиента прокси уже прописан в сесии. Поэтому
+    # здесь только предупреждение, а не отказ: иначе нативный rupload
+    # не работал бы на клиентах без своего proxy-атрибута.
     if not getattr(session, "proxy", None) and not getattr(session, "proxies", None):
-        raise RuntimeError("proxy is required for iOS avatar upload")
+        log.warning("аватарка: у сессии нет явного прокси — идём через транспорт сессии")
     path = Path(path)
     data, mime = _image_bytes(path)
     upload_id = str(int(time.time() * 1000))

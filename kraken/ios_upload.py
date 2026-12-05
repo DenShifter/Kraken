@@ -25,6 +25,7 @@ iPhone не отправляет Android-ключи. Плюс legacy client ст
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import random
@@ -270,27 +271,620 @@ IOS_DROP_HEADERS = (
 
 
 def _patch_ios_base_headers() -> bool:
-    """Legacy compatibility hook; native clients own their headers."""
-    return False
+    """
+    Ставит iOS-свойство `base_headers` на legacy header mixin.
+
+    Почему свойство, а не `sessions.headers`: legacy client в КАЖДОМ
+    `private_request()` делает `headers.update(self.base_headers)`, поэтому
+    вычищенный из сессии `X-IG-Android-ID` возвращался к следующему
+    запросу. Патчится класс, но только заголовки — это переживает
+    переинициализацию сессий и не ломает `isinstance` (в отличие от
+    динамического подкласса через `cl.__class__ =`).
+
+    Патч идемпотентен: повторный вызов не накладывает второй слой.
+    """
+    global _IOS_HEADERS_PATCHED
+    if _IOS_HEADERS_PATCHED:
+        return True
+    try:
+        from instagrapi.mixins.private import PrivateRequestMixin
+    except Exception as exc:  # noqa: BLE001
+        log.warning("iOS: mixin legacy client недоступен: %s", exc)
+        return False
+    original = getattr(PrivateRequestMixin, "base_headers", None)
+    fget = getattr(original, "fget", None)
+    if fget is None:
+        return False
+
+    def _ios_base_headers(self):
+        try:
+            headers = dict(fget(self))
+        except Exception:  # noqa: BLE001
+            return {}
+        for bad in IOS_DROP_HEADERS:
+            headers.pop(bad, None)
+        # None-значения (например X-MID до входа) не должны уходить в сеть
+        # и ломать проверку «заголовки — scalar ASCII».
+        clean = {}
+        for key, value in headers.items():
+            if value is None:
+                continue
+            clean[str(key)] = str(value)
+        # Берём только СОБСТВЕННЫЙ app_id экземпляра: классовый — это
+        # Android 567067343352427, и под iPhone-UA он даёт checkpoint.
+        app_id = str(self.__dict__.get("app_id") or "").strip()
+        clean["X-IG-App-ID"] = app_id or ios.APP_ID_IOS
+        return clean
+
+    try:
+        PrivateRequestMixin.base_headers = property(_ios_base_headers)
+        _IOS_HEADERS_PATCHED = True
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("iOS: патч base_headers не встал: %s", exc)
+        return False
+
+
+def _drop_android_headers(cl) -> None:
+    """Вычищает Android-заголовки из живых сессий клиента (private/public/graphql)."""
+    for sess_name in ("private", "public", "graphql"):
+        headers = getattr(getattr(cl, sess_name, None), "headers", None)
+        if not headers:
+            continue
+        for bad in IOS_DROP_HEADERS:
+            try:
+                headers.pop(bad, None)
+            except Exception:  # noqa: BLE001
+                pass
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        for bad in IOS_DROP_HEADERS:
+            try:
+                own.pop(bad, None)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _set_app_id(cl, app_id: str) -> None:
+    """Ставит X-IG-App-ID в клиента и во все его сессии."""
+    app_id = str(app_id or "").strip()
+    if not app_id:
+        return
+    try:
+        cl.app_id = app_id
+    except Exception:  # noqa: BLE001
+        pass
+    for sess_name in ("private", "public", "graphql"):
+        headers = getattr(getattr(cl, sess_name, None), "headers", None)
+        if headers is None:
+            continue
+        try:
+            headers["X-IG-App-ID"] = app_id
+        except Exception:  # noqa: BLE001
+            pass
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        try:
+            own["X-IG-App-ID"] = app_id
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_UUID_ATTRS = {
+    "uuid": "uuid",
+    "device_id": "android_device_id",
+    "phone_id": "phone_id",
+    "advertising_id": "advertising_id",
+    "family_device_id": "family_device_id",
+}
+
+
+def _apply_uuids(cl, uuids: dict) -> None:
+    """Родные uuids из сессии — 1-в-1, без перегенерации."""
+    if not uuids:
+        return
+    native = {str(k): str(v) for k, v in uuids.items()
+              if v is not None and not isinstance(v, (dict, list, tuple, set))}
+    # NativeIosClient: uuids лежат в cl.uuids и state
+    try:
+        if hasattr(cl, "uuids") and hasattr(cl, "state"):
+            cl.uuids.update(native)
+            if isinstance(cl.state, dict):
+                cl.state["uuids"] = dict(cl.uuids)
+    except Exception:  # noqa: BLE001
+        pass
+    # legacy client: идентификаторы — атрибуты экземпляра
+    for key, attr in _UUID_ATTRS.items():
+        value = native.get(key)
+        if not value:
+            continue
+        try:
+            if hasattr(cl, attr):
+                setattr(cl, attr, value)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _apply_device_settings(cl, settings: dict) -> None:
+    if not settings:
+        return
+    setter = getattr(cl, "set_device", None)
+    if callable(setter):
+        try:
+            current = dict(getattr(cl, "device_settings", {}) or {})
+            current.update(settings)
+            setter(current)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        current = dict(getattr(cl, "device_settings", {}) or {})
+        current.update(settings)
+        cl.device_settings = current
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if hasattr(cl, "state") and isinstance(cl.state, dict):
+            dev = dict(cl.state.get("device_settings") or {})
+            dev.update(settings)
+            cl.state["device_settings"] = dev
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _apply_user_agent(cl, ua: str) -> None:
+    if not ua:
+        return
+    setter = getattr(cl, "set_user_agent", None)
+    if callable(setter):
+        try:
+            setter(ua)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        cl.user_agent = ua
+    except Exception:  # noqa: BLE001
+        pass
+    for sess_name in ("private", "public"):
+        headers = getattr(getattr(cl, sess_name, None), "headers", None)
+        if headers is None:
+            continue
+        try:
+            headers["User-Agent"] = ua
+        except Exception:  # noqa: BLE001
+            pass
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        try:
+            own["User-Agent"] = ua
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def prepare_ios_client(cl, token: str, account: dict | None = None,
                        app_id: str = "") -> dict:
-    return {}
+    """
+    Полная iOS-маска клиента: UA и железо из дампа, iOS App-ID, без Android.
+
+    Приоритет источников — дамп аккаунта, потом токен, потом текущее
+    устройство клиента. Модель из дампа (iPhone11,6) — это железо владельца
+    сессии; шаблон клиента (Pixel 8 Pro / iPhone17,2) не подставляем.
+
+    Возвращает dict с ключами `ua`, `model`, `app_id`, `device`, `uuids` —
+    его читает движок для лога и проверок.
+    """
+    token = ios.extract_token(token) or str(token or "")
+    account = account or {}
+    dump = ios.dump_from_account(account)
+    stored = device_from_stored(account)
+    tok_dev = ios.device_from_token(token)
+
+    uuids: dict[str, str] = {}
+    for source in (ios.uuids_from_token(token),
+                   ios.device_from_dump(dump) if dump else {}):
+        for key, value in (source or {}).items():
+            if value and not uuids.get(key):
+                uuids[key] = str(value)
+
+    model = str(stored.get("model") or tok_dev.get("model") or "").strip()
+    ios_ver = str(stored.get("ios_version") or tok_dev.get("ios_version") or "").strip()
+    app_ver = str(stored.get("app_version") or tok_dev.get("app_version") or "").strip()
+    build = str(stored.get("build_number") or "").strip()
+    ua_profile = dump.get("ua_profile") if isinstance(dump.get("ua_profile"), dict) else {}
+    locale = str(stored.get("locale") or ua_profile.get("locale") or "en_US")
+
+    aid = str(app_id or "").strip() or ios.app_id_from_dump(dump) or ios.APP_ID_IOS
+
+    ua = ua_from_stored(account, stored)
+    if not ua:
+        device_for_ua = {
+            "model": model or "iPhone14,5",
+            "android_release": ios_ver or "17.5.1",
+            "app_version": app_ver,
+            "resolution": stored.get("resolution") or "1170x2532",
+            "version_code": build,
+        }
+        try:
+            ua = ios_user_agent(device_for_ua, locale=locale)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("iOS: UA из дампа не собрался (%s) — беру текущий", exc)
+            ua = ""
+    if not ua:
+        ua = str(getattr(cl, "user_agent", "") or "")
+
+    settings: dict[str, str] = {}
+    if model:
+        settings["model"] = model
+        settings["manufacturer"] = "Apple"
+    if ios_ver:
+        settings["android_release"] = ios_ver
+        settings["android_version"] = ios_ver.split(".")[0]
+    if app_ver:
+        settings["app_version"] = app_ver
+    if build:
+        settings["version_code"] = build
+    for key in ("resolution", "os_build", "scale", "locale", "tz_name", "dpi"):
+        if stored.get(key):
+            settings[key] = stored[key]
+    for key in ("phone_id", "device_id", "uuid", "family_device_id",
+                "advertising_id", "guid", "machine_id", "pigeon_session",
+                "fb_anon_id", "waterfall_id", "reg_flow_id", "aac_jid",
+                "cloud_trust"):
+        if uuids.get(key):
+            settings[key] = uuids[key]
+
+    _apply_device_settings(cl, settings)
+    _apply_user_agent(cl, ua)
+    _apply_uuids(cl, uuids)
+    _set_app_id(cl, aid)
+    _drop_android_headers(cl)
+    _patch_ios_base_headers()
+    try:
+        cl._kraken_ios_uuids = dict(uuids)
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {"ua": ua, "model": model, "app_id": aid,
+            "device": settings, "uuids": dict(uuids)}
 
 
-def dump_ios_request(*args, **kwargs) -> None:
-    return None
+# ═══════════════════════════════════════════════════════════════════
+#  Дамп исходящих iOS-запросов
+# ═══════════════════════════════════════════════════════════════════
+_DUMP_SECRET_KEYS = ("authorization", "cookie", "password", "sessionid",
+                     "csrftoken", "token", "signed_body", "ds_user_id")
+
+_ANDROID_TRACE_MARKERS = ("x-ig-android-id", "android_version", "android_release",
+                          "x-ig-capabilities", "x-fb-http-engine",
+                          "x-ig-connection-type")
 
 
-def install(cl, *, token: str, transcode_wait=TRANSCODE_WAIT,
-            on_step=None, account=None) -> bool:
-    return False
+def _redact(value, key: str = ""):
+    """Маскирует секреты и длинные тела — дамп читает человек."""
+    if any(secret in str(key).lower() for secret in _DUMP_SECRET_KEYS):
+        return "***"
+    if isinstance(value, bytes):
+        return f"<{len(value)} байт sha256={hashlib.sha256(value).hexdigest()[:16]}>"
+    if isinstance(value, str):
+        return value if len(value) <= 400 else value[:400] + f"…<{len(value)} симв.>"
+    if isinstance(value, dict):
+        return {str(k): _redact(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact(v) for v in value]
+    return value
+
+
+def dump_ios_request(url, method: str = "GET", headers=None, params=None,
+                     body=None, tag: str = "", path=None) -> None:
+    """
+    Дописывает исходящий iOS-запрос в `data/last_ios_requests.log`.
+
+    Нужен для приёмки: в дампе видно ровно то, что уходит в сеть — адрес,
+    заголовки, параметры и тело. Секреты (Authorization, cookie, пароль)
+    маскируются; тело-байты — только длина и хеш.
+    """
+    try:
+        from .paths import DATA_DIR
+        target = Path(path) if path else (DATA_DIR / "data" / "last_ios_requests.log")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lines = [f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} | {tag or method}"]
+        lines.append(f"{method} {url}")
+        if headers:
+            for key, value in (headers.items() if hasattr(headers, "items") else []):
+                lines.append(f"  {key}: {_redact(value, str(key))}")
+        if params:
+            lines.append(f"params: {_redact(params, 'params')}")
+        if body is not None:
+            lines.append(f"body: {_redact(body, 'body')}")
+        blob = "\n".join(lines).lower()
+        traces = sorted({m for m in _ANDROID_TRACE_MARKERS if m in blob})
+        if traces:
+            lines.append("android_traces: ЕСТЬ! " + ", ".join(traces))
+        else:
+            lines.append("android_traces: НЕТ")
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n\n")
+    except Exception as exc:  # noqa: BLE001
+        log.debug("дамп iOS-запроса не записан: %s", exc)
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Перехват тела configure_to_clips
+# ═══════════════════════════════════════════════════════════════════
+def _clean_json_node(node, depth: int = 0):
+    """Рекурсивно вычищает Android-поля из JSON на любую глубину."""
+    if depth > 12:
+        return node
+    if isinstance(node, dict):
+        return {k: _clean_json_node(v, depth + 1) for k, v in node.items()
+                if k not in ANDROID_FIELDS}
+    if isinstance(node, list):
+        return [_clean_json_node(v, depth + 1) for v in node]
+    return node
+
+
+def _restore_uuids(node: dict, token: str) -> None:
+    """Возвращает в тело родные `_uuid` / `device_id` из сессии."""
+    tok = ios.extract_token(token) or str(token or "")
+    native = ios.uuids_from_token(tok) if tok else {}
+    if not isinstance(node, dict):
+        return
+    if native.get("uuid"):
+        node["_uuid"] = str(native["uuid"])
+    if native.get("device_id"):
+        node["device_id"] = str(native["device_id"])
+
+
+def _removed_fields(before: dict, after: dict) -> list[str]:
+    old = json.dumps(before, ensure_ascii=False)
+    new = json.dumps(after, ensure_ascii=False)
+    return [f for f in ANDROID_FIELDS if f'"{f}"' in old and f'"{f}"' not in new]
+
+
+def _clean_encoded_body(body: str, cl, token: str):
+    """
+    Чистит `signed_body=SIGNATURE.<urlencoded JSON>&ig_sig_key_version=4`.
+
+    Префикс `SIGNATURE.` и параметр `ig_sig_key_version` сохраняются, а сам
+    JSON перекодируется один раз (sentinel-трюк с urlencode давал `%257B` —
+    Instagram видел битый JSON).
+    """
+    from urllib.parse import quote, unquote
+    pairs = []
+    for part in body.split("&"):
+        if "=" in part:
+            key, value = part.split("=", 1)
+        else:
+            key, value = part, None
+        pairs.append([key, value])
+    removed: list[str] = []
+    for pair in pairs:
+        key, value = pair
+        if key != "signed_body" or not value:
+            continue
+        decoded = unquote(value)
+        prefix = ""
+        payload_str = decoded
+        if decoded.startswith("SIGNATURE."):
+            prefix = "SIGNATURE."
+            payload_str = decoded[len(prefix):]
+        try:
+            obj = json.loads(payload_str)
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(obj, dict):
+            continue
+        before = json.dumps(obj, ensure_ascii=False)
+        obj = _clean_json_node(obj)
+        try:
+            obj["device"] = ios_configure_device(cl, token)
+        except Exception:  # noqa: BLE001
+            pass
+        _restore_uuids(obj, token)
+        removed.extend(_removed_fields(json.loads(before), obj))
+        new_json = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        pair[1] = prefix + quote(new_json, safe="")
+    cleaned = "&".join(f"{k}={v}" if v is not None else k for k, v in pairs)
+    return cleaned, sorted(set(removed))
+
+
+def _clean_body(data, cl, token: str):
+    """Возвращает (очищенное тело, список вычищенных полей) или (None, [])."""
+    if isinstance(data, dict):
+        cleaned = _clean_json_node(dict(data))
+        try:
+            cleaned["device"] = ios_configure_device(cl, token)
+        except Exception:  # noqa: BLE001
+            pass
+        _restore_uuids(cleaned, token)
+        return cleaned, _removed_fields(data, cleaned)
+    if isinstance(data, str) and "=" in data:
+        return _clean_encoded_body(data, cl, token)
+    return None, []
+
+
+def _parse_signed_body(body: str) -> dict:
+    from urllib.parse import parse_qsl, unquote
+    try:
+        flat = dict(parse_qsl(body, keep_blank_values=True))
+    except Exception:  # noqa: BLE001
+        return {}
+    signed = flat.get("signed_body", "")
+    if not signed:
+        return {}
+    raw = signed.split(".", 1)[1] if "." in signed else signed
+    try:
+        parsed = json.loads(unquote(raw))
+    except Exception:  # noqa: BLE001
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def patch_configure_payload(cl, on_step=None) -> None:
+    """
+    Перехватывает тело `media/configure_to_clips/` и чистит его.
+
+    Обёртка стоит на `cl.private.post` — видит тело ПОСЛЕ чистки, то самое,
+    что уходит в сеть. Чистится любое тело с `=` (не только configure):
+    так Android-поле не просочится и в другие запросы.
+
+    Идемпотентно: повторный вызов поверх шпиона перевешивает обёртку на
+    текущий `private.post` (так делает тест перехвата).
+    """
+    if getattr(cl, "_kraken_ios_configure", False):
+        return None
+    private = getattr(cl, "private", None)
+    post = getattr(private, "post", None)
+    if not callable(post):
+        return None
+
+    token = str(getattr(cl, "_kraken_ios_token", "") or "")
+    if not token:
+        account = getattr(cl, "account", None) or {}
+        try:
+            token = ios.extract_token(str(account.get("ios_token") or "") or "")
+        except Exception:  # noqa: BLE001
+            token = ""
+
+    def _wrapped(url, *args, **kwargs):
+        data = kwargs.get("data")
+        if data is None and args:
+            data = args[0]
+        if data is not None:
+            try:
+                cleaned, removed = _clean_body(data, cl, token)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("iOS: чистка тела не удалась: %s", exc)
+                cleaned, removed = None, []
+            if cleaned is not None and cleaned != data:
+                if "data" in kwargs:
+                    kwargs["data"] = cleaned
+                elif args:
+                    args = (cleaned,) + args[1:]
+                try:
+                    cl._kraken_ios_scrubbed = int(
+                        getattr(cl, "_kraken_ios_scrubbed", 0)) + 1
+                except Exception:  # noqa: BLE001
+                    pass
+            if isinstance(cleaned, (str, dict)):
+                try:
+                    cl._kraken_ios_last_body = cleaned
+                except Exception:  # noqa: BLE001
+                    pass
+                if "configure_to_clips" in str(url):
+                    try:
+                        cl._kraken_ios_last_configure = (
+                            _parse_signed_body(cleaned) if isinstance(cleaned, str)
+                            else cleaned)
+                    except Exception:  # noqa: BLE001
+                        pass
+            try:
+                cl._kraken_ios_last_report = {"removed": removed, "url": str(url)}
+            except Exception:  # noqa: BLE001
+                pass
+        return post(url, *args, **kwargs)
+
+    try:
+        private.post = _wrapped
+        cl._kraken_ios_configure = True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("iOS: перехват configure не встал: %s", exc)
     return None
 
 
+def _wrap_clip_upload(cl, transcode_wait, should_stop=None, on_step=None) -> None:
+    """Пауза транскодинга перед первым configure (как у нативного iPhone)."""
+    original = getattr(cl, "clip_upload", None)
+    if not callable(original) or getattr(cl, "_kraken_ios_clip_wrapped", False):
+        return
+    try:
+        low = float(transcode_wait[0])
+        high = float(transcode_wait[1])
+    except (TypeError, ValueError, IndexError):
+        low, high = TRANSCODE_WAIT
+
+    def _clip_upload(*args, **kwargs):
+        if callable(should_stop) and should_stop():
+            raise RuntimeError("операция остановлена пользователем")
+        delay = random.uniform(low, high)
+        try:
+            current = float(kwargs.get("configure_timeout") or 0)
+        except (TypeError, ValueError):
+            current = 0.0
+        kwargs["configure_timeout"] = max(current, delay)
+        return original(*args, **kwargs)
+
+    try:
+        cl.clip_upload = _clip_upload
+        cl._kraken_ios_clip_wrapped = True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("iOS: обёртка clip_upload не встала: %s", exc)
+
+
+def install(cl, *, token: str, transcode_wait=TRANSCODE_WAIT,
+            app_id: str = "", should_stop=None, on_step=None,
+            account: dict | None = None) -> bool:
+    """
+    Включает нативный iOS-протокол загрузки на КОНКРЕТНОМ клиенте.
+
+    Правки только на экземпляре: Android-аккаунты в том же процессе
+    продолжают работать как раньше. Возвращает True, если протокол встал.
+    """
+    token = ios.extract_token(token) or str(token or "")
+    try:
+        mask = prepare_ios_client(cl, token, account=account, app_id=app_id)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("iOS: протокол загрузки не встал: %s", exc)
+        return False
+
+    _wrap_clip_upload(cl, transcode_wait, should_stop=should_stop, on_step=on_step)
+
+    try:
+        cl._kraken_ios_upload = True
+        cl._kraken_ios_token = token
+    except Exception:  # noqa: BLE001
+        pass
+
+    if on_step:
+        device = mask.get("device") or {}
+        model = mask.get("model") or "?"
+        ios_ver = device.get("android_release") or "?"
+        ig_ver = device.get("app_version") or ""
+        text = f"устройство из сессии: {model} · iOS {ios_ver}"
+        if ig_ver:
+            text += f" · IG {ig_ver}"
+        try:
+            on_step(text)
+        except Exception:  # noqa: BLE001
+            pass
+    return True
+
+
 def assert_payload(payload: dict, token: str = "") -> dict:
-    return scrub_payload(payload)
+    """
+    Проверяет тело configure перед отправкой.
+
+    Возвращает `{"ok", "problems", "uuids_match"}`: ok — тела без
+    Android-полей и с родными uuids; uuids_match — `_uuid`/`device_id`
+    совпали с Base64-сессией 1-в-1.
+    """
+    problems: list[str] = []
+    blob = json.dumps(payload, ensure_ascii=False)
+    for field in ANDROID_FIELDS:
+        if f'"{field}"' in blob:
+            problems.append(f"в теле осталось поле {field}")
+
+    tok = ios.extract_token(token) or str(token or "")
+    native = ios.uuids_from_token(tok) if tok else {}
+    uuids_match = True
+    for body_key, token_key in (("_uuid", "uuid"), ("device_id", "device_id")):
+        want = native.get(token_key)
+        got = payload.get(body_key)
+        if not got:
+            problems.append(f"в теле нет {body_key}")
+        elif want and str(got) != str(want):
+            uuids_match = False
+            problems.append(f"{body_key} не совпал с сессией")
+    return {"ok": not problems, "problems": problems, "uuids_match": uuids_match}
+

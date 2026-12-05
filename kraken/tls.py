@@ -47,10 +47,63 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from requests.structures import CaseInsensitiveDict
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 log = logging.getLogger("kraken.tls")
+
+
+class CaseInsensitiveDict(dict):
+    """Словарь заголовков без учёта регистра.
+
+    Заменяет requests.structures.CaseInsensitiveDict: сетевой слой не должен
+    зависеть от requests (гейт «ноль requests»). Ключи хранятся в нижнем
+    регистре, поиск/вставка/удаление регистронезависимы.
+    """
+
+    def __init__(self, data=None, **kwargs):
+        super().__init__()
+        if data:
+            self.update(data)
+        if kwargs:
+            self.update(kwargs)
+
+    @staticmethod
+    def _norm(key):
+        return key.lower() if isinstance(key, str) else key
+
+    def __setitem__(self, key, value):
+        super().__setitem__(self._norm(key), value)
+
+    def __getitem__(self, key):
+        return super().__getitem__(self._norm(key))
+
+    def __delitem__(self, key):
+        super().__delitem__(self._norm(key))
+
+    def __contains__(self, key):
+        return super().__contains__(self._norm(key))
+
+    def get(self, key, default=None):
+        return super().get(self._norm(key), default)
+
+    def setdefault(self, key, default=None):
+        return super().setdefault(self._norm(key), default)
+
+    def pop(self, key, *default):
+        return super().pop(self._norm(key), *default)
+
+    def update(self, other=(), **kwargs):
+        if hasattr(other, "items"):
+            for key, value in other.items():
+                self[key] = value
+        else:
+            for key, value in other:
+                self[key] = value
+        for key, value in kwargs.items():
+            self[key] = value
+
+    def copy(self):
+        return CaseInsensitiveDict(self)
 
 
 _SCHEMA_SECRET_KEYS = ("authorization", "cookie", "password", "sessionid",
