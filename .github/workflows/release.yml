@@ -34,8 +34,41 @@ jobs:
       - name: Inno Setup 6
         run: choco install innosetup --yes --no-progress
 
-      - name: Сборка релиза
-        run: python build/build_windows.py
+      # Шаги разнесены по отдельным задачам: падение видно по названию шага,
+      # а не по общей команде «python build/build_windows.py».
+      - name: 1/5 PyInstaller
+        run: python build/build_windows.py --step pyinstaller
+
+      - name: 2/5 Файлы программы
+        run: python build/build_windows.py --step files
+
+      - name: 3/5 Портативный архив
+        run: python build/build_windows.py --step zip
+
+      - name: 4/5 Установщик Inno Setup
+        run: python build/build_windows.py --step installer
+
+      - name: 5/5 Манифест update.json
+        run: python build/build_windows.py --step manifest
+
+      # Логи прогонов недоступны снаружи раннера (blob-хосты GitHub), поэтому
+      # при падении публикуем хвост лога в issue — иначе причину не увидеть.
+      - name: Диагностика падения
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $failed = gh run view ${{ github.run_id }} --json jobs --jq '.jobs[] | .steps[] | select(.conclusion == "failure") | .name'
+          if (-not $failed) { Write-Host 'падений нет'; exit 0 }
+          Write-Host "Упавшие шаги: $failed"
+          $log = gh run view ${{ github.run_id }} --log-failed 2>$null
+          $tail = ($log | Select-Object -Last 120) -join "`n"
+          Write-Host '----- ХВОСТ ЛОГА -----'
+          Write-Host $tail
+          $body = "Прогон: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}`n`nУпавшие шаги: $failed`n`n```text`n$tail`n```"
+          gh issue create --title "CI: сборка ${{ github.ref_name }} упала" --body $body
 
       - name: Версия
         id: ver

@@ -180,12 +180,52 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Шаги сборки. Отдельный запуск (`--step <имя>`) нужен CI: падение видно
+# по названию шага, а не по общей команде «python build/build_windows.py».
+STEPS = ("pyinstaller", "files", "zip", "installer", "manifest")
+
+
+def parse_step() -> str:
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg == "--step" and i + 1 < len(argv):
+            return argv[i + 1].strip()
+        if arg.startswith("--step="):
+            return arg.split("=", 1)[1].strip()
+    return ""
+
+
+def run_step(step: str, version: str) -> None:
+    if step == "pyinstaller":
+        build_executables()
+    elif step == "files":
+        copy_program_files()
+    elif step == "zip":
+        print(f"  {make_portable(version)}")
+    elif step == "installer":
+        print(f"  {make_installer(version)}")
+    elif step == "manifest":
+        installer = DIST / f"KRAKEN-Setup-{version}.exe"
+        portable = DIST / f"KRAKEN-{version}-win64.zip"
+        print(f"  {make_manifest(version, installer, portable)}")
+    else:
+        fail(f"неизвестный шаг: {step!r} (есть {', '.join(STEPS)})")
+
+
 def main() -> int:
     if os.name != "nt":
         fail("сборка Windows-релиза — только на Windows: "
              "запусти этот скрипт на своей машине или используй GitHub Actions")
 
     version = read_version()
+
+    step = parse_step()
+    if step:
+        print(f"[СТАРТ] {step} · KRAKEN {version}")
+        run_step(step, version)
+        print(f"[ГОТОВО] {step}")
+        return 0
+
     print("=" * 66)
     print(f"  СБОРКА KRAKEN {version}")
     print("=" * 66)
