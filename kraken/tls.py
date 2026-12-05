@@ -164,6 +164,10 @@ DEFAULT_HTTP_VERSION = 2
 # кодом: gzip и deflate. Это и есть штатный Safari-заголовок на iPhone в
 # том же порядке — отпечаток не страдает.
 DEFAULT_ACCEPT_ENCODING = "gzip, deflate"
+DEFAULT_IOS_USER_AGENT = (
+    "Instagram 457.0.0.34.70 (iPhone15,4; iOS 17_4_1; en_US; en; "
+    "scale=3.00; 1179x2556; 394815438) AppleWebKit/420+"
+)
 
 # ─────────── ТАЙМАУТЫ: ОБЫЧНЫЕ API ≠ МЕДИА ───────────
 #
@@ -226,6 +230,8 @@ FORBIDDEN_HEADERS = (
     "X-IG-Bandwidth-Speed-KBPS",
     "X-IG-Nav-Chain",
     "X-Device-Id",              # android-… ID; у iOS это в другом поле
+    "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-User", "Sec-Fetch-Dest",
+    "Sec-CH-UA", "Sec-CH-UA-Mobile", "Sec-CH-UA-Platform",
 )
 
 # Поля тела/параметров, которые отправляет только Android.
@@ -500,6 +506,20 @@ class _RequestInfo:
         self.headers = dict(headers or {})
 
 
+class RedirectResponseError(RuntimeError):
+    """Instagram sent a redirect that must be handled as an application error."""
+
+    def __init__(self, status_code: int, final_url: str, location: str,
+                 category: str):
+        self.status_code = status_code
+        self.final_url = final_url
+        self.location = location
+        self.category = category
+        super().__init__(
+            f"HTTP {status_code} redirect ({category}): {location} "
+            f"(final_url={final_url})")
+
+
 class IosResponse:
     """
     Ответ в форме, которую ждёт legacy client.
@@ -523,6 +543,30 @@ class IosResponse:
         self.headers = dict(raw.headers or {})
         self.raw_headers = dict(self.headers)
         self.raw_body = getattr(raw, "content", b"") or b""
+        if self.status_code in (301, 302, 303, 307, 308):
+            location = next(
+                (str(value or "") for key, value in self.raw_headers.items()
+                 if str(key).lower() == "location"), "")
+            location_lower = location.lower()
+            if "login" in location_lower:
+                category = "login"
+            elif "challenge" in location_lower:
+                category = "challenge"
+            elif "checkpoint" in location_lower:
+                category = "checkpoint"
+            elif "suspended" in location_lower:
+                category = "suspended"
+            elif "consent" in location_lower:
+                category = "consent"
+            elif "unsupportedbrowser" in location_lower:
+                category = "unsupportedbrowser"
+            else:
+                category = "redirect"
+            log.error(
+                "HTTP redirect: final_url=%s status=%s Location=%r category=%s",
+                self.url, self.status_code, location, category)
+            raise RedirectResponseError(
+                self.status_code, self.url, location, category)
         body = self.raw_body
         enc = ""
         for k, v in self.headers.items():
@@ -563,6 +607,13 @@ class IosResponse:
         headers = {str(k).lower(): v for k, v in self.raw_headers.items()}
         content_type = str(headers.get("content-type", ""))
         is_json = "application/json" in content_type.lower()
+        if not self.decoded_body and self.status_code != 200:
+            log.error(
+                "HTTP response has empty body: final_url=%s status=%s "
+                "Content-Type=%r",
+                self.url, self.status_code, content_type,
+            )
+            return None
         if not is_json:
             log.error(
                 "HTTP response is not JSON: final_url=%s status=%s "
@@ -632,7 +683,8 @@ class IosSession:
         from curl_cffi.requests import Session
         from curl_cffi import CurlHttpVersion
 
-        self.profile = profile or pick_ios_profile()
+        self.profile = (profile if profile in _FALLBACK_PROFILES
+                        else pick_ios_profile())
         if not self.profile:
             raise TransportUnavailable(
                 "ни один профиль Safari iOS не поддерживается сборкой "
@@ -874,6 +926,10 @@ class IosSession:
         merged["Accept-Encoding"] = DEFAULT_ACCEPT_ENCODING
         # ZERO-ANDROID: последний рубеж перед сетью
         merged, android_gone = scrub_headers(merged)
+        # scrub_headers возвращает обычный dict с ключами в нижнем
+        # регистре — возвращаем регистронезависимость, иначе блок
+        # чистки ниже (Authorization/Cookie/User-Agent) не увидит поля.
+        merged = CaseInsensitiveDict(merged)
         if android_gone:
             self.stats["android_headers_blocked"] += len(android_gone)
             log.debug("TLS: заблокированы Android-заголовки: %s",
@@ -882,6 +938,21 @@ class IosSession:
             params, params_gone = scrub_params(params)
             if params_gone:
                 self.stats["android_params_blocked"] += len(params_gone)
+        # i.instagram.com принимает API-запросы как нативный клиент. Убираем
+        # браузерные признаки и HTML Accept, а для IGT:2 не отправляем Cookie:
+        # Bearer-токен является единственным источником авторизации.
+        if urlparse(url).hostname == "i.instagram.com":
+            for key in tuple(merged):
+                if str(key).lower().startswith("sec-"):
+                    merged.pop(key, None)
+            if "text/html" in str(merged.get("Accept", "")).lower():
+                merged["Accept"] = "*/*"
+            if str(merged.get("Authorization", "")).lower().startswith("bearer igt:2"):
+                merged.pop("Cookie", None)
+            user_agent = str(merged.get("User-Agent", "") or "")
+            if not user_agent.startswith("Instagram ") or "iPhone" not in user_agent:
+                merged["User-Agent"] = DEFAULT_IOS_USER_AGENT
+
         headers = merged
 
         # Capture the final wire-level schema after all iOS cleanup and
@@ -1040,6 +1111,8 @@ class NativeIosClient:
         s = self.state
         u = self.uuids
         ua = s.get("user_agent") or s.get("ua") or ""
+        if not str(ua).startswith("Instagram ") or "iPhone" not in str(ua):
+            ua = DEFAULT_IOS_USER_AGENT
         locale = s.get("locale") or u.get("locale") or "en_US"
         auth = s.get("authorization") or s.get("authorization_data") or {}
         if isinstance(auth, dict):

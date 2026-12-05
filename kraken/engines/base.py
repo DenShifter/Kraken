@@ -256,6 +256,30 @@ def classify_exception(exc: Exception) -> EngineError:
     name = type(exc).__name__
     text = str(exc).lower()
 
+    # Редирект Instagram — это ответ приложения, а не ошибка JSON/сжатия.
+    # TLS-слой уже сохранил статус, final_url и Location в исключении.
+    if name == "RedirectResponseError":
+        category = str(getattr(exc, "category", "redirect") or "redirect")
+        location = str(getattr(exc, "location", "") or "")
+        status = getattr(exc, "status_code", "?")
+        final_url = str(getattr(exc, "final_url", "") or "")
+        if category == "unsupportedbrowser":
+            message = (f"Instagram вернул HTTP {status}: неподходящий клиент. "
+                       "Забракованы браузерные заголовки или TLS-профиль "
+                       f"iOS-клиента. Location: {location or '<пустой>'}; "
+                       f"final_url: {final_url}")
+            kind = ErrorKind.NETWORK
+        else:
+            message = (f"Instagram вернул HTTP {status}: редирект {category}. "
+                       f"Location: {location or '<пустой>'}; "
+                       f"final_url: {final_url}")
+            kind = (ErrorKind.SESSION if category == "login"
+                    else ErrorKind.CHALLENGE if category in (
+                        "challenge", "checkpoint", "suspended", "consent")
+                    else ErrorKind.UNKNOWN)
+        return EngineError(message, kind, retryable=(kind == ErrorKind.UNKNOWN),
+                           raw=exc, short=message)
+
     # ═══ ПРОКСИ ОТКАЗАЛ В АВТОРИЗАЦИИ (HTTP 407) ═══
     # Самый коварный случай: `curl: (7) CONNECT tunnel failed, response 407`.
     # Здесь нет слова "proxy", поэтому прежние проверки его не ловили —
@@ -339,6 +363,11 @@ def classify_exception(exc: Exception) -> EngineError:
             f"До Instagram запрос не дошёл — аккаунт жив.",
             ErrorKind.PROXY, retryable=True, raw=exc,
             short="прокси не отвечает — нужен другой адрес")
+
+    # HTML от Instagram должен дойти до UI с реальным URL/title, а не
+    # попасть в общий текст про сжатие или потерянный JSON.
+    if "получен html-ответ" in text:
+        return EngineError(str(exc), ErrorKind.NETWORK, retryable=True, raw=exc)
 
     # --- прокси отдал HTML-заглушку или 429 ---
     # Такое приходит от провайдера/шлюза, а НЕ от Instagram. Раньше это
