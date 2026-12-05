@@ -68,6 +68,8 @@ jobs:
             --jq '.jobs[].steps[] | select(.conclusion=="failure") | .name')
           if [ -z "$failed" ]; then echo "падений нет"; exit 0; fi
           echo "Упавшие шаги: $failed"
+          # логи появляются только после завершения прогона — ждём
+          gh run watch "$RUN_ID" --repo "$REPO" --exit-status >/dev/null 2>&1 || true
           gh run view "$RUN_ID" --repo "$REPO" --log-failed > /tmp/failed.log 2>&1 || true
           echo '----- ХВОСТ ЛОГА -----'
           tail -n 120 /tmp/failed.log
@@ -77,6 +79,9 @@ jobs:
             echo "Упавшие шаги: $failed"
             echo
             echo '```text'
+            grep -nE "ERROR|Error|Traceback|error:|Exception|FAILED|failed" \
+              /tmp/failed.log | tail -n 40 || true
+            echo
             tail -n 120 /tmp/failed.log
             echo '```'
           } > /tmp/issue.md
