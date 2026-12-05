@@ -927,8 +927,9 @@ class IosSession:
         # ZERO-ANDROID: последний рубеж перед сетью
         merged, android_gone = scrub_headers(merged)
         # scrub_headers возвращает обычный dict с ключами в нижнем
-        # регистре — возвращаем регистронезависимость, иначе блок
-        # чистки ниже (Authorization/Cookie/User-Agent) не увидит поля.
+        # регистре: без регистронезависимой обёртки блок чистки ниже
+        # (Authorization/Cookie/User-Agent) не увидит переданные поля —
+        # например Bearer-токен и Cookie ушли бы в сеть вместе.
         merged = CaseInsensitiveDict(merged)
         if android_gone:
             self.stats["android_headers_blocked"] += len(android_gone)
