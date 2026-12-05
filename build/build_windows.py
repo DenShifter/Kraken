@@ -196,6 +196,9 @@ def parse_step() -> str:
 
 
 def run_step(step: str, version: str) -> None:
+    # папка программы создаётся и при пошаговом запуске: шаг pyinstaller
+    # копирует в неё собранный exe, и без папки падает shutil.copy2
+    APP.mkdir(parents=True, exist_ok=True)
     if step == "pyinstaller":
         build_executables()
     elif step == "files":
