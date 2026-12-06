@@ -1,5 +1,9 @@
-"""Стенд для tests/test_tls_windows.py: TLS на 18443 + HTTP-прокси с auth на 18082."""
-import base64, http.server, socket, ssl, threading
+"""Стенд для tests/test_tls_windows.py: TLS на 18443 + HTTP-прокси с auth на 18082.
+
+Сертификат генерируется на месте: раньше тест зависел от файлов
+/tmp/tlsstand/{cert,key}.pem, которых на чистой машине нет.
+"""
+import base64, http.server, socket, ssl, tempfile, threading
 
 class TlsHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -43,13 +47,50 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         pipe(up, self.connection)
     def log_message(self, *a): pass
 
-if __name__ == "__main__":
+def _self_signed():
+    """Пишет самоподписанный сертификат и ключ во временные файлы."""
+    try:
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        import datetime
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+        cert = (x509.CertificateBuilder()
+                .subject_name(name).issuer_name(name)
+                .public_key(key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(datetime.datetime.utcnow() - datetime.timedelta(days=1))
+                .not_valid_after(datetime.datetime.utcnow() + datetime.timedelta(days=365))
+                .add_extension(x509.SubjectAlternativeName(
+                    [x509.DNSName("localhost")]), critical=False)
+                .sign(key, hashes.SHA256()))
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pem")
+        tmp.write(key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption()))
+        tmp.write(cert.public_bytes(serialization.Encoding.PEM))
+        tmp.close()
+        return tmp.name
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(f"не удалось создать сертификат: {exc}")
+
+
+def start_tls(port=18443, proxy_port=18082):
+    """TLS-сервер + CONNECT-прокси с Basic-auth; возвращает серверы."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain("/tmp/tlsstand/cert.pem", "/tmp/tlsstand/key.pem")
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 18443), TlsHandler)
+    ctx.load_cert_chain(_self_signed())
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), TlsHandler)
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    px = http.server.ThreadingHTTPServer(("127.0.0.1", 18082), ProxyHandler)
+    px = http.server.ThreadingHTTPServer(("127.0.0.1", proxy_port), ProxyHandler)
     threading.Thread(target=px.serve_forever, daemon=True).start()
+    return [srv, px]
+
+
+if __name__ == "__main__":
+    start_tls()
     print("стенд: TLS 18443 + прокси 18082 (user:pass)", flush=True)
     threading.Event().wait()

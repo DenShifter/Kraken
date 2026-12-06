@@ -80,9 +80,16 @@ chk("нет /discover/explore/ как рабочего эндпоинта",
     '("/discover/explore/"' not in src("kraken/engines/api_engine.py"))
 chk("нет /feed/reels_media/ как рабочего эндпоинта",
     '("/feed/reels_media/"' not in src("kraken/engines/api_engine.py"))
-chk("рабочие эндпоинты: timeline + clips/discover",
-    '("/feed/timeline/"' in src("kraken/engines/api_engine.py")
-    and '("/clips/discover/"' in src("kraken/engines/api_engine.py"))
+# Прогрев идёт через нативные эндпоинты iOS Mobile API (WARM_SOURCES),
+# а не через /feed/timeline/ — тот маршрут в нативной схеме не работает
+# (ClientNotFoundError). Проверяем и то, что мёртвые адреса убраны, и
+# то, что рабочие на месте.
+from kraken.engines.api_engine import ApiEngine as _AE
+_warm = [ep.lstrip("/") for _k, ep, _p, _l in _AE.WARM_SOURCES]
+chk("рабочие эндпоинты: нативные (Reels + Explore + clips)",
+    "clips/discover/" in _warm and any("explore" in ep for ep in _warm)
+    and not any("reels_media" in ep for ep in _warm),
+    f"источники={_warm}")
 
 # 1.3 URL собирается с /v1/ — иначе ClientNotFoundError
 def build_url(endpoint: str) -> str:

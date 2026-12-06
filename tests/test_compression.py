@@ -14,10 +14,18 @@ sys.path.insert(0, "/home/user/kraken")
 
 from kraken import tls  # noqa: E402
 
-# Стенд поднимается отдельно: python3 tests/stand_compression.py
-# (18500 — gzip/br/zstd/none, 18501 — эхо Accept-Encoding).
-# Без него 6 из 9 проверок падают «Could not connect to 127.0.0.1:18500».
-BASE = "http://127.0.0.1:18500"
+# Стенд поднимается сам (раньше требовался ручной запуск
+# stand_compression.py, из-за чего 6 из 9 проверок падали
+# «Could not connect to 127.0.0.1:18500»).
+try:
+    import stand_compression as _sc
+    _SERVERS = _sc.start_compression()
+    BASE = f"http://127.0.0.1:{_SERVERS[0].server_address[1]}"
+    ECHO = f"http://127.0.0.1:{_SERVERS[1].server_address[1]}"
+except Exception as exc:  # noqa: BLE001
+    print(f"  стенд сжатия не поднялся: {type(exc).__name__}: {exc}")
+    BASE = "http://127.0.0.1:18500"
+    ECHO = "http://127.0.0.1:18501"
 EXPECTED = {
     "status": "ok",
     "num_results": 3,
@@ -28,7 +36,9 @@ results = []
 
 def make_session():
     """Сессия ровно как у instagrapi: наш транспорт на обоих схемах."""
-    s = tls.IosSession()
+    # прокси обязателен (прямой выход запрещён); 127.0.0.1 входит в
+    # CurlOpt.NOPROXY, поэтому запросы идут напрямую на стенд
+    s = tls.IosSession(proxy="http://u:p@127.0.0.1:1")
     return s, s._session
 
 
@@ -65,7 +75,7 @@ def t_accept_encoding():
               headers={"Accept-Encoding": "zstd, deflate, gzip, br"}, timeout=15)
     seen = r.json().get("accept_encoding")
     # сервер в режиме /auto не эхо; проверяем через отдельный эхо-эндпоинт
-    r2 = s.get("http://127.0.0.1:18501/", timeout=15)
+    r2 = s.get(ECHO + "/", timeout=15)
     sent = r2.json().get("accept_encoding")
     assert sent == "gzip, deflate", f"ушло {sent!r}"
     return f"в сеть уходит {sent!r} (запрошено 'zstd, deflate, gzip, br')"
@@ -78,7 +88,9 @@ def t_engine_path():
            "password": "", "proxy": "", "enabled": 1}
     st = {"device_platform": "ios", "ios_version": "auto", "tls_mode": "ios",
           "checker": True, "proxy_connect_timeout": 15, "request_timeout": 30}
-    eng = ApiEngine(acc, "/tmp/sess", None, st)
+    # 127.0.0.1 входит в CurlOpt.NOPROXY, поэтому запросы уходят напрямую,
+    # минуя заведомо мёртвый прокси — движок при этом собирается штатно.
+    eng = ApiEngine(acc, "/tmp/sess", "http://u:p@127.0.0.1:1", st)
     try:
         cl = eng._build()
         out = []
@@ -158,7 +170,7 @@ def t_cookies_not_blamed():
            "password": "", "proxy": "", "enabled": 1}
     st = {"device_platform": "ios", "ios_version": "auto", "tls_mode": "ios",
           "checker": True, "auth_mode": "cookies"}
-    eng = ApiEngine(acc, "/tmp/sess", None, st)
+    eng = ApiEngine(acc, "/tmp/sess", "http://u:p@127.0.0.1:1", st)
     eng._device = lambda: {"model": "iPhone17,2"}
     real_apply = cookies_mod.apply
     cookies_mod.apply = lambda cl, jar, **kw: None

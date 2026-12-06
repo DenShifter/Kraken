@@ -85,6 +85,7 @@ def build_executables() -> None:
     import importlib.util
     if importlib.util.find_spec("PyInstaller") is None:
         fail("PyInstaller не установлен: pip install pyinstaller")
+    prepare_brand()
 
     py = sys.executable
     # --specpath с .spec не сочетается (это опция makespec), поэтому спеки
@@ -123,6 +124,7 @@ def make_portable(version: str) -> Path:
 
 
 def make_installer(version: str) -> Path:
+    prepare_brand()
     iscc = shutil.which("iscc")
     if not iscc:
         for cand in (Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
@@ -195,6 +197,30 @@ def parse_step() -> str:
     return ""
 
 
+def parse_debug_console() -> bool:
+    """--debug-console: окно консоли у exe (по умолчанию скрыта)."""
+    return "--debug-console" in sys.argv[1:]
+
+
+def prepare_brand() -> None:
+    """
+    Генерирует иконки/логотип из исходников в build/ и кладёт иконку в APP.
+
+    Без этого PyInstaller собирал бы exe со стандартной иконкой, а в
+    Inno-установщике не было бы картинок: спеки и .iss ссылаются на
+    конкретные файлы, которые должны существовать до сборки.
+    """
+    brand = HERE / "brand.py"
+    if not brand.exists():
+        fail(f"нет генератора брендинга: {brand}")
+    run([sys.executable, str(brand)])
+    icon = BUILD / "icon.ico"
+    if not icon.exists():
+        fail("brand.py не создал build/icon.ico")
+    APP.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(icon, APP / "icon.ico")
+
+
 def run_step(step: str, version: str) -> None:
     # папка программы создаётся и при пошаговом запуске: шаг pyinstaller
     # копирует в неё собранный exe, и без папки падает shutil.copy2
@@ -221,6 +247,9 @@ def main() -> int:
              "запусти этот скрипт на своей машине или используй GitHub Actions")
 
     version = read_version()
+
+    if parse_debug_console():
+        os.environ["KRAKEN_CONSOLE"] = "1"
 
     step = parse_step()
     if step:

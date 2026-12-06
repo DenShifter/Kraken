@@ -256,6 +256,87 @@ def classify_exception(exc: Exception) -> EngineError:
     name = type(exc).__name__
     text = str(exc).lower()
 
+    # instagrapi-исключения разбираем по ТИПУ, а не по тексту: у них
+    # `str(exc)` — это сырой ответ сервера, поэтому у экземпляра из теста
+    # или из обёртки там может быть заглушка («bad», «lg»). Раньше весь
+    # блок ниже был в `try/except` с `ie = None`, и при любом сбое
+    # импорта или аттрибута классификация молча пропускала типы:
+    # BadPassword -> UNKNOWN, LoginRequired -> UNKNOWN. Воркер видел
+    # «неизвестную ошибку» и менял прокси вместо того, чтобы сказать
+    # «неверный пароль». Поэтому импорт снаружи, а проверки — по MRO.
+    try:
+        from instagrapi import exceptions as ie
+    except Exception:  # noqa: BLE001
+        ie = None
+    ie_types = tuple(
+        t for t in (
+            getattr(ie, n, None) for n in (
+                "TwoFactorRequired", "BadPassword", "BadCredentials",
+                "ReloginAttemptExceeded", "SentryBlock",
+                "PleaseWaitFewMinutes", "RateLimitError", "FeedbackRequired",
+                "ClientThrottledError", "ProxyAddressIsBlocked",
+                "LoginRequired", "ClientLoginRequired",
+                "ClientUnauthorizedError", "ClientForbiddenError",
+                "ChallengeRequired", "ChallengeError",
+                "CaptchaChallengeRequired", "AccountSuspended",
+                "VideoTooLongException", "ClipNotUpload",
+                "VideoConfigureError", "ClipConfigureError", "ValidationError",
+                "ClientConnectionError", "ClientRequestTimeout",
+                "ClientIncompleteReadError",
+            )) if isinstance(t, type))
+    if ie_types and isinstance(exc, ie_types):
+        t2fa = getattr(ie, "TwoFactorRequired", None)
+        if t2fa is not None and isinstance(exc, t2fa):
+            return EngineError(
+                "Instagram требует код 2FA. Проверь секрет и время в системе.",
+                ErrorKind.AUTH, retryable=False, raw=exc)
+        if isinstance(exc, (getattr(ie, "BadPassword", type),
+                            getattr(ie, "BadCredentials", type),
+                            getattr(ie, "ReloginAttemptExceeded", type))):
+            return EngineError(
+                "Instagram не принял пароль или код. Проверь пароль, "
+                "секрет 2FA и что метод — «приложение-аутентификатор».",
+                ErrorKind.AUTH, retryable=False, raw=exc)
+        if isinstance(exc, (getattr(ie, "SentryBlock", type),
+                            getattr(ie, "PleaseWaitFewMinutes", type),
+                            getattr(ie, "RateLimitError", type),
+                            getattr(ie, "FeedbackRequired", type),
+                            getattr(ie, "ClientThrottledError", type))):
+            return EngineError(
+                "Instagram временно притормозил этот IP/аккаунт (антибот). "
+                "Не заходи 1–2 часа, потом пробуй снова. Смена IP помогает.",
+                ErrorKind.THROTTLE, retryable=False, raw=exc)
+        if isinstance(exc, (getattr(ie, "ProxyAddressIsBlocked", type),)):
+            return EngineError(
+                "Instagram блокирует прокси/IP. Смени прокси на мобильный "
+                "или резидентский и попробуй снова.",
+                ErrorKind.NETWORK, retryable=True, raw=exc)
+        if isinstance(exc, (getattr(ie, "LoginRequired", type),
+                            getattr(ie, "ClientLoginRequired", type),
+                            getattr(ie, "ClientUnauthorizedError", type),
+                            getattr(ie, "ClientForbiddenError", type))):
+            return EngineError(
+                "Сессия не действительна — нужен вход заново.",
+                ErrorKind.SESSION, retryable=True, raw=exc)
+        if isinstance(exc, (getattr(ie, "ChallengeRequired", type),
+                            getattr(ie, "ChallengeError", type),
+                            getattr(ie, "CaptchaChallengeRequired", type),
+                            getattr(ie, "AccountSuspended", type))):
+            return EngineError(str(exc), ErrorKind.CHALLENGE,
+                               retryable=False, raw=exc)
+        if isinstance(exc, (getattr(ie, "VideoTooLongException", type),
+                            getattr(ie, "ClipNotUpload", type),
+                            getattr(ie, "VideoConfigureError", type),
+                            getattr(ie, "ClipConfigureError", type),
+                            getattr(ie, "ValidationError", type))):
+            return EngineError(str(exc), ErrorKind.MEDIA, retryable=False,
+                               raw=exc)
+        if isinstance(exc, (getattr(ie, "ClientConnectionError", type),
+                            getattr(ie, "ClientRequestTimeout", type),
+                            getattr(ie, "ClientIncompleteReadError", type))):
+            return EngineError(str(exc), ErrorKind.NETWORK, retryable=True,
+                               raw=exc)
+
     # Редирект Instagram — это ответ приложения, а не ошибка JSON/сжатия.
     # TLS-слой уже сохранил статус, final_url и Location в исключении.
     if name == "RedirectResponseError":
@@ -542,67 +623,14 @@ def classify_exception(exc: Exception) -> EngineError:
             f"Проблема с файлом ролика: {str(exc)[:220]}.{hint}",
             ErrorKind.MEDIA, retryable=False, raw=exc)
 
-    try:
-        ie = None
+    # Типы instagrapi уже разобраны ВЫШЕ — по ним и решали. Здесь только
+    # классификация по тексту (наши обёртки и «голые» Exception).
+    if name in ("ClientGraphQLError", "ClientError", "GenericRequestError"):
+        return EngineError(
+            "Instagram отклонил запрос (антибот/временное ограничение). "
+            "Аккаунт НЕ забанен — повтори с другого прокси позже.",
+            ErrorKind.THROTTLE, retryable=True, raw=exc)
 
-        # --- 2FA / код ---
-        if ie and isinstance(exc, (ie.TwoFactorRequired,)):
-            return EngineError(
-                "Instagram требует код 2FA. Проверь секрет и время в системе.",
-                ErrorKind.AUTH, retryable=False, raw=exc)
-        if ie and isinstance(exc, (ie.BadPassword, ie.BadCredentials,
-                            ie.ReloginAttemptExceeded)):
-            return EngineError(
-                "Instagram не принял пароль или код. Проверь пароль, "
-                "секрет 2FA и что метод — «приложение-аутентификатор».",
-                ErrorKind.AUTH, retryable=False, raw=exc)
-
-        # --- ограничение частоты (SentryBlock = антибот-страница) ---
-        if ie and isinstance(exc, (ie.SentryBlock, ie.PleaseWaitFewMinutes,
-                            ie.RateLimitError, ie.FeedbackRequired,
-                            ie.ClientThrottledError)):
-            return EngineError(
-                "Instagram временно притормозил этот IP/аккаунт (антибот). "
-                "Не заходи 1–2 часа, потом пробуй снова. Смена IP помогает.",
-                ErrorKind.THROTTLE, retryable=False, raw=exc)
-
-        # --- блокировки сети по IP ---
-        if ie and isinstance(exc, (ie.ProxyAddressIsBlocked,)):
-            return EngineError(
-                "Instagram блокирует прокси/IP. Смени прокси на мобильный "
-                "или резидентский и попробуй снова.",
-                ErrorKind.NETWORK, retryable=True, raw=exc)
-
-        # --- для входа нужен «настоящий» сеанс ---
-        if ie and isinstance(exc, (ie.LoginRequired, ie.ClientLoginRequired,
-                            ie.ClientUnauthorizedError, ie.ClientForbiddenError)):
-            return EngineError(
-                "Сессия не действительна — нужен вход заново.",
-                ErrorKind.SESSION, retryable=True, raw=exc)
-        if ie and isinstance(exc, (ie.ChallengeRequired, ie.ChallengeError,
-                            ie.CaptchaChallengeRequired, ie.AccountSuspended)):
-            return EngineError(str(exc), ErrorKind.CHALLENGE,
-                               retryable=False, raw=exc)
-        # (здесь стояли повторные проверки PleaseWaitFewMinutes /
-        # RateLimitError / FeedbackRequired / ClientThrottledError /
-        # SentryBlock и LoginRequired: они недостижимы, потому что те же
-        # типы уже обработаны выше. Удалены, чтобы правка верхней ветки
-        # не «не срабатывала» из-за нижней.)
-        if ie and isinstance(exc, (ie.VideoTooLongException, ie.ClipNotUpload,
-                            ie.VideoConfigureError, ie.ClipConfigureError,
-                            ie.ValidationError)):
-            return EngineError(str(exc), ErrorKind.MEDIA, retryable=False, raw=exc)
-        if ie and isinstance(exc, (ie.ClientConnectionError, ie.ClientRequestTimeout,
-                            ie.ClientIncompleteReadError, ie.ProxyAddressIsBlocked)):
-            return EngineError(str(exc), ErrorKind.NETWORK, retryable=True, raw=exc)
-        # GraphQL-ответ с ошибкой сервера: антибот/ограничение, не бан
-        if name in ("ClientGraphQLError", "ClientError", "GenericRequestError"):
-            return EngineError(
-                "Instagram отклонил запрос (антибот/временное ограничение). "
-                "Аккаунт НЕ забанен — повтори с другого прокси позже.",
-                ErrorKind.THROTTLE, retryable=True, raw=exc)
-    except Exception:
-        pass
 
     if any(k in text for k in ("proxy", "timeout", "connection", "timed out",
                                "connectionerror", "ssl")):

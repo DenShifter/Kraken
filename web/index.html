@@ -7,21 +7,22 @@
 <style>
 /* ===================== KRAKEN · дизайн-система #09090B ===================== */
 :root{
-  --bg:#09090B;            /* canvas */
-  --card:#111114;          /* карточки */
-  --card2:#15151A;
-  --field:#18181C;         /* поля ввода */
-  --field-hover:#1F1F24;
-  --border:rgba(255,255,255,.08);
-  --border-strong:rgba(255,255,255,.14);
+  --bg:#0E0F14;            /* холст */
+  --card:#15171F;          /* карточки */
+  --card2:#1C1F2A;
+  --field:#1C1F2A;         /* поля ввода */
+  --field-hover:#232735;
+  --border:#262A38;
+  --border-strong:#333849;
   --text:#F4F4F5;
   --muted:#A1A1AA;
   --faint:#71717A;
-  --accent:#6366F1;        /* индиго */
-  --accent-soft:rgba(99,102,241,.14);
-  --accent-line:rgba(99,102,241,.6);
+  --accent:#7C3AED;        /* фиолетовый */
+  --accent-2:#8B5CF6;
+  --accent-soft:rgba(139,92,246,.18);
+  --accent-line:rgba(139,92,246,.55);
   --ok:#10B981; --warn:#F59E0B; --err:#EF4444; --info:#38BDF8;
-  --radius:12px; --radius-sm:8px;
+  --radius:8px; --radius-sm:6px;
   --font:"Inter","SF Pro Text",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
   --mono:"JetBrains Mono","SF Mono",ui-monospace,Menlo,Consolas,monospace;
 }
@@ -51,11 +52,35 @@ header{
 }
 .logo .mark{
   width:22px;height:22px;border-radius:7px;
-  background:linear-gradient(140deg,#6366F1,#4338CA);
+  background:linear-gradient(140deg,#7C3AED,#5B21B6);
   display:grid;place-items:center;
-  box-shadow:0 0 0 1px rgba(255,255,255,.08), 0 4px 12px rgba(99,102,241,.25);
+  box-shadow:0 0 0 1px rgba(255,255,255,.08), 0 4px 12px rgba(139,92,246,.28);
 }
 .logo .mark svg{width:13px;height:13px;display:block}
+.logo .mark img{width:22px;height:22px;display:block;border-radius:7px;object-fit:cover}
+.logo .ver{font-size:10.5px;font-weight:500;color:var(--faint);letter-spacing:.04em;margin-left:2px}
+/* Постоянная кнопка обновления в шапке: тихая, когда всё актуально */
+#hdr-update{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:500;
+  border:1px solid var(--border);color:var(--muted);
+  background:transparent;cursor:default;white-space:nowrap;
+}
+#hdr-update.b-info{border-color:rgba(139,92,246,.4);color:#C4B5FD;cursor:pointer}
+#hdr-update.b-accent{background:var(--accent);border-color:var(--accent);color:#fff;cursor:pointer}
+#hdr-update.b-ok{border-color:rgba(16,185,129,.35);color:#34D399}
+#hdr-update.b-warn{border-color:rgba(245,158,11,.35);color:#FBBF24}
+#hdr-update-bar{height:3px;width:100%;background:rgba(139,92,246,.2);border-radius:2px;overflow:hidden;margin-top:2px}
+#hdr-update-fill{height:100%;width:0;background:var(--accent-2);transition:width .2s}
+/* Тёмный экран загрузки: показывается до первого /api/state */
+#boot{
+  position:fixed;inset:0;z-index:9999;background:var(--bg);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;
+  color:var(--muted);font-size:12.5px;letter-spacing:.02em;
+}
+#boot.hide{display:none}
+#boot.err{color:var(--err)}
+#boot .boot-mark{width:64px;height:64px;display:block}
 .stats{display:flex;gap:26px;flex-wrap:wrap}
 .stat{display:flex;flex-direction:column;gap:1px;min-width:auto}
 .stat b{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--text);line-height:1.15}
@@ -72,7 +97,7 @@ header{
 .b-err{background:rgba(239,68,68,.13);color:var(--err);border-color:rgba(239,68,68,.22)}
 .b-info{background:rgba(56,189,248,.13);color:var(--info);border-color:rgba(56,189,248,.22)}
 .b-mute{background:rgba(255,255,255,.06);color:var(--muted);border-color:var(--border)}
-.b-accent{background:var(--accent-soft);color:#A5A6F6;border-color:rgba(99,102,241,.3)}
+.b-accent{background:var(--accent-soft);color:#C4B5FD;border-color:rgba(139,92,246,.35)}
 .dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:0 0 auto}
 
 /* --------------------------- TABS --------------------------- */
@@ -122,7 +147,7 @@ input:hover,select:hover,textarea:hover{background:var(--field-hover)}
 input:focus,select:focus,textarea:focus{
   outline:none;border-color:var(--accent-line);
   background:var(--field-hover);
-  box-shadow:0 0 0 3px rgba(99,102,241,.1);
+  box-shadow:0 0 0 3px rgba(139,92,246,.14);
 }
 input::placeholder,textarea::placeholder{color:var(--faint)}
 
@@ -254,7 +279,7 @@ input[type=file]::file-selector-button:hover{background:rgba(255,255,255,.12)}
 }
 .check input:checked{background:var(--accent);border-color:var(--accent)}
 .check input:checked::after{transform:translateX(15px);background:#fff}
-.check input:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(99,102,241,.25)}
+.check input:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(139,92,246,.28)}
 .check span{font-size:12.5px;color:var(--text);user-select:none;line-height:1.35}
 
 /* сегментный переключатель (фильтры терминала) */
@@ -284,7 +309,7 @@ input[type=file]::file-selector-button:hover{background:rgba(255,255,255,.12)}
   padding:6px 11px;background:var(--field);border:1px solid var(--border);
   border-radius:9px;font-size:12.5px;transition:.14s}
 .acc-chip:hover{background:var(--field-hover)}
-.acc-chip.on{background:rgba(99,102,241,.14);border-color:rgba(99,102,241,.5)}
+.acc-chip.on{background:rgba(139,92,246,.18);border-color:rgba(139,92,246,.55)}
 .acc-chip input{
   appearance:none;-webkit-appearance:none;
   position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none;
@@ -300,7 +325,7 @@ input[type=file]::file-selector-button:hover{background:rgba(255,255,255,.12)}
   background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='white' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'><path d='M3.5 8.5l3 3 6-6.5'/></svg>");
   background-size:11px;background-position:center;background-repeat:no-repeat;
 }
-.acc-chip:focus-within{box-shadow:0 0 0 3px rgba(99,102,241,.22)}
+.acc-chip:focus-within{box-shadow:0 0 0 3px rgba(139,92,246,.25)}
 
 .cf-item{display:flex;gap:14px;align-items:center;padding:14px 0;
          border-bottom:1px solid var(--border)}
@@ -359,7 +384,7 @@ button.ok:hover{background:rgba(16,185,129,.1)}
 }
 .tgl input:checked + .track{background:var(--accent);border-color:var(--accent)}
 .tgl input:checked + .track::after{transform:translateX(16px);background:#fff}
-.tgl input:focus-visible + .track{box-shadow:0 0 0 3px rgba(99,102,241,.25)}
+.tgl input:focus-visible + .track{box-shadow:0 0 0 3px rgba(139,92,246,.28)}
 .tgl:hover .track{border-color:var(--border-strong)}
 .tgl.disabled{opacity:.45;cursor:not-allowed}
 .tgl-line{display:flex;align-items:center;justify-content:space-between;gap:14px;
@@ -403,7 +428,7 @@ button.ok:hover{background:rgba(16,185,129,.1)}
   font-size:11.5px;color:var(--muted);cursor:pointer;
   transition:.14s;font-family:var(--mono);
 }
-.chip:hover{background:var(--accent-soft);border-color:rgba(99,102,241,.35);color:#C7C8FB}
+.chip:hover{background:var(--accent-soft);border-color:rgba(139,92,246,.4);color:#DDD6FE}
 .chip.static{cursor:default;font-family:var(--font)}
 .chip.static:hover{background:var(--field);border-color:var(--border);color:var(--muted)}
 
@@ -438,7 +463,7 @@ td.mono,.mono{font-family:var(--mono);font-size:11.5px}
 code{
   font-family:var(--mono);font-size:11.5px;
   background:rgba(255,255,255,.055);padding:1.5px 5px;border-radius:4px;
-  color:#C7C8FB;
+  color:#DDD6FE;
 }
 .muted{color:var(--muted)}
 .faint{color:var(--faint)}
@@ -571,9 +596,9 @@ button.danger:hover{background:rgba(239,68,68,.22);border-color:rgba(239,68,68,.
   cursor:pointer;transition:.14s;min-width:150px;
 }
 .listcard:hover{background:var(--field-hover);border-color:var(--border-strong)}
-.listcard.active{background:var(--accent-soft);border-color:rgba(99,102,241,.5)}
+.listcard.active{background:var(--accent-soft);border-color:rgba(139,92,246,.55)}
 .listcard .lc-name{font-size:12.5px;font-weight:550}
-.listcard.active .lc-name{color:#C7C8FB}
+.listcard.active .lc-name{color:#DDD6FE}
 .listcard .lc-meta{font-size:11px;color:var(--faint)}
 .listcard .lc-meta b{color:var(--ok);font-weight:550}
 
@@ -594,14 +619,14 @@ button.danger:hover{background:rgba(239,68,68,.22);border-color:rgba(239,68,68,.
 .preset-empty .pe-ico{
   width:46px;height:46px;border-radius:12px;display:flex;align-items:center;
   justify-content:center;color:var(--accent);
-  background:var(--accent-soft);border:1px solid rgba(99,102,241,.25);
+  background:var(--accent-soft);border:1px solid rgba(139,92,246,.28);
 }
 .preset-empty .pe-t{font-size:14px;font-weight:600;color:var(--text)}
 .preset-empty .pe-d{
   font-size:12px;color:var(--faint);line-height:1.5;max-width:400px;
 }
 .preset-empty button{margin-top:4px}
-.preset-card.active{background:var(--accent-soft);border-color:rgba(99,102,241,.5)}
+.preset-card.active{background:var(--accent-soft);border-color:rgba(139,92,246,.55)}
 .preset-card .pc-name{font-size:13px;font-weight:600;margin-bottom:3px;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .preset-card .pc-folder{font-family:var(--mono);font-size:10.5px;color:var(--faint);
@@ -618,13 +643,13 @@ button.danger:hover{background:rgba(239,68,68,.22);border-color:rgba(239,68,68,.
 .pc-type.sniper{color:#f0abfc;background:rgba(192,38,211,.14);border-color:rgba(192,38,211,.3)}
 .pc-type.farm{color:#86efac;background:rgba(22,163,74,.14);border-color:rgba(22,163,74,.3)}
 .pc-type.follow{color:#fcd34d;background:rgba(202,138,4,.14);border-color:rgba(202,138,4,.3)}
-.pc-type.content{color:#a5b4fc;background:rgba(99,102,241,.14);border-color:rgba(99,102,241,.28)}
+.pc-type.content{color:#c4b5fd;background:rgba(139,92,246,.18);border-color:rgba(139,92,246,.32)}
 /* сегменты выбора типа пресета */
 .type-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
 .type-opt{border:1px solid var(--border);border-radius:10px;padding:10px 11px;
   cursor:pointer;background:var(--field);transition:border-color .15s,background .15s}
 .type-opt:hover{background:var(--field-hover)}
-.type-opt.on{border-color:rgba(99,102,241,.55);background:var(--accent-soft)}
+.type-opt.on{border-color:rgba(139,92,246,.6);background:var(--accent-soft)}
 .type-opt .to-t{font-size:12.5px;font-weight:600;margin-bottom:2px;display:flex;
   align-items:center;gap:6px}
 .type-opt .to-d{font-size:10.5px;color:var(--faint);line-height:1.35}
@@ -644,9 +669,9 @@ tr.row-other{background:rgba(56,189,248,.045)}
   background:var(--field);border:1px solid var(--border);transition:.14s;
 }
 .modecard:hover{background:var(--field-hover)}
-.modecard.active{background:var(--accent-soft);border-color:rgba(99,102,241,.5)}
+.modecard.active{background:var(--accent-soft);border-color:rgba(139,92,246,.55)}
 .modecard .mc-t{font-size:12.5px;font-weight:550;margin-bottom:2px}
-.modecard.active .mc-t{color:#C7C8FB}
+.modecard.active .mc-t{color:#DDD6FE}
 .modecard .mc-d{font-size:11px;color:var(--faint);line-height:1.45}
 
 /* карточка задания */
@@ -761,7 +786,7 @@ tr.row-other{background:rgba(56,189,248,.045)}
   background:rgba(255,255,255,.055);border:1px solid var(--border);color:var(--muted);
   white-space:nowrap;
 }
-.pill.api{color:#A5A6F6;border-color:rgba(99,102,241,.28);background:rgba(99,102,241,.1)}
+.pill.api{color:#C4B5FD;border-color:rgba(139,92,246,.32);background:rgba(139,92,246,.14)}
 .pill.twofa{color:#FCD34D;border-color:rgba(245,158,11,.28);background:rgba(245,158,11,.1)}
 .pill.cook{color:#6EE7B7;border-color:rgba(16,185,129,.28);background:rgba(16,185,129,.1)}
 .pill.live{color:var(--ok);border-color:rgba(16,185,129,.28);background:rgba(16,185,129,.1)}
@@ -788,7 +813,7 @@ tr.row-other{background:rgba(56,189,248,.045)}
   cursor:pointer;transition:.14s;border:1px solid transparent;margin-bottom:3px;
 }
 .pr-item:hover{background:rgba(255,255,255,.04)}
-.pr-item.active{background:var(--accent-soft);border-color:rgba(99,102,241,.28)}
+.pr-item.active{background:var(--accent-soft);border-color:rgba(139,92,246,.32)}
 .pr-item .pr-dot{
   width:7px;height:7px;border-radius:50%;flex:0 0 auto;
   background:#3F3F46;
@@ -816,11 +841,16 @@ hr.sep{border:none;border-top:1px solid var(--border);margin:16px 0}
 </style>
 </head>
 <body>
-<div class="wrap">
+<div id="boot">
+  <img class="boot-mark" src="/static/assets/logo.png" alt="" width="64" height="64">
+  <div id="boot-text">Запуск KRAKEN…</div>
+</div>
+<div class="wrap" id="app" style="display:none">
 <header>
   <div class="logo">
-    <span class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 17h16M7 4v16M17 4v16"/></svg></span>
+    <span class="mark"><img src="/static/assets/logo.png" alt="" width="22" height="22"></span>
     KRAKEN
+    <span class="ver" id="logo-ver"></span>
   </div>
   <div class="stats">
     <div class="stat"><b id="s-pub">0</b><span>залито</span></div>
@@ -830,8 +860,10 @@ hr.sep{border:none;border-top:1px solid var(--border);margin:16px 0}
     <div class="stat"><b id="s-views">0</b><span>просмотры</span></div>
   </div>
   <div class="spacer"></div>
-  <button id="update-badge" class="badge b-warn" style="display:none;cursor:pointer"
-          onclick="updOpen()" title="Доступно обновление — нажми, чтобы открыть">⬆ Обновление</button>
+  <span id="hdr-update" title="Проверить обновления">
+    <span id="hdr-update-text">Обновление</span>
+    <span id="hdr-update-bar" style="display:none"><span id="hdr-update-fill"></span></span>
+  </span>
   <span id="run-badge" class="badge b-mute"><span class="dot"></span>Остановлен</span>
   <button id="btn-run" class="primary" onclick="toggleRun()">Запустить</button>
 </header>
@@ -5813,7 +5845,8 @@ async function refresh(){
     if (typeof tkFillConfigs === 'function') tkFillConfigs();
     {const fw=$('ffmpeg-warn');if(fw)fw.style.display=S.ffmpeg?'none':'block';}
     updRender();
-  }catch(e){console.error(e);}
+    bootDone();
+  }catch(e){console.error(e);bootDone(e.message);}
 }
 /* ==================== АККАУНТЫ: СПИСКИ ==================== */
 let ACC_LIST = 0;          // выбранный список (0 = первый доступный)
@@ -7304,22 +7337,69 @@ async function saveSettings(){
   refresh();
 }
 
+/* ================= ЭКРАН ЗАГРУЗКИ ================= */
+let BOOT_DONE = false;
+function bootDone(isError){
+  const boot = $('boot'), app = $('app');
+  if (isError){
+    // Уже показали приложение — не прячем его из-за обрыва одного опроса.
+    if (BOOT_DONE) return;
+    if (boot){
+      boot.classList.remove('hide');
+      boot.classList.add('err');
+      const tx = $('boot-text');
+      if (tx) tx.textContent = String(isError || 'Не удалось запустить');
+    }
+    return;
+  }
+  BOOT_DONE = true;
+  if (boot) boot.classList.add('hide');
+  if (app) app.style.display = '';
+}
+
 /* ================= ОБНОВЛЕНИЕ ИЗ GITHUB ================= */
 /* Плашка в шапке и карточка в настройках читают один и тот же S.update,
    который приходит в /api/state (туда попадает результат фоновой проверки
    при запуске). Кнопка «Проверить» дёргает /api/update/check вручную. */
+/* Постоянная кнопка в шапке: тихая «Обновление», яркая — когда есть
+   свежая версия; прогресс скачивания рисуется полосой внутри неё. */
+function updHeaderProgress(pct){
+  const bar = $('hdr-update-bar');
+  const fill = $('hdr-update-fill');
+  const p = Math.max(0, Math.min(100, Number(pct) || 0));
+  if (bar) bar.style.display = (p > 0 && p < 100) ? '' : 'none';
+  if (fill) fill.style.width = p + '%';
+}
+
 function updRender(info){
   info = info || (S && S.update) || {};
-  const badge = $('update-badge');
+  const hdr = $('hdr-update');
+  const txt = $('hdr-update-text');
   const btn = $('upd-install-btn');
   const status = $('upd-status');
   const cur = $('upd-current');
   if (cur) cur.textContent = info.current || (S && S.version) || '—';
+  const ver = $('logo-ver');
+  if (ver) ver.textContent = (S && S.version) ? 'v' + S.version : '';
   const avail = !!(info && info.available && info.latest);
-  if (badge){
-    badge.style.display = avail ? '' : 'none';
-    badge.textContent = avail ? `⬆ Обновление ${info.latest}` : '';
+  const st = info && info.state ? String(info.state) : '';
+  let cls = '', label = 'Обновление';
+  if (avail){ cls = 'b-info'; label = '⬆ ' + info.latest; }
+  else if (st === 'checking'){ cls = 'b-accent'; label = 'Проверка…'; }
+  else if (st === 'downloading' || st === 'applying' || st === 'restarting'){
+    cls = 'b-accent'; label = 'Обновление…';
   }
+  else if (st === 'up-to-date'){ cls = 'b-ok'; label = 'Актуально'; }
+  else if (st === 'error'){ cls = 'b-warn'; label = 'Обновление'; }
+  if (hdr){
+    hdr.className = cls;
+    hdr.style.display = '';
+    hdr.style.cursor = avail ? 'pointer' : 'default';
+    hdr.title = avail ? ('Доступно обновление ' + info.latest)
+                       : 'Проверить обновления';
+  }
+  if (txt) txt.textContent = label;
+  updHeaderProgress(info && info.progress);
   if (btn) btn.style.display = avail ? '' : 'none';
   if (status){
     if (avail){
@@ -7395,6 +7475,9 @@ function updPoll(){
     const txt = $('upd-progress-text');
     if (fill) fill.style.width = (st.progress || 0) + '%';
     if (txt) txt.textContent = updStateText(st);
+    // Шапка — тот же статус, что и карточка в настройках: полоса
+    // скачивания видна и там, и там.
+    updRender(Object.assign({}, (S && S.update) || {}, st));
     if (st.state === 'restarting'){
       if (txt) txt.textContent = '✅ обновление установлено — перезапуск…';
       showToast('Обновление установлено. Перезапускаю…', 'success', 8000);
@@ -7407,6 +7490,14 @@ function updPoll(){
       clearInterval(UPD_POLL); UPD_POLL = null;
     }
   }, 800);
+}
+
+/* Клик по кнопке в шапке: есть обновление — ставим, нет — просто
+   проверяем вручную. */
+function updInstallFromHeader(){
+  const info = (S && S.update) || {};
+  if (info && info.available){ updApply(); return; }
+  updCheck();
 }
 
 function updOpen(){
@@ -7652,6 +7743,8 @@ async function p9Assign(){
 let TAGS=[],TSTATS={};
 function loadTags(){ return; }
 $('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal();});
+const hdrUpd=$('hdr-update');
+if (hdrUpd) hdrUpd.addEventListener('click',()=>updInstallFromHeader());
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();});
 refresh();setInterval(refresh,2000);
 </script>

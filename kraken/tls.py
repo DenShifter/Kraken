@@ -699,12 +699,19 @@ class IosSession:
         # часть путей curl_cffi переписывает http_version при инициализации,
         # и тогда запрос молча уходит по HTTP/1.1 — ровно то понижение
         # отпечатка, от которого мы уходим.
+        cc = __import__("curl_cffi")
         self._curl_options = {
             # libcurl не распаковывает: делаем сами, иначе json() не прочтёт
-            __import__("curl_cffi").CurlOpt.HTTP_CONTENT_DECODING: 0,
-            __import__("curl_cffi").CurlOpt.HTTP_VERSION: self._http_version,
+            cc.CurlOpt.HTTP_CONTENT_DECODING: 0,
+            cc.CurlOpt.HTTP_VERSION: self._http_version,
             # без этого libcurl может уйти в h3 по Alt-Svc
-            __import__("curl_cffi").CurlOpt.ALTSVC: "",
+            cc.CurlOpt.ALTSVC: "",
+            # Локальные адреса (localhost, 127.0.0.1, ::1) идут НАПРЯМУЮ,
+            # минуя прокси. Иначе тестовый стенд и локальный API получали
+            # «Failed to connect to 127.0.0.1 over proxy» — прокси для них
+            # бессмысленен, а «прямой выход запрещён» должно касаться
+            # только внешней сети.
+            cc.CurlOpt.NOPROXY: "localhost,127.0.0.1,::1",
         }
         if not verify:
             # Не понижение отпечатка: ClientHello формируется профилем.
@@ -902,6 +909,11 @@ class IosSession:
         if urlparse(url).hostname == "i.instagram.com":
             allow_redirects = False
         stream = kw.pop("stream", False)
+        # instagrapi-подобные вызовы помечают нативные запросы как
+        # «без подписи»: для нашего транспорта это маркер, подпись мы и так
+        # не формируем. К curl_cffi это уходить нельзя — он не знает такого
+        # параметра и упадёт с TypeError.
+        kw.pop("with_signature", None)
         proxies = kw.pop("proxies", None)
         verify = kw.pop("verify", None)
 
@@ -1148,6 +1160,43 @@ class NativeIosClient:
         if token:
             self.headers["Authorization"] = token
 
+    # ── совместимость с legacy-клиентом ──────────────────────────────
+    # Код движка и тесты обращаются к клиенту как к instagrapi:
+    #   cl.user_agent, cl.device_settings, cl.set_user_agent(...)
+    # У нативного клиента вместо атрибутов — заголовки и uuids. Отдаём их
+    # через свойства, чтобы вызывающий код не ветвился по типу клиента.
+
+    @property
+    def user_agent(self) -> str:
+        return str(self.headers.get("User-Agent", "") or "")
+
+    @user_agent.setter
+    def user_agent(self, value: str) -> None:
+        self.headers["User-Agent"] = str(value or "")
+        # private.headers — отдельный объект, созданный при __init__ из
+        # self.headers. Без этого запрос ушёл бы со старым UA, а в логе
+        # и тестах был бы новый: ровно та рассинхронизация, из-за которой
+        # в дампе загрузки был Android-UA при выбранном iPhone.
+        try:
+            self.private.headers["User-Agent"] = str(value or "")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def set_user_agent(self, value: str) -> None:
+        self.user_agent = value
+
+    @property
+    def device_settings(self) -> dict:
+        return self.uuids
+
+    @device_settings.setter
+    def device_settings(self, value: dict) -> None:
+        self.uuids = dict(value or {})
+        self.state["uuids"] = dict(self.uuids)
+
+    def set_device(self, value: dict) -> None:
+        self.device_settings = value
+
     def _save_state(self):
         self.state["authorization"] = self.headers.get("Authorization", "")
         self.state["user_agent"] = self.headers.get("User-Agent", "")
@@ -1339,6 +1388,59 @@ def check_http2(session: IosSession, host: str = "i.instagram.com") -> bool:
         log.warning("TLS: проверка HTTP/2 не прошла (%s): %s",
                     host, str(exc)[:160])
         return False
+
+
+def apply_to_client(client, proxy: str = "", profile: str = "",
+                    verify: bool = False):
+    """
+    Ставит наш транспорт в legacy-клиент instagrapi (``cl.private``).
+
+    Нативный клиент не наследует instagrapi.Client, но код движка и старые
+    тесты настраивают именно legacy-клиент — поэтому точка входа одна.
+    Прокси запоминается: если транспорт подменят на requests, его можно
+    вернуть тем же адресом.
+    """
+    sess = IosSession(profile=profile, proxy=proxy, verify=verify)
+    client.private = sess
+    try:
+        client._configure_private_session_retry()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        client._kraken_tls_proxy = sess.proxy
+    except Exception:  # noqa: BLE001
+        pass
+    return sess
+
+
+def ensure_transport(client, proxy: str = "") -> bool:
+    """
+    Проверяет, что у клиента остался НАШ транспорт, а не requests/instagrapi.
+
+    При чужом транспорте возвращает назад наш — если есть прокси (свой или
+    запомненный при apply_to_client). Без прокси только сообщает False:
+    прямой выход запрещён, восстанавливать нечем.
+
+    Нативный клиент наследует IosSession через `private`; устаревший код и
+    тесты зовут `ensure_applied` — держим оба имени.
+    """
+    sess = getattr(client, "private", None)
+    if sess is None:
+        sess = getattr(client, "_session", None)
+    if isinstance(sess, IosSession):
+        return True
+    use = proxy or getattr(client, "_kraken_tls_proxy", "")
+    if not use:
+        return False
+    try:
+        apply_to_client(client, proxy=use)
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(getattr(client, "private", None), IosSession)
+
+
+# старое имя — для совместимости с тестами и старым кодом
+ensure_applied = ensure_transport
 
 
 def describe() -> dict:

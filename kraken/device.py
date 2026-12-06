@@ -56,14 +56,14 @@ def generate(ios: bool = True) -> dict[str, str]:
     `android-<hex>` (см. auth.py:1466), и это единственное поле, которое
     выдаёт Android даже при iOS-профиле.
     """
-    return {
-        "phone_id": _new_uuid(ios),
-        "uuid": _new_uuid(ios),
-        "advertising_id": _new_uuid(ios),
-        "device_id": _new_uuid(ios),
-        # waterfall_id у Instagram числовой, стабильный на устройство
-        "waterfall_id": str(_uuid.uuid4().int % (10 ** 18)),
-    }
+    # Все ключи из UUID_KEYS, а не «известные пять»: сессия из дампа
+    # содержит и family_device_id, и machine_id, и если генератор их не
+    # отдаёт, они молча перегенерируются при каждом запуске — а для
+    # Instagram это скачок девайса на живом аккаунте.
+    out = {key: _new_uuid(ios) for key in UUID_KEYS}
+    # waterfall_id у Instagram числовой, стабильный на устройство
+    out["waterfall_id"] = str(_uuid.uuid4().int % (10 ** 18))
+    return out
 
 
 def load(raw: str) -> dict[str, str]:

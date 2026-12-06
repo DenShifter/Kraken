@@ -36,3 +36,8 @@ tzdata>=2024.1
 #   zstandard — референсная реализация, тоже с колёсами.
 brotli>=1.1.0
 zstandard>=0.22.0
+# Нативное окно Windows (WebView2) для десктопного запуска.
+# Без него kraken/window.py уходит в fallback msedge --app=.
+pywebview>=5.0
+# pythonnet — обёртка .NET для pywebview на Windows (CLR).
+pythonnet>=3.0

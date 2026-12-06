@@ -16,7 +16,7 @@
 #define MyAppURL "https://github.com/DenShifter/Kraken"
 #define MyAppExeName "KRAKEN.exe"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.1.0"
+  #define MyAppVersion "2.1.1"
 #endif
 
 [Setup]
@@ -38,6 +38,9 @@ OutputBaseFilename=KRAKEN-Setup-{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\build\icon.ico
+WizardImageFile=..\build\installer\wizard_sidebar.bmp
+WizardSmallImageFile=..\build\installer\wizard_small.bmp
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible

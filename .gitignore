@@ -73,3 +73,5 @@ Thumbs.db
 .vscode/
 *.swp
 *~
+# профиль нативного окна (WebView2/Edge) при запуске из исходников
+webview_profile/

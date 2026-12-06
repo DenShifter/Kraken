@@ -1,5 +1,12 @@
-"""Заглушка для tests/test_compression.py: сервер с gzip/br/zstd/none.
-Без него 6 из 9 проверок падают с «Could not connect to 127.0.0.1:18500»."""
+"""Стенд для тестов сжатия и TLS: сервер с gzip/br/zstd/none + эхо.
+
+Без него 6 из 9 проверок test_compression падают с «Could not connect to
+127.0.0.1:18500». Сейчас поднимает оба порта сам — запускать вручную
+больше не нужно.
+
+    python3 tests/stand_compression.py          # оба порта
+    python3 tests/stand_compression.py 18500    # только сжатие
+"""
 import gzip, json, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -53,9 +60,30 @@ class Echo(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-if __name__ == "__main__":
-    for port, handler in ((18500, H), (18501, Echo)):
+def start_compression(port=18500, echo_port=18501):
+    """Поднимает стенды сжатия; возвращает список серверов."""
+    servers = []
+    for port, handler in ((port, H), (echo_port, Echo)):
         srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print("стенд: 18500 (gzip/br/zstd/none) + 18501 (эхо)", flush=True)
+        servers.append(srv)
+    return servers
+
+
+def start_all():
+    """Оба стенда сжатия и TLS+прокси (для ручного запуска)."""
+    from stand_tls import start_tls
+    servers = start_compression() + start_tls()
+    print("стенд: 18500 (gzip/br/zstd/none) + 18501 (эхо) + "
+          "18443 (TLS) + 18082 (прокси)", flush=True)
+    return servers
+
+
+if __name__ == "__main__":
+    import sys
+    argv = sys.argv[1:]
+    if "18443" in argv:
+        start_all()
+    else:
+        start_compression()
     threading.Event().wait()

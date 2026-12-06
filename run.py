@@ -295,18 +295,78 @@ def pick_port() -> tuple[int, str]:
     return 0, "нет свободных портов"
 
 
-# ---------------------------------------------------------------- браузер
+# ------------------------------------------------------------ окно / браузер
 
-def open_browser_when_ready(server: uvicorn.Server, url: str) -> None:
-    for _ in range(240):
+def _wait_ready(server: uvicorn.Server, timeout: float = 60.0) -> None:
+    """Ждём, пока сервер поднимется, и даём ему ещё чуть-чуть на старт."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
         if getattr(server, "started", False):
             break
         time.sleep(0.25)
     time.sleep(0.4)
+
+
+def open_window_when_ready(server: uvicorn.Server, url: str, *,
+                           browser: bool = False, no_window: bool = False):
+    """
+    Открывает окно KRAKEN, когда сервер уже отвечает.
+
+    no_window — вообще без окна (сервер для отладки/удалённого доступа);
+    browser  — обычная вкладка браузера вместо нативного окна.
+    Возвращает обработчик окна (или None) — его `closed()` следит за жизнью
+    окна, чтобы закрытие гасило сервер.
+    """
+    _wait_ready(server)
+    if no_window:
+        return None
+    if browser:
+        try:
+            webbrowser.open(url)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+    from kraken.window import open_window
+    return open_window(url)
+
+
+def watch_window(server: uvicorn.Server, handle, stop=None) -> None:
+    """
+    Следит за окном: закрыли — гасим сервер и весь процесс.
+
+    Нативный pywebview блокирует главный поток (`webview.start()`), поэтому
+    для него этот цикл не нужен — управление возвращается само. А для
+    fallback `msedge --app=` окно живёт отдельным процессом, и без этого
+    цикла приложение осталось бы висеть после закрытия окна.
+    """
+    stop = stop or threading.Event()
+    while not stop.is_set():
+        try:
+            if handle is not None and handle.closed():
+                _stop_server(server)
+                break
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.5)
+
+
+def _stop_server(server: uvicorn.Server) -> None:
+    """Мягко просит uvicorn выйти — поток с server.run() завершится сам."""
     try:
-        webbrowser.open(url)
+        server.should_exit = True
     except Exception:  # noqa: BLE001
         pass
+
+
+def _parse_args() -> dict:
+    argv = sys.argv[1:]
+    if "--update-apply" in argv:
+        return {"browser": False, "no_window": False, "update": True}
+    return {
+        "browser": "--browser" in argv,
+        "no_window": "--no-window" in argv,
+        "update": False,
+    }
 
 
 # ---------------------------------------------------- целостность файлов
@@ -518,12 +578,35 @@ def main() -> int:
 
     if _orig_startup:
         server.startup = _startup_and_fix
-    threading.Thread(target=open_browser_when_ready, args=(server, url),
-                     daemon=True).start()
+    args = _parse_args()
+
+    # Сервер — в отдельном потоке: нативное окно (pywebview) блокирует
+    # главный поток на всё время своей жизни, и запустить его после
+    # server.run() невозможно.
+    server_thread = threading.Thread(target=server.run, name="kraken-server",
+                                     daemon=True)
+    server_thread.start()
+
+    handle = None
     try:
-        server.run()
-    except KeyboardInterrupt:
-        print("\n  Остановлено.")
+        handle = open_window_when_ready(server, url, browser=args["browser"],
+                                        no_window=args["no_window"])
+        if handle is not None and getattr(handle, "kind", "") == "webview":
+            # webview.start() вернул управление — значит, окно закрыли.
+            _stop_server(server)
+        elif handle is not None:
+            watch_window(server, handle)
+        else:
+            # Окна нет (или это обычный браузер): живём, пока жив сервер,
+            # и реагируем на Ctrl+C.
+            try:
+                while server_thread.is_alive():
+                    server_thread.join(timeout=1.0)
+            except KeyboardInterrupt:
+                print("\n  Остановлено.")
+    finally:
+        _stop_server(server)
+        server_thread.join(timeout=5)
     return 0
 
 

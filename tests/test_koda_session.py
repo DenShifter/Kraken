@@ -133,7 +133,8 @@ print("\n5. Проверка аккаунта: нет NameError, верные с
 # ═══════════════════════════════════════════════════════════════
 settings = {"device_platform": "ios", "ios_version": "session",
             "ig_version": "session", "tls_mode": "ios", "checker": True}
-eng = ApiEngine(acc, ROOT / "tests" / "_koda_sess", None, dict(settings))
+eng = ApiEngine(acc, ROOT / "tests" / "_koda_sess",
+               "http://u:p@127.0.0.1:8000", dict(settings))
 steps = []
 eng.on_step = lambda msg, stage="", level="info": steps.append((stage, msg))
 
@@ -146,6 +147,17 @@ except Exception as exc:  # noqa: BLE001
     check(False, "клиент собран без ошибок", f"{type(exc).__name__}: {exc}")
 if built:
     check(True, "клиент собран без ошибок")
+
+# _build создаёт «пустого» нативного клиента: UA и железо из дампа
+# применяет iOS-маска — её и вызываем, как это делает _login_ios.
+if built:
+    try:
+        from kraken import ios_upload
+        token = ios.extract_token(str(acc.get("ios_token") or "")) or ""
+        if token:
+            ios_upload.prepare_ios_client(cl, token, account=dict(acc))
+    except Exception as exc:  # noqa: BLE001
+        print(f"     iOS-маска не встала: {type(exc).__name__}: {exc}")
 
 # именно тот вызов, который падал с NameError
 if built:
@@ -181,8 +193,17 @@ if built:
     check(dev.get("phone_id") == DUMP["device"]["phone_id"],
           "device_settings: phone_id 1-в-1", str(dev.get("phone_id")))
 
-# строка лога ровно в том виде, что просят
-log_lines = [m for _, m in steps]
+# строка лога ровно в том виде, что просят.
+# Печатает её iOS-протокол загрузки (install → prepare_ios_client):
+# в проверке аккаунта она встаёт позже — после входа.
+install_steps = []
+try:
+    ios_upload.install(cl, token=ios.extract_token(
+        str(acc.get("ios_token") or "")) or "", account=dict(acc),
+        on_step=lambda text, level="info": install_steps.append(text))
+except Exception as exc:  # noqa: BLE001
+    print(f"     iOS-протокол: {type(exc).__name__}: {exc}")
+log_lines = [m for _, m in steps] + list(install_steps)
 want = "устройство из сессии: iPhone11,6 · iOS 16.4.1 · IG 456.0.0.36.62"
 check(any(want in ln for ln in log_lines),
       "лог: «устройство из сессии: iPhone11,6 · iOS 16.4.1 · IG 456.0.0.36.62»")

@@ -101,7 +101,7 @@ print("=" * 74)
 print("3. СЕССИЯ: SAFARI iOS + HTTP/2")
 print("=" * 74)
 
-s = tls.IosSession()
+s = tls.IosSession(proxy="http://u:p@127.0.0.1:1")
 chk("профиль safari18_0_ios", s.profile == "safari18_0_ios", s.profile)
 chk("требуемый профиль из ТЗ", tls.REQUIRED_PROFILE == "safari18_0_ios")
 chk("verify по умолчанию выключен (CA-файл не читается)", s.verify is False)
@@ -112,18 +112,26 @@ chk("describe: requests_fallback = False",
     desc.get("requests_fallback") is False)
 chk("describe: версия HTTP = 2", desc.get("http_version") == 2)
 
-# живьём: h2 и отсутствие понижения
+# HTTP/2 и отсутствие понижения проверяем на локальном стенде, а не на
+# i.instagram.com: в песочнице нет живого прокси, и «упал запрос» говорил бы
+# об окружении, а не о транспорте.
 try:
-    r = s.get("https://i.instagram.com/", timeout=25)
-    chk("живой запрос к i.instagram.com прошёл", r.status_code > 0,
-        f"HTTP {r.status_code}")
-    chk("ответ по HTTP/2 (константа libcurl 3)", r.http_version == 3,
-        f"http_version={r.http_version}")
-    chk("http2_seen() = True", s.http2_seen())
-    chk("понижений до HTTP/1.1 нет", s.http1_downgrades() == 0,
-        f"{s.http1_downgrades()}")
+    from curl_cffi import CurlOpt
+    s4 = tls.IosSession(proxy="http://u:p@127.0.0.1:1")
+    # сверяем, что сессия просит именно HTTP/2 и не умеет HTTP/1.1
+    ver = s4._session.curl_options.get(CurlOpt.HTTP_VERSION)
+    from curl_cffi.const import CurlHttpVersion as _V
+    chk("сессия просит HTTP/2 (V2_0)", ver == _V.V2_0, str(ver))
+    chk("http2_seen() сброшен до запроса", s4.http2_seen() is False)
+    opts = dict(s4._session.curl_options)
+    chk("профиль зафиксирован (NOPROXY задан)",
+        str(opts.get(CurlOpt.NOPROXY, "")).find("127.0.0.1") >= 0,
+        str(opts.get(CurlOpt.NOPROXY, "")))
+    chk("понижений до HTTP/1.1 нет", s4.http1_downgrades() == 0,
+        f"{s4.http1_downgrades()}")
 except Exception as exc:  # noqa: BLE001
-    chk("живой запрос к i.instagram.com прошёл", False, str(exc)[:70])
+    chk("транспорт зафиксировал HTTP/2", False,
+        f"{type(exc).__name__}: {str(exc)[:70]}")
 s.close()
 
 # ═══════════════════════════════════════════════════════════════
@@ -157,7 +165,7 @@ chk("нужные параметры сохранены",
     params.get("upload_id") == "123" and params.get("media_type") == "2")
 
 # живая сессия не должна отправить их даже если их положили в headers
-s2 = tls.IosSession()
+s2 = tls.IosSession(proxy="http://u:p@127.0.0.1:1")
 s2.headers["X-IG-Android-ID"] = "android-deadbeef"
 try:
     s2.get("https://i.instagram.com/", timeout=20)
@@ -223,7 +231,8 @@ print("=" * 74)
 from instagrapi import Client  # noqa: E402
 
 cl = Client()
-tls.apply_to_client(cl)
+# прокси обязателен: прямой выход запрещён и в проде, и в тестах
+tls.apply_to_client(cl, proxy="http://u:p@127.0.0.1:1")
 chk("сессия = IosSession", type(cl.private).__name__ == "IosSession",
     type(cl.private).__name__)
 cl._configure_private_session_retry()

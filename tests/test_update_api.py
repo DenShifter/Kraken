@@ -30,13 +30,15 @@ print("═" * 66)
 
 state = api.state()
 chk("state: содержит update", "update" in state)
-chk("state: версия 2.1.0", state.get("version") == "2.1.0",
+# версия не зашита в тесте: иначе бамп релиза ломает набор.
+from kraken.version import __version__ as _VER
+chk(f"state: версия {_VER}", state.get("version") == _VER,
     str(state.get("version")))
 chk("state: update — словарь", isinstance(state.get("update"), dict))
 
 orig_check = updater.check
 updater.check = lambda force=False, url=None: {
-    "ok": True, "current": "2.1.0", "latest": "2.2.0",
+    "ok": True, "current": _VER, "latest": "9.9.9",
     "available": True, "notes": "тест", "error": "",
 }
 try:
@@ -44,7 +46,8 @@ try:
 finally:
     updater.check = orig_check
 chk("GET /api/update/check: available", res.get("available") is True)
-chk("GET /api/update/check: latest 2.2.0", res.get("latest") == "2.2.0")
+chk("GET /api/update/check: latest подхватился",
+    res.get("latest") == "9.9.9", str(res.get("latest")))
 
 orig_begin = updater.begin_update
 updater.begin_update = lambda: {"ok": True, "state": "checking"}

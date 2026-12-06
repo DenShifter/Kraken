@@ -155,8 +155,10 @@ settings_auto = {
 sessions = Path("/tmp/kr_test_session_device")
 sessions.mkdir(parents=True, exist_ok=True)
 
-e1 = ApiEngine(acc1, sessions / "a1", None, dict(settings_auto))
-e2 = ApiEngine(acc2, sessions / "a2", None, dict(settings_auto))
+e1 = ApiEngine(acc1, sessions / "a1",
+               "http://u:p@127.0.0.1:8000", dict(settings_auto))
+e2 = ApiEngine(acc2, sessions / "a2",
+               "http://u:p@127.0.0.1:8000", dict(settings_auto))
 dev1, dev2 = e1.session_device(), e2.session_device()
 
 check(dev1.get("model") == "iPhone11,6", "движок 1: модель из сессии",
@@ -208,9 +210,26 @@ lock = threading.Lock()
 
 
 def run_thread(engine, key, barrier):
-    """Собирает клиента так же, как _build(), и снимает его заголовки."""
+    """
+    Собирает клиента так же, как _login_ios(), и снимает его заголовки.
+
+    Важно: одно лишь `_build()` создаёт «пустого» нативного клиента — ни
+    UA, ни железа из дампа в нём ещё нет. Их применяет iOS-маска
+    (`prepare_ios_client`) — ровно она вызывается перед входом. Без неё
+    тест мерил бы шаблон iPhone17,2 и «падал» на самом себе.
+    """
     barrier.wait(timeout=10)
     cl = engine._build(for_login=True)
+    try:
+        from kraken import ios_session as ios
+        from kraken import ios_upload
+        token = ios.extract_token(
+            str(engine.account.get("ios_token") or "")) or ""
+        if token:
+            ios_upload.prepare_ios_client(
+                cl, token, account=dict(engine.account))
+    except Exception as exc:  # noqa: BLE001
+        print(f"     маска не встала ({key}): {type(exc).__name__}: {exc}")
     with lock:
         captured[key] = {
             "ua": cl.user_agent,
@@ -298,7 +317,8 @@ if c1 and c2:
 print("\n5. Аккаунт без Base64-сессии: генератор работает как раньше")
 plain = {"id": 103, "name": "plain", "username": "plain",
          "platform": "ios", "ios_token": "", "cookies": ""}
-e3 = ApiEngine(plain, sessions / "a3", None, dict(settings_auto))
+e3 = ApiEngine(plain, sessions / "a3",
+               "http://u:p@127.0.0.1:8002", dict(settings_auto))
 check(not e3.session_device(), "session_device() пуст — сессии нет")
 d3 = e3._device()
 check(bool(d3.get("model")), "устройство всё равно собрано (шаблон)", d3.get("model"))

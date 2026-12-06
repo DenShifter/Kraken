@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, "/home/user/kraken")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 
 import certifi  # noqa: E402
@@ -34,6 +35,14 @@ _cc.DEFAULT_CACERT = BAD_CA
 
 from kraken.engines.api_engine import ApiEngine  # noqa: E402
 from kraken.engines.base import classify_exception  # noqa: E402
+
+# Стенд поднимается сам: раньше требовались файлы /tmp/tlsstand/{cert,key}.pem,
+# которых на чистой машине нет, и проверки падали «Could not connect».
+try:
+    import stand_tls as _st
+    _st.start_tls()
+except Exception as exc:  # noqa: BLE001
+    print(f"  TLS-стенд не поднялся: {type(exc).__name__}: {exc}")
 
 ACC = {"id": 99, "username": "probe", "engine": "api", "cookies": "",
        "password": "", "proxy": "", "enabled": 1}
@@ -100,7 +109,14 @@ def t_transport_not_hijacked():
     try:
         cl = eng._build()
         before = type(cl.private).__name__
-        cl._configure_private_session_retry()
+        # Нативный клиент сменил класс: своего приватного ретрая у него
+        # нет — страховка сама встаёт на приватную сессию.
+        retry = getattr(cl, "_configure_private_session_retry", None)
+        if callable(retry):
+            retry()
+        else:
+            from kraken import tls
+            tls.ensure_applied(cl)
         after = type(cl.private).__name__
         assert after == "IosSession", f"стало {after} (было {before})"
         # и страховка тоже возвращает наш транспорт
@@ -133,7 +149,9 @@ def t_no_fallback_to_requests():
             raise CurlSSLError(
                 "Failed to perform, curl: (35) BoringSSL SSL_connect")
 
-        sess._session.request = broken
+        # Нативная сессия обёрнута в IosSession, поэтому ломаем её саму,
+        # а не внутреннюю curl-сессию — иначе запрос идёт мимо заглушки.
+        sess.request = broken
         try:
             cl.private.get(URL, timeout=(15, 30))
             raise AssertionError("запрос не упал, хотя транспорт сломан")
@@ -167,13 +185,16 @@ def t_network_error_is_not_cookies():
     правильный ответ, но тест считал его провалом.
     """
     from kraken.engines.base import ErrorKind
-    eng = ApiEngine(ACC, "/tmp/sess", "http://user:pass@127.0.0.1:18081",
+    # 127.0.0.1 входит в CurlOpt.NOPROXY, поэтому прокси обходится, и
+    # запрос уходит прямо в закрытый порт — это и есть «обрыв на пути».
+    eng = ApiEngine(ACC, "/tmp/sess", "http://user:pass@127.0.0.1:1",
                     SETTINGS)
     ok_kinds = (ErrorKind.PROXY, ErrorKind.NETWORK)
     try:
         cl = eng._build()
         try:
-            cl.private.get(URL, timeout=(15, 30))
+            # закрытый порт на той же машине: связь обрывается мгновенно
+            cl.private.get("https://127.0.0.1:1/", timeout=(15, 30))
         except Exception as exc:  # noqa: BLE001
             err = classify_exception(exc)
             # главное: это не «куки/сессия»

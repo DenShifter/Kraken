@@ -1,0 +1,330 @@
+"""
+KRAKEN — нативное окно программы (Windows).
+
+Раньше программа открывалась во вкладке браузера. Для пользователя это
+неудобно: вкладку легко закрыть вместе с заливом, а адрес с портом ещё и
+выглядит как «что-то техническое». Здесь вместо вкладки — отдельное окно
+с заголовком KRAKEN и иконкой программы.
+
+Два способа показать окно, по убыванию предпочтительности:
+
+  1. pywebview + WebView2 (движок Edge) — настоящее окно без браузерной
+     панели;
+  2. fallback через ``msedge.exe --app=…`` (или ``chrome.exe --app=…``) —
+     если WebView2 Runtime на машине нет или pythonnet не встал.
+
+Оба способа обязаны соблюдать правило «закрыл окно — умер процесс»: окно
+гасит и сервер, и приложение. Иначе после закрытия остаётся висящий uvicorn,
+который держит порт и файлы.
+
+``webview.start()`` блокирует вызывающий поток (это требование pywebview:
+GUI-цикл должен жить в главном потоке). Поэтому схема такая: сервер
+поднимается в фоновом потоке, а окно — в главном.
+
+Запуск из исходников (``python run.py``) — то же самое, но без насильного
+окна: если pywebview/pythonnet не встали, честно открываем обычный
+браузер, чтобы разработка не ломалась из-за отсутствующих зависимостей.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from .paths import DATA_DIR, PROG_DIR
+
+log = logging.getLogger("kraken.window")
+
+# Размеры окна. 1360x860 — рабочий стол для всех вкладок; 1024x680 —
+# минимальный, ниже которого таблицы превращаются в кашу.
+WINDOW_WIDTH = 1360
+WINDOW_HEIGHT = 860
+WINDOW_MIN = (1024, 680)
+
+WINDOW_TITLE = "KRAKEN"
+
+
+def profile_dir() -> Path:
+    """
+    Профиль окна (кэш WebView2/Edge). В сборке — в %LOCALAPPDATA%\\KRAKEN.
+
+    Не в папке программы: она обновляется целиком, и кэш не должен оттуда
+    исчезать. Не в профиле пользователя: там чужие куки и настройки.
+    """
+    if getattr(sys, "frozen", False):
+        base = os.environ.get("LOCALAPPDATA")
+        if base:
+            return Path(base) / "KRAKEN" / "webview_profile"
+    return DATA_DIR / "webview_profile"
+
+
+def icon_path() -> Path:
+    """Иконка окна. В сборке — рядом с exe, из исходников — build/icon.ico."""
+    candidates = [
+        PROG_DIR / "icon.ico",
+        PROG_DIR / "build" / "icon.ico",
+        Path(__file__).resolve().parent.parent / "build" / "icon.ico",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return candidates[0]
+
+
+def pywebview_available() -> bool:
+    """
+    Можно ли поднять pywebview.
+
+    Проверяем именно модуль: pythonnet/CLR — деталь платформы, и если он не
+    встал, `import webview` падает с ImportError. Так решается, идти в
+    нативное окно или в запасной `msedge --app=`.
+    """
+    try:
+        import importlib.util
+        return importlib.util.find_spec("webview") is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _webview2_runtime() -> bool:
+    """
+    Стоит ли WebView2 Runtime на этой машине.
+
+    pywebview ищет его в реестре (EdgeUpdate\Clients\{F3017226-…}) и
+    требует .NET >= 4.6.2. Если рантайма нет — pywebview молча уходит в
+    MSHTML (deprecated, движок IE): окно откроется, но современный
+    веб-GUI в нём работать не будет, и пользователь об этом не узнает.
+    Такая же проверка живёт в pywebview/platforms/winforms.py.
+    """
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import winreg
+    except ImportError:
+        return False
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for wow in ("", "WOW6432Node\\"):
+            path = ("SOFTWARE\\" + wow + "Microsoft\\EdgeUpdate\\Clients\\"
+                    "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}")
+            try:
+                with winreg.OpenKey(root, path) as key:
+                    build, _ = winreg.QueryValueEx(key, "pv")
+                    parts = str(build).split(".")
+                    if len(parts) >= 3 and int(parts[0] or 0) >= 86:
+                        return True
+            except OSError:
+                continue
+            except Exception:  # noqa: BLE001
+                continue
+    return False
+
+
+def _pywebview_import_error() -> str:
+    """Причина, по которой pywebview не поднялся (для лога)."""
+    try:
+        import webview  # noqa: F401
+        del webview
+        return ""
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}"[:200]
+
+
+def open_pywebview(url: str) -> bool:
+    """
+    Окно через pywebview. Блокирует вызывающий поток до закрытия окна.
+
+    Возвращает True, только если окно реально открывалось этим способом:
+    вызывающий код по False уйдёт на fallback (Edge ``--app=…``).
+    """
+    try:
+        import webview
+
+        profile = profile_dir()
+        profile.mkdir(parents=True, exist_ok=True)
+
+        webview.create_window(
+            WINDOW_TITLE,
+            url=url,
+            width=WINDOW_WIDTH,
+            height=WINDOW_HEIGHT,
+            min_size=WINDOW_MIN,
+            resizable=True,
+            confirm_close=False,
+            background_color="#0E0F14",
+        )
+        # storage_path — куда WebView2 кладёт профиль; без него pywebview
+        # свалдует всё в %APPDATA%\pywebview, а нам нужен профиль KRAKEN.
+        # Порядок важен: storage_path задаёт профиль WebView2, а private_mode
+        # по умолчанию True — тогда куки и сессия не сохраняются между
+        # запусками, и пользователю пришлось бы логиниться заново.
+        kwargs = {
+            "storage_path": str(profile),
+            "private_mode": False,
+            "icon": str(icon_path()),
+        }
+        # gui принимает только строки из списка; None — «выбери сам».
+        # На Windows форсируем edgechromium, но ТОЛЬКО когда WebView2 Runtime
+        # реально стоит: pywebview проверяет это по реестру. Если рантайма
+        # нет, принудительный «edgechromium» уронит запуск — а у нас есть
+        # запасной путь msedge --app=.
+        if sys.platform.startswith("win") and _webview2_runtime():
+            kwargs["gui"] = "edgechromium"
+        webview.start(**kwargs)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("окно pywebview не открылось: %s: %s",
+                    type(exc).__name__, exc)
+        return False
+
+
+def find_browser() -> str:
+    """Путь к msedge.exe / chrome.exe для запасного варианта ``--app=``."""
+    local = os.environ.get("LOCALAPPDATA", "")
+    program_files = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+    program_files_x86 = os.environ.get("PROGRAMFILES(X86)",
+                                       r"C:\Program Files (x86)")
+    candidates = [
+        os.path.join(program_files_x86, "Microsoft", "Edge", "Application",
+                     "msedge.exe"),
+        os.path.join(program_files, "Microsoft", "Edge", "Application",
+                     "msedge.exe"),
+        os.path.join(program_files, "Google", "Chrome", "Application",
+                     "chrome.exe"),
+        os.path.join(program_files_x86, "Google", "Chrome", "Application",
+                     "chrome.exe"),
+        os.path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return ""
+
+
+def open_app_window(url: str) -> "subprocess.Popen | None":
+    """
+    Запасной вариант: ``msedge.exe --app=<url>``.
+
+    Окно без панелей браузера — выглядит почти как настоящее приложение.
+    Профиль — отдельный, в %LOCALAPPDATA%\\KRAKEN, чтобы не трогать
+    профиль пользователя и не подхватить чужие куки.
+
+    Возвращает Popen, чтобы вызывающий код мог понять, что окно закрыли
+    (``poll()`` перестанет быть None), и остановить сервер.
+    """
+    exe = find_browser()
+    if not exe:
+        return None
+    profile = profile_dir()
+    try:
+        profile.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    cmd = [exe, f"--app={url}", f"--user-data-dir={profile}",
+           "--no-first-run", "--no-default-browser-check",
+           "--disable-features=Translate,BackForwardCache",
+           f"--window-size={WINDOW_WIDTH},{WINDOW_HEIGHT}"]
+    try:
+        # DETACHED_PROCESS: окно живёт своей жизнью и не умирает вместе с
+        # нашим процессом. Наш процесс при этом завершается сам — см.
+        # run.py: окно закрыли → закрываем и сервер.
+        kwargs = dict(close_fds=True, stdin=subprocess.DEVNULL,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.name == "nt":
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0)
+            flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            kwargs["creationflags"] = flags
+        else:
+            kwargs["start_new_session"] = True
+        return subprocess.Popen(cmd, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("окно %s --app= не открылось: %s", exe, exc)
+        return None
+
+
+def open_browser(url: str) -> bool:
+    """Обычная вкладка браузера — последний запасной путь."""
+    try:
+        import webbrowser
+        webbrowser.open(url)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("не смог открыть браузер: %s", exc)
+        return False
+
+
+class WindowHandle:
+    """
+    Чем именно открыто окно и как понять, что его закрыли.
+
+    ``kind``: ``webview`` | ``edge`` | ``browser``.
+    ``closed()`` → True, когда окно пора закрыть вместе с процессом.
+    """
+
+    def __init__(self, kind: str, process: "subprocess.Popen | None" = None):
+        self.kind = kind
+        self.process = process
+
+    def closed(self) -> bool:
+        if self.kind == "webview":
+            # pywebview блокирует главный поток, поэтому сюда мы попадаем
+            # только после закрытия окна — сам вызов open_window вернётся.
+            return True
+        if self.kind == "edge":
+            return bool(self.process is not None and
+                        self.process.poll() is not None)
+        return False
+
+    def __repr__(self) -> str:  # pragma: no cover — отладка
+        return f"WindowHandle(kind={self.kind!r})"
+
+
+def open_window(url: str, *, browser: bool = False,
+                force_native: bool = True) -> WindowHandle | None:
+    """
+    Показать программу в отдельном окне.
+
+    ``browser=True`` — принудительно обычный браузер (флаг ``--browser``).
+    ``force_native=False`` — не настаивать на нативном окне: если pywebview
+    не встал, просто браузер (режим разработки).
+
+    Возвращает handle окна или None, если ничего не открылось.
+    """
+    if browser:
+        return WindowHandle("browser") if open_browser(url) else None
+
+    if sys.platform.startswith("win"):
+        if pywebview_available():
+            if open_pywebview(url):
+                return WindowHandle("webview")
+        proc = open_app_window(url)
+        if proc is not None:
+            return WindowHandle("edge", proc)
+
+    # Linux/macOS и запасной путь: pywebview тоже умеет (GTK/Qt), но без
+    # дисплея это падает — тогда просто браузер.
+    if pywebview_available():
+        try:
+            if open_pywebview(url):
+                return WindowHandle("webview")
+        except Exception:  # noqa: BLE001
+            log.info("нативное окно не поднялось: %s", _pywebview_import_error())
+
+    if force_native and sys.platform.startswith("win"):
+        # на Windows обязаны показать хоть что-то
+        if open_browser(url):
+            return WindowHandle("browser")
+        return None
+    return WindowHandle("browser") if open_browser(url) else None
+
+
+def wait_for_server(server, timeout: float = 30.0) -> bool:
+    """Дождаться, пока uvicorn начнёт слушать. Возвращает успех."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if getattr(server, "started", False):
+            return True
+        time.sleep(0.2)
+    return False

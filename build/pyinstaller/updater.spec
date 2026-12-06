@@ -12,6 +12,9 @@ import os
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
 
+# Консоль помощника обновления: по умолчанию скрыта.
+CONSOLE = os.environ.get("KRAKEN_CONSOLE") == "1"
+
 a = Analysis(
     [os.path.join(ROOT, "build", "updater_launcher.py")],
     pathex=[ROOT],
@@ -44,7 +47,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=True,
+    console=CONSOLE,
     disable_windowed_traceback=False,
     target_arch=None,
     codesign_identity=None,

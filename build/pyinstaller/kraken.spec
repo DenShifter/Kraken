@@ -13,6 +13,10 @@ import sys
 
 from PyInstaller.utils.hooks import collect_all
 
+# Консоль по умолчанию скрыта: приложение — окно, а не терминал.
+# Включить: python build/build_windows.py --debug-console
+CONSOLE = os.environ.get("KRAKEN_CONSOLE") == "1"
+
 # SPECPATH — папка самого .spec (build/pyinstaller); корень репозитория —
 # на два уровня выше. Без этого PyInstaller ищет run.py рядом со спекой.
 ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
@@ -20,6 +24,18 @@ sys.path.insert(0, ROOT)
 
 # весь пакет kraken: модули + данные (на будущее, если появятся .json/.png)
 datas, binaries, hiddenimports = collect_all("kraken")
+
+# pywebview тянет за собой .NET-обёртку и нативные библиотеки: без них
+# окно молча уходит в устаревший MSHTML-движок. Пакет может отсутствовать
+# (нет в requirements) — тогда окно просто использует fallback msedge.
+try:
+    wv_datas, wv_binaries, wv_hidden = collect_all("webview")
+    datas += wv_datas
+    binaries += wv_binaries
+    hiddenimports += wv_hidden
+except Exception:  # noqa: BLE001
+    pass
+
 
 a = Analysis(
     [os.path.join(ROOT, "run.py")],
@@ -32,6 +48,7 @@ a = Analysis(
         "kraken.paths",
         "kraken.version",
         "kraken.update_helper",
+        "kraken.window",
     ],
     hookspath=[],
     hooksconfig={},
@@ -54,7 +71,8 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=True,          # консоль нужна: в ней виден залив и ошибки
+    icon=os.path.join(ROOT, "build", "icon.ico"),
+    console=CONSOLE,       # по умолчанию окно; консоль — только для отладки
     disable_windowed_traceback=False,
     target_arch=None,
     codesign_identity=None,
