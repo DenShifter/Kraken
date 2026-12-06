@@ -20,14 +20,83 @@ import sys
 import threading
 import time
 import webbrowser
-
-import uvicorn
-
 from pathlib import Path
 
+# ════════════════════════════════════════════════════════════════════
+#  Оконный режим Windows (в спеке console=False)
+# ════════════════════════════════════════════════════════════════════
+#  У такого процесса консоли нет вовсе: sys.stdout, sys.stderr и sys.stdin
+#  равны None. Это ломает всё, что привыкло к терминалу:
+#    • uvicorn падает в logging.py на sys.stdout.isatty();
+#    • обработчик ошибок — на input() (RuntimeError: lost sys.stdin);
+#    • трейсбек некуда напечатать.
+#  Поэтому подставляем файлы ДО импорта uvicorn и до настройки логирования:
+#  логгеры запомнили бы None, и починить это потом было бы уже поздно.
+
+
+def _console_log_path() -> str:
+    """
+    Куда писать вывод оконного exe, если консоли нет.
+
+    В сборке это %LOCALAPPDATA%\\KRAKEN\\logs\\startup.log — та же папка,
+    что у kraken.paths.DATA_DIR. Если её создать нельзя (нет прав, диск
+    только для чтения) — os.devnull: лучше тихо потерять вывод, чем упасть
+    на старте и не поднять сервер вообще.
+    """
+    candidates = []
+    try:
+        from kraken.paths import DATA_DIR
+        candidates.append(Path(DATA_DIR) / "logs")
+    except Exception:  # noqa: BLE001
+        pass
+    base = os.environ.get("LOCALAPPDATA")
+    if base:
+        candidates.append(Path(base) / "KRAKEN" / "logs")
+    data = os.environ.get("KRAKEN_DATA")
+    if data:
+        candidates.append(Path(data) / "logs")
+    for logs in candidates:
+        try:
+            logs.mkdir(parents=True, exist_ok=True)
+            return str(logs / "startup.log")
+        except OSError:
+            continue
+    return os.devnull
+
+
+def redirect_console() -> bool:
+    """
+    Подменяет отсутствующие stdout/stderr/stdin у оконного exe.
+
+    Возвращает True, если подмена понадобилась. Повторный вызов на живом
+    терминале ничего не делает.
+    """
+    if sys.stdout is not None and sys.stderr is not None and sys.stdin is not None:
+        return False
+    try:
+        log_file = open(_console_log_path(), "a", encoding="utf-8")
+    except OSError:
+        log_file = open(os.devnull, "a", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = log_file
+    if sys.stderr is None:
+        sys.stderr = log_file
+    if sys.stdin is None:
+        try:
+            sys.stdin = open(os.devnull, "r", encoding="utf-8")
+        except OSError:
+            sys.stdin = open(os.devnull, "r")
+    return True
+
+
+redirect_console()
+
+import uvicorn  # noqa: E402 — импорт после подмены консоли (см. выше)
+
 # Пути определяем до остального кода: в сборке KRAKEN.exe данные лежат
-# не рядом с кодом, а в %LOCALAPPDATA%\KRAKEN (см. kraken/paths.py).
-from kraken.paths import DATA_DIR, PROG_DIR, ensure_dirs, migrate_legacy_data
+# не рядом с кодом, а в %LOCALAPPDATA%\\KRAKEN (см. kraken/paths.py).
+from kraken.paths import DATA_DIR, PROG_DIR, ensure_dirs, migrate_legacy_data  # noqa: E402
+
 
 DEFAULT_PORT = 8000
 HOST = "0.0.0.0"
@@ -527,8 +596,12 @@ def main() -> int:
     print()
 
     os.environ["KRAKEN_PORT"] = str(port)   # чтобы api.py показал верный адрес
+    # use_colors=False обязателен в оконном exe: uvicorn по умолчанию
+    # ставит use_colors=None, а это sys.stdout.isatty() в logging.py —
+    # при console=False там None, и конфигурация падает ещё до старта.
     config = uvicorn.Config("kraken.api:app", host=HOST, port=port,
-                            log_level="info", access_log=True)
+                            log_level="info", access_log=True,
+                            use_colors=False)
     server = uvicorn.Server(config)
 
     # ВАЖНО: фильтр ставим ПОСЛЕ создания Config.
@@ -610,6 +683,53 @@ def main() -> int:
     return 0
 
 
+def _stdin_ready() -> bool:
+    """
+    Есть ли куда читать ввод.
+
+    У оконного exe sys.stdin is None (PyInstaller console=False), а у
+    обычного запуска из .bat — закрытый поток. Спросить тут нечего.
+    """
+    if sys.stdin is None:
+        return False
+    try:
+        return bool(sys.stdin.isatty())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _message_box(text: str, title: str = "KRAKEN") -> None:
+    """Стандартное окно ошибки Windows — в оконном exe консоли нет."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, str(text), str(title), 0x10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _wait_user(message: str = "") -> None:
+    """
+    Дать человеку прочитать причину, прежде чем окно закроется.
+
+    В консоли — ждём Enter. В оконном exe консоли нет: input() упал бы с
+    RuntimeError (lost sys.stdin), поэтому показываем стандартное окно
+    ошибки Windows и ждём OK. Трейсбек уже записан в logs/startup-error.txt.
+    """
+    if _stdin_ready():
+        try:
+            input("  Нажми Enter, чтобы закрыть... ")
+        except (EOFError, KeyboardInterrupt, OSError, RuntimeError):
+            pass
+        return
+    _message_box(
+        "KRAKEN не запустился.\n\n"
+        + (message + "\n\n" if message else "")
+        + "Подробности: logs\\startup-error.txt в папке данных "
+          "(%LOCALAPPDATA%\\KRAKEN).")
+
+
 def _emergency_log(exc: BaseException) -> None:
     """Любая смерть до старта сервера — записываем в logs/startup-error.txt.
 
@@ -651,8 +771,5 @@ if __name__ == "__main__":
         print("  Подробности записаны в logs\\startup-error.txt")
         print("  Покажи этот файл, чтобы понять причину.")
         print()
-        try:
-            input("  Нажми Enter, чтобы закрыть... ")
-        except (EOFError, KeyboardInterrupt, OSError):
-            pass
+        _wait_user(f"{type(exc).__name__}: {exc}")
         sys.exit(1)

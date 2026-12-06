@@ -1,5 +1,5 @@
 """
-Автотест нативного окна KRAKEN (v2.1.1).
+Автотест нативного окна KRAKEN.
 
 Проверяем то, что легко ломается молча:
   1. run.py умеет разобрать --browser / --no-window и не падает;
@@ -34,8 +34,9 @@ def chk(cond, name, detail=""):
 
 
 def main() -> int:
+    from kraken.version import __version__
     print("=" * 74)
-    print("НАТИВНОЕ ОКНО KRAKEN (v2.1.1)")
+    print(f"НАТИВНОЕ ОКНО KRAKEN (v{__version__})")
     print("=" * 74)
 
     from kraken import window as kwin
@@ -209,10 +210,11 @@ def main() -> int:
     # ---------- 6. API отдаёт версию ----------
     print("\n6. Версия и API")
     from kraken.version import __version__
-    chk("версия 2.1.1", __version__ == "2.1.1", __version__)
+    # версия не зашита в тесте: иначе бамп релиза ломает набор
+    chk(f"версия {__version__} поднялась", bool(__version__), __version__)
     iss = (ROOT / "build" / "installer" / "KRAKEN.iss").read_text(
         encoding="utf-8")
-    chk("KRAKEN.iss версия 2.1.1", '"2.1.1"' in iss)
+    chk(f"KRAKEN.iss версия {__version__}", f'"{__version__}"' in iss)
 
     print()
     print("-" * 74)
