@@ -193,6 +193,18 @@ def main() -> int:
         (ROOT / "build" / "brand.py").is_file())
     chk("в спеке Inno нет старой 2.1.0",
         '"2.1.0"' not in iss_txt.split("[Setup]")[1][:400])
+    # Inno приклеивает пути картинок к папке .iss (build/installer):
+    # «..\build\installer\wizard_sidebar.bmp» ведёт на две папки выше
+    # нужной — компилятор падает «Could not read».
+    for token, name in (("WizardImageFile=wizard_sidebar.bmp",
+                         "WizardImageFile — относительно папки .iss"),
+                        ("WizardSmallImageFile=wizard_small.bmp",
+                         "WizardSmallImageFile — относительно папки .iss"),
+                        ("SetupIconFile=..\icon.ico",
+                         "SetupIconFile — в build/")):
+        chk(name, token in iss_txt)
+    chk("в .iss нет блуждающих ..\\build\\installer",
+        "..\\build\\installer" not in iss_txt)
 
     # ---------- 6. API отдаёт версию ----------
     print("\n6. Версия и API")

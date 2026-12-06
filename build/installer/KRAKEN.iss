@@ -38,9 +38,12 @@ OutputBaseFilename=KRAKEN-Setup-{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-SetupIconFile=..\build\icon.ico
-WizardImageFile=..\build\installer\wizard_sidebar.bmp
-WizardSmallImageFile=..\build\installer\wizard_small.bmp
+; Пути — ОТНОСИТЕЛЬНО ПАПКИ .iss (build/installer): Inno приклеивает их к
+; каталогу скрипта, и ..\build\installer\wizard_sidebar.bmp уводит на две
+; папки выше нужной — компилятор честно пишет «Could not read».
+SetupIconFile=..\icon.ico
+WizardImageFile=wizard_sidebar.bmp
+WizardSmallImageFile=wizard_small.bmp
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
