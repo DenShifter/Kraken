@@ -905,6 +905,47 @@ def dump_from_account(account: dict) -> dict:
     return dump
 
 
+def state_headers_from_dump(account: dict) -> dict:
+    """
+    Заголовки состояния сессии — то, что Instagram выдал вместе с дампом.
+
+    На iOS POST без этих заголовлов Instagram отвечает `login_required`:
+    запрос выглядит как от нового клиента, у которого ещё нет ни `X-MID`,
+    ни `ig-u-ds-user-id`, ни `X-Bloks-Version-Id`. Раньше они подтягивались
+    только из `session.json` (а туда попадали лишь при `ig-set-*` от самого
+    Instagram), поэтому после переимпорта/сброса кэша первый же POST шёл
+    «пустым» и получал 403.
+
+    Источник — блоки дампа аккаунта (`ios_meta_json`, `ios_app_json`,
+    `ios_device_json`) и токен. Возвращает только заполненные поля.
+    """
+    dump = dump_from_account(account or {})
+    token_data = decode_token(extract_token(
+        (account or {}).get("ios_token") or "") or "")
+    sess = dict(dump.get("session") or {})
+    app = dict(dump.get("app") or {})
+    dev = dict(dump.get("device") or {})
+
+    out: dict[str, str] = {}
+
+    def put(key: str, *values) -> None:
+        for value in values:
+            text = str(value or "").strip()
+            if text:
+                out[key] = text
+                return
+
+    put("mid", sess.get("mid"), token_data.get("mid"), dev.get("mid"))
+    put("www_claim", sess.get("www_claim"), token_data.get("www_claim"))
+    put("ds_user_id", sess.get("ds_user_id"), token_data.get("ds_user_id"),
+        dev.get("ds_user_id"))
+    put("rur", sess.get("rur"), token_data.get("rur"))
+    put("bloks_version", app.get("bloks_version"))
+    put("app_id", app.get("app_id"))
+    put("locale", app.get("locale"))
+    return out
+
+
 def describe_account(account: dict) -> dict:
     """
     То же, что describe(), но по ПОЛЯМ АККАУНТА из базы.

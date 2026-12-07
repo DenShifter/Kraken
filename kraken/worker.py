@@ -599,7 +599,7 @@ class Runner:
         if not tid:
             return
         field = {"ban": "ban_count", "limit": "limit_count",
-                 "skip": "skipped_count"}.get(kind)
+                 "skip": "skipped_count", "session": "error_count"}.get(kind)
         if not field:
             return
         try:
@@ -1904,13 +1904,19 @@ class Runner:
                     failed += 1
                     self._handle_error(item, acc, exc, kind)
                     if getattr(exc, "kind", None) in (ErrorKind.AUTH,
-                                                      ErrorKind.CHALLENGE):
+                                                      ErrorKind.CHALLENGE,
+                                                      ErrorKind.SESSION):
                         # П.4: аккаунт забанен или требует чекпоинт —
                         # дальше лить бессмысленно и ВРЕДНО (каждая
                         # попытка на забаненном аккаунте усугубляет).
                         # Запоминаем причину, чтобы не поставить в конце
                         # «план выполнен → Отработан».
-                        stopped = str(getattr(exc, "kind", "") or "")
+                        # именно .value, а не str(kind): у ErrorKind
+                        # __str__ даёт «ErrorKind.SESSION», и сравнение
+                        # с ErrorKind.AUTH.value молча промахивалось —
+                        # бан подписывался как «Чекпоинт».
+                        stopped = str(getattr(getattr(exc, "kind", None),
+                                              "value", "") or "")
                         stop_reason = str(exc)[:300]
                         break
                     if not getattr(exc, "retryable", True):
@@ -1942,15 +1948,21 @@ class Runner:
 
             # ---- ОДИН выход на всю пачку ----
             if stopped:
-                # П.4: аккаунт забанен/чекпоинт — НЕ ставим «Отработан».
-                kind_word = ("Бан" if stopped == ErrorKind.AUTH.value
-                             else "Чекпоинт")
+                # П.4: аккаунт забанен/чекпоинт/сессия истекла — НЕ ставим
+                # «Отработан» и гасим остаток пачки.
+                kind_word = {"auth": "Бан", "challenge": "Чекпоинт",
+                             "session": "Сессия истекла"}.get(
+                                 str(stopped).lower(), "Чекпоинт")
                 self.store.step(
                     aid, f"⛔ цикл прерван на {idx}/{total}: {kind_word} — "
                          f"остальные ролики не заливаются", stage="error",
                     level="error")
-                self.store.set_status(aid, stopped, stop_reason)
-                self._task_mark("ban", acc, stop_reason)
+                status_word = {"auth": "ban", "challenge": "challenge",
+                               "session": "login_required"}.get(
+                                   str(stopped).lower(), "challenge")
+                self.store.set_status(aid, status_word, stop_reason)
+                self._task_mark("session" if status_word == "login_required"
+                                else "ban", acc, stop_reason)
                 # остаток пачки снимаем с очереди: они не «ждут», они
                 # больше не поедут на этот аккаунт
                 try:
@@ -3287,6 +3299,33 @@ class Runner:
             self._switch_proxy(acc, "HTTP 407")
             return
 
+        # ── СЕССИЯ ИСТЕКЛА (login_required) ──
+        # Вход по паролю у iOS-аккаунта невозможен, поэтому «перелогин»
+        # здесь не помогает: нужна новая сессия. Статус — понятный, задания
+        # не возвращаем в очередь (пачка уже погашена вызывающим кодом),
+        # файл сессии не трогаем.
+        if ekind == ErrorKind.SESSION:
+            self.store.log(acc["id"], "error",
+                           f"[{kind}] вход: сессия истекла (login_required)")
+            self.store.step(acc["id"],
+                            "❌ сессия истекла (login_required) — нужна "
+                            "новая iOS-сессия", stage="session", level="error")
+            self.store.set_status(acc["id"], "login_required",
+                                  f"Сессия истекла (login_required): "
+                                  f"{text[:200]}")
+            # выключаем аккаунт: иначе следующая задача снова возьмёт его
+            # в работу и снова упрётся в ту же мёртвую сессию
+            try:
+                self.store.update_account(acc["id"], enabled=0)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("выключение аккаунта с истёкшей сессией: %s", exc)
+            if self.notifier:
+                self.notifier.send(
+                    f"🔴 *{acc['username']}* сессия истекла "
+                    f"(login_required).\nНужна новая iOS-сессия "
+                    f"(Base64 / Bearer IGT:2).\n{text[:200]}")
+            return
+
         self.store.log(acc["id"], "error", f"[{kind}] вход: {text}")
         self.store.step(acc["id"], f"❌ вход не удался: {text}", stage="error",
                         level="error")
@@ -3494,6 +3533,39 @@ class Runner:
         self.store.log(acc["id"], "error", f"[{kind}] {text}")
         self.store.step(acc["id"], f"{text[:400]}", stage="error",
                         job_id=job.get("id"), level="error")
+
+        # ═══ СЕССИЯ ИСТЕКЛА (HTTP 403 login_required) ═══
+        # Отдельная ветка, а не «бан» и не «ошибка». У iOS-аккаунта нет
+        # пароля, перелогин невозможен: пачку надо ОСТАНОВИТЬ, аккаунту —
+        # статус «Сессия истекла», и ни в коем случае не крутить задание по
+        # кругу (каждая повторная попытка на мёртвой сессии — прямой путь
+        # к бану). Файл сессии не трогаем: пользователь может переимпортировать
+        # ту же сессию или вставить новую.
+        if ekind == ErrorKind.SESSION:
+            self.store.finish_job(job["id"], "failed", error=text, engine=kind)
+            self.store.set_status(
+                acc["id"], "login_required",
+                f"Сессия истекла (login_required): {text[:200]}")
+            self.store.log(acc["id"], "error",
+                           "сессия истекла (login_required) — залив "
+                           "остановлен; перелогин невозможен (нет пароля), "
+                           "файл сессии не изменён")
+            # и убираем аккаунт из очереди, чтобы он не повторял тот же
+            # мёртвый вход в следующей задаче
+            try:
+                self.store.update_account(acc["id"], enabled=0)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("выключение аккаунта с истёкшей сессией: %s", exc)
+            self.store.step(acc["id"], "⛔ сессия истекла (login_required) — "
+                                       "залив остановлен", stage="session",
+                            level="error", job_id=job.get("id"))
+            self._task_mark("session", acc, text)
+            if self.notifier:
+                self.notifier.send(
+                    f"🔴 *{acc['username']}* сессия истекла "
+                    f"(login_required):\n{text[:300]}\n"
+                    f"Залив остановлен. Нужна новая iOS-сессия.")
+            return
 
         if ekind in (ErrorKind.AUTH, ErrorKind.CHALLENGE):
             self.store.finish_job(job["id"], "failed", error=text, engine=kind)

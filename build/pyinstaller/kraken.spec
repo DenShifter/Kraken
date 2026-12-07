@@ -49,6 +49,10 @@ a = Analysis(
         "kraken.version",
         "kraken.update_helper",
         "kraken.window",
+        # импортируются локально внутри функций/обработчиков ошибок:
+        # без явного упоминания modulegraph может их пропустить
+        "kraken.http_log",
+        "kraken.session_files",
     ],
     hookspath=[],
     hooksconfig={},

@@ -47,7 +47,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse
 
 log = logging.getLogger("kraken.tls")
 
@@ -1014,6 +1014,21 @@ class IosSession:
             self._session.proxies = proxy_dict(self._proxy)
 
         resp = IosResponse(raw, method, url, time.time() - started)
+        # Подробный HTTP/TLS-лог (переключатель «Подробные логи» в настройках):
+        # адрес, прокси, статус, разрешённые заголовки и тело ответа при
+        # ошибке. Секреты не логируются (см. http_log._ALLOWED_HEADERS).
+        try:
+            from . import http_log
+            if http_log.is_enabled():
+                http_log.record(
+                    method, url, proxy=self._proxy,
+                    status=resp.status_code,
+                    headers=dict(resp.headers or {}),
+                    body=(resp.text[:1000]
+                          if resp.status_code >= 400 else None),
+                )
+        except Exception:  # noqa: BLE001
+            pass
         if resp.http_version == HTTP_VERSION_1_1:
             # Понижение до HTTP/1.1 — это уже не Safari. Не роняем запрос
             # (ответ мог быть валидным), но об этом обязано быть в логе и
@@ -1155,6 +1170,39 @@ class NativeIosClient:
                     "ig-u-shbid", "ig-u-shbts", "ig-u-rur"):
             if s.get(key):
                 self.headers[key] = s[key]
+
+        # ── ЗАГОЛОВКИ СОСТОЯНИЯ ИЗ ДАМПА СЕССИИ ──────────────────────────
+        # X-MID, ig-u-ds-user-id, ig-u-rur, X-IG-WWW-Claim и
+        # X-Bloks-Version-Id — это то, что Instagram выдал вместе с сессией.
+        # Без них POST выглядит как «новый клиент»: сервер отвечает
+        # login_required. Берём из блоков дампа аккаунта (ios_meta_json /
+        # ios_app_json), а не только из session.json — иначе после
+        # переимпорта или сброса кэша первый же запрос уходит «пустым».
+        try:
+            from . import ios_session
+            dump_state = ios_session.state_headers_from_dump(self.account)
+        except Exception:  # noqa: BLE001
+            dump_state = {}
+        if dump_state:
+            self.state.update({k: v for k, v in dump_state.items()
+                               if v and not self.state.get(k)})
+            if dump_state.get("mid"):
+                self.headers["X-MID"] = dump_state["mid"]
+            if dump_state.get("www_claim"):
+                self.headers["X-IG-WWW-Claim"] = dump_state["www_claim"]
+            if dump_state.get("ds_user_id"):
+                self.headers["ig-u-ds-user-id"] = dump_state["ds_user_id"]
+                self.uuids.setdefault("ds_user_id", dump_state["ds_user_id"])
+            if dump_state.get("rur"):
+                self.headers["ig-u-rur"] = dump_state["rur"]
+            if dump_state.get("app_id"):
+                self.headers["X-IG-App-ID"] = dump_state["app_id"]
+            if dump_state.get("locale"):
+                self.headers["X-IG-App-Locale"] = dump_state["locale"]
+                self.headers["X-IG-Device-Locale"] = dump_state["locale"]
+                self.headers["X-IG-Mapped-Locale"] = dump_state["locale"]
+            if dump_state.get("bloks_version"):
+                self.headers["X-Bloks-Version-Id"] = dump_state["bloks_version"]
         if token and not token.lower().startswith("bearer "):
             token = "Bearer " + token
         if token:
@@ -1198,9 +1246,28 @@ class NativeIosClient:
         self.device_settings = value
 
     def _save_state(self):
+        # НЕ затираем живой файл сессии пустым состоянием. Такое бывает,
+        # когда клиент поднялся «вслепую» (без токена/uuids) и дошёл до
+        # сохранения после login_required: файл оставался пустым, и
+        # следующий запуск получал аккаунт вообще без сессии.
+        if not (self.headers.get("Authorization") or self.uuids):
+            old = self._load_state()
+            if old and (old.get("authorization") or old.get("uuids")):
+                log.warning("сессия не сохранена: состояние пустое, "
+                            "файл %s оставлен без изменений",
+                            self.session_file)
+                return
         self.state["authorization"] = self.headers.get("Authorization", "")
         self.state["user_agent"] = self.headers.get("User-Agent", "")
         self.state["uuids"] = dict(self.uuids)
+        # Заголовки состояния — в файл сессии: после перезапуска они должны
+        # вернуться без повторного разбора дампа (X-MID, X-IG-WWW-Claim,
+        # ig-u-ds-user-id, ig-u-rur, X-Bloks-Version-Id).
+        for key in ("X-MID", "X-IG-WWW-Claim", "ig-u-ds-user-id", "ig-u-rur",
+                    "X-Bloks-Version-Id", "X-IG-App-ID"):
+            low = key.lower()
+            if self.headers.get(key):
+                self.state[low] = self.headers[key]
         tmp = self.session_file.with_suffix(self.session_file.suffix + ".tmp")
         tmp.write_text(json.dumps(self.state, ensure_ascii=False,
                                   separators=(",", ":")), encoding="utf-8")
@@ -1253,8 +1320,13 @@ class NativeIosClient:
         return self.request("GET", "/api/v1/accounts/current_user/?edit=true").json()
 
     def _form(self, path, payload, headers=None):
-        body = "signed_body=SIGNATURE." + json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":"))
+        # `signed_body` обязан быть ПОЛНОСТЬЮ URL-кодирован — так делает
+        # сама instagrapi (`generate_signature` → `urllib.parse.quote_plus`).
+        # Раньше здесь стоял голый `json.dumps`: фигурные скобки, кавычки и
+        # двоеточия уходили как есть, Instagram читал такое тело как
+        # повреждённую подпись и отвечал 403/400 вместо публикации.
+        body = "signed_body=SIGNATURE." + quote_plus(json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")))
         return self.request("POST", path, data=body, headers={
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             **(headers or {}),

@@ -204,7 +204,7 @@ def is_valid_ios_ua(ua: str) -> tuple[bool, str]:
     """
     text = str(ua or "")
     if not text:
-        return False, "РїСѓСЃС‚РѕР№ User-Agent"
+        return False, "пустой User-Agent"
     if "Instagram  (" in text:
         return False, "пустая версия приложения: «Instagram  (»"
     if "Instagram (" in text:
@@ -314,9 +314,9 @@ def _scrub_android_for_ios(cl) -> None:
     #
     # legacy client собирает заголовки в свойстве legacy header mixin
     # .base_headers и в КАЖДОМ native request() делает
-    # headers.update(self.base_headers). РџРѕС‡РёСЃС‚РёС‚СЊ sessions.headers РѕРґРёРЅ
+    # headers.update(self.base_headers). Почистить sessions.headers один
     # раз недостаточно: к следующему запросу X-IG-Android-ID,
-    # X-IG-Capabilities, X-IG-Connection-Type Рё X-FB-HTTP-Engine
+    # X-IG-Capabilities, X-IG-Connection-Type и X-FB-HTTP-Engine
     # возвращаются. Поэтому ставим iOS-свойство на миксин — это работает
     # для всех клиентов процесса и переживает переинициализацию сессий.
     try:
@@ -584,7 +584,7 @@ class ApiEngine(BaseEngine):
                   (self.account or {}).get("cookies") or "")
         return ios.extract_token(raw)
 
-    # ---------------- СѓСЃС‚СЂРѕР№СЃС‚РІРѕ ----------------
+    # ---------------- устройство ----------------
 
     def _ua_with_fallback(self) -> str:
         """
@@ -710,7 +710,7 @@ class ApiEngine(BaseEngine):
         except Exception:  # noqa: BLE001
             pass
         # одна строка на вход: раньше дублировалась из _login_ios,
-        # _apply_token_device Рё _build
+        # _apply_token_device и _build
         if not getattr(self, "_session_device_logged", False):
             self._session_device_logged = True
             _ig = stored.get("app_version") or ""
@@ -817,7 +817,7 @@ class ApiEngine(BaseEngine):
             log.warning("[%s] 2FA не получен: %s", self.account_name, exc)
             return ""
 
-    # ---------------- РєСѓРєРё ----------------
+    # ---------------- куки ----------------
 
     def soft_check(self, cl=None) -> dict:
         cl = cl or self.cl
@@ -1271,7 +1271,7 @@ class ApiEngine(BaseEngine):
             self.step(f"куки приняты ({len(jar)} шт), сессия рабочая", "cookies")
             return True
         except CookieError as exc:
-            raise EngineError(f"РєСѓРєРё: {exc}", ErrorKind.AUTH, False) from exc
+            raise EngineError(f"куки: {exc}", ErrorKind.AUTH, False) from exc
         except Exception as exc:  # noqa: BLE001
             err = classify_exception(exc)
             log.info("[%s] куки не сработали: %s", self.account_name, err.kind.value)
@@ -1524,7 +1524,7 @@ class ApiEngine(BaseEngine):
         caption = self._clean_caption(caption)
         size_mb = video.stat().st_size / 1024 / 1024
         self.step(f"файл {video.name} · {size_mb:.1f} МБ · "
-                  f"РїРѕРґРїРёСЃСЊ {len(caption)} СЃРёРјРІ.", "upload")
+                  f"подпись {len(caption)} симв.", "upload")
 
         # legacy client без готового кадра лезет в MoviePy и падает —
         # поэтому кадр делаем сами и всегда передаём его явно
@@ -1595,10 +1595,21 @@ class ApiEngine(BaseEngine):
                     raise last_err
 
                 if last_err.kind == ErrorKind.SESSION:
-                    self.step("сессия умерла, перелогиниваюсь", "session", "warn")
-                    self._logged_in = False
-                    self.cl = None
-                    self.login()
+                    # Сессия истекла (HTTP 403 login_required). Перелогиниваться
+                    # НЕЛЬЗЯ: у iOS-аккаунта нет пароля — login() просто
+                    # пересоберёт тот же клиент с тем же мёртвым токеном, и
+                    # пачка поедет по кругу (3 попытки × N роликов), а
+                    # Instagram за такие повторы выдаёт бан. Сразу отдаём
+                    # управление воркеру: тот пометит аккаунт и остановит
+                    # задачу. Файл сессии при этом НЕ затираем.
+                    self.step("⛔ сессия истекла (login_required) — залив "
+                              "остановлен, перелогин невозможен", "session",
+                              "error")
+                    raise EngineError(
+                        f"Сессия истекла (login_required): "
+                        f"{_strip_kind_prefix(str(exc))[:200]}",
+                        ErrorKind.SESSION, False, raw=exc,
+                        short="Сессия истекла (login_required)")
 
                 if attempt < self.max_retries:
                     delay = min(120, (2 ** attempt) * 10 + random.uniform(0, 15))
@@ -1808,7 +1819,7 @@ class ApiEngine(BaseEngine):
             stories = self._unsupported_native("user_stories", self.cl.user_id)
             return [str(s.pk) for s in stories]
         except Exception as exc:  # noqa: BLE001
-            log.warning("[%s] СЃРїРёСЃРѕРє СЃС‚РѕСЂРёСЃ: %s", self.account_name, exc)
+            log.warning("[%s] список сторис: %s", self.account_name, exc)
             return []
 
     def delete_story(self, story_pk: str) -> bool:
@@ -1828,7 +1839,7 @@ class ApiEngine(BaseEngine):
             hls = self._unsupported_native("user_highlights", self.cl.user_id)
             return [str(h.pk) for h in hls]
         except Exception as exc:  # noqa: BLE001
-            log.warning("[%s] СЃРїРёСЃРѕРє Highlights: %s", self.account_name, exc)
+            log.warning("[%s] список Highlights: %s", self.account_name, exc)
             return []
 
     def delete_highlight(self, highlight_pk: str) -> bool:
@@ -1995,7 +2006,7 @@ class ApiEngine(BaseEngine):
             uid = self._unsupported_native("user_id_from_username", username)
             medias = self._unsupported_native("user_medias", uid, amount=max(1, amount))
         except Exception as exc:  # noqa: BLE001
-            log.debug("[%s] РїРѕСЃС‚С‹ @%s: %s", self.account_name, username, exc)
+            log.debug("[%s] посты @%s: %s", self.account_name, username, exc)
             return []
         return [{"pk": str(m.pk), "code": m.code} for m in medias]
 
@@ -2110,7 +2121,7 @@ class ApiEngine(BaseEngine):
             uid = self._unsupported_native("user_id_from_username", donor)
             users = self._unsupported_native("user_followers", uid, amount=amount)
         except Exception as exc:  # noqa: BLE001
-            log.debug("[%s] РїРѕРґРїРёСЃС‡РёРєРё @%s: %s", self.account_name, donor, exc)
+            log.debug("[%s] подписчики @%s: %s", self.account_name, donor, exc)
             return []
         out = []
         if isinstance(users, dict):
@@ -2141,7 +2152,7 @@ class ApiEngine(BaseEngine):
         try:
             users = self._unsupported_native("user_following", self.cl.user_id, amount=amount)
         except Exception as exc:  # noqa: BLE001
-            log.debug("[%s] РїРѕРґРїРёСЃРєРё: %s", self.account_name, exc)
+            log.debug("[%s] подписки: %s", self.account_name, exc)
             return []
         out = []
         if isinstance(users, dict):

@@ -52,6 +52,23 @@ log = logging.getLogger("kraken.api")
 store = Store(DATA_DIR / "state.db")
 collector = StatsCollector(store, DATA_DIR / "sessions")
 
+# Подробный HTTP/TLS-лог. Тумблер «Подробные логи» включает запись адреса,
+# прокси, статуса, разрешённых заголовков и тела ответа при ошибке —
+# и в файл лога, и в ленту событий (вкладка «Логи»), откуда это можно
+# скопировать. Секреты (Authorization, Cookie, подписи) не пишутся.
+from . import http_log  # noqa: E402
+
+
+def _http_log_sink(level: str, message: str) -> None:
+    try:
+        store.log(None, level, message)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+http_log.set_sink(_http_log_sink)
+http_log.set_enabled(store.sbool("log_http_detail"))
+
 
 def _notifier() -> TelegramNotifier:
     return TelegramNotifier(store.setting("telegram_token", ""),
@@ -366,6 +383,11 @@ def add_account(body: AccountIn):
     except sqlite3.IntegrityError as exc:
         raise HTTPException(
             400, "Аккаунт с таким логином уже есть в этом списке") from exc
+    # Повторный импорт того же логина (created=False) или новая iOS-сессия:
+    # старый кэш сессии на диске надо убрать ДО первого обращения к аккаунту,
+    # иначе движок прочитает прежний session.json вместо нового токена.
+    if (not created) or ios_token:
+        _purge_sessions_for(str(body.username or "").strip())
     return {"id": aid, "platform": platform, "created": created,
             "ios_session": bool(ios_token),
             "ios_model": ios_model, "status_detail": status_detail}
@@ -475,6 +497,10 @@ def bulk_accounts(body: BulkAccounts):
                 added += 1
             else:
                 refreshed += 1
+            # повторный импорт = «освежить сессию»: старый кэш на диске
+            # надо убрать, иначе движок прочитает прежний session.json
+            if (not _created) or ios_token:
+                _purge_sessions_for(login)
             src = shaped.get("source", "iOS-сессия")
             by_source[src] = by_source.get(src, 0) + 1
             if not ios_token:
@@ -495,6 +521,8 @@ def bulk_accounts(body: BulkAccounts):
             added += 1
         else:
             refreshed += 1
+        if (not _created) or cookies_raw:
+            _purge_sessions_for(login)
         src = parsed.get("source", "login:pass")
         by_source[src] = by_source.get(src, 0) + 1
 
@@ -668,10 +696,23 @@ def update_account(aid: int, body: AccountPatch):
         data.pop("username", None)
 
     # платформа: ios → режим входа один, пароль не сохраняем
-    if (data.get("platform") or acc.get("platform") or "").lower() == "ios":
+    is_ios = (data.get("platform") or acc.get("platform") or "").lower() == "ios"
+    if is_ios:
         if "auth_mode" in data:
             data["auth_mode"] = "cookies"
         data.pop("password", None)
+
+    # iOS-аккаунт: строка сессии (Base64 / Bearer IGT:2) — это НЕ веб-куки.
+    # Кладём её в ios_token и блоки дампа, иначе нативный iOS-клиент её не
+    # увидит и аккаунт останется без сессии.
+    if is_ios and data.get("cookies"):
+        from . import ios_session as iossess
+        if iossess.extract_token(data["cookies"]) or iossess.decode_dump(
+                data["cookies"]):
+            fields = _ios_session_fields(data["cookies"])
+            if fields:
+                data.pop("cookies", None)
+                data.update(fields)
 
     try:
         store.update_account(aid, **data)
@@ -690,6 +731,20 @@ def update_account(aid: int, body: AccountPatch):
             raise HTTPException(
                 400, f"Аккаунт с таким логином уже есть{where}") from exc
         raise HTTPException(400, f"Конфликт данных: {text}") from exc
+    # Новая строка сессии (Base64 / Bearer IGT:2 / куки) или смена логина:
+    # старый кэш сессии на диске больше не соответствует аккаунту — убираем
+    # его, чтобы движок не подхватил прежний session.json.
+    if data.get("cookies") or data.get("ios_token") or (
+            data.get("username")
+            and data["username"] != acc.get("username")):
+        try:
+            from .session_files import purge_account_sessions
+            purge_account_sessions(acc)
+            if data.get("username"):
+                purge_account_sessions(
+                    {"username": data["username"], "name": data["username"]})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("очистка кэша сессии после правки: %s", exc)
     return {"ok": True}
 
 
@@ -973,6 +1028,11 @@ def save_settings(body: SettingsIn):
     # ключи молча отбрасывались, а интерфейс получал {"ok": true}
     report = store.update_settings(body.values) or {}
     skipped = report.get("skipped") or []
+    # Тумблер «Подробные логи» применяем сразу, не дожидаясь перезапуска:
+    # иначе после включения в интерфейсе приходилось бы перезапускать
+    # программу, чтобы увидеть первую же строку.
+    if "log_http_detail" in (body.values or {}):
+        http_log.set_enabled(store.sbool("log_http_detail"))
     global notifier, poller
     if any(k.startswith("telegram") for k in body.values):
         poller.stop()
@@ -1894,6 +1954,8 @@ def account_list_bulk(lid: int, body: dict | None = None):
                 skipped.append(
                     f"{login}: добавлен без iOS-сессии — нужна "
                     f"Base64 / Bearer IGT:2")
+            if (not created) or tok:
+                _purge_sessions_for(login)
         else:
             aid = store.add_account(
                 name=login, username=login, password=parsed.get("password", ""),
@@ -1904,6 +1966,8 @@ def account_list_bulk(lid: int, body: dict | None = None):
                 note=data.get("note") or "",
                 platform="android",
             )
+            if parsed.get("cookies"):
+                _purge_sessions_for(login)
         # ds_user_id из сессии — чтобы работала проверка на дубли
         if parsed.get("ds_user_id"):
             store.update_account(aid, ig_user_id=parsed["ds_user_id"])
@@ -3103,25 +3167,105 @@ async def import_uploaded(files: list[UploadFile] = File(...),
 
 # ---------------- куки ----------------
 
+def _purge_sessions_for(login: str) -> None:
+    """Убрать файлы сессии на диске перед первым обращением к аккаунту.
+
+    Общая точка для всех путей добавления/правки: импорт одного аккаунта,
+    массовый импорт, список, окно «Изменить». Ошибка здесь не критична —
+    лучше лишний старый файл, чем упавший импорт.
+    """
+    try:
+        from .session_files import purge_login_sessions
+        purge_login_sessions(str(login or "").strip())
+    except Exception as exc:  # noqa: BLE001
+        log.warning("очистка кэша сессии %s: %s", login, exc)
+
+
+def _ios_session_fields(raw: str) -> dict:
+    """
+    Разбор строки iOS-сессии (Base64 / Bearer IGT:2) в поля аккаунта.
+
+    Та же логика, что и при добавлении аккаунта, но для окна «Изменить»:
+    иначе iOS-аккаунту нельзя было подсунуть новую сессию — строка
+    воспринималась как веб-куки и оседала в колонке `cookies`, которую
+    нативный iOS-клиент не читает вовсе. Возвращает пустой dict, если
+    строка — не iOS-дамп (значит, это обычные веб-куки).
+    """
+    from . import ios_session as iossess
+    dump = iossess.decode_dump(raw)
+    token = dump.get("token") or iossess.extract_token(raw)
+    if not token:
+        return {}
+    dev_full = iossess.device_from_dump(dump) if dump else {}
+    dev = iossess.device_from_token(token)
+    from . import device as devmod
+    got = iossess.uuids_from_token(token)
+    for key in ("device_id", "phone_id", "uuid", "advertising_id"):
+        if dev_full.get(key) and not got.get(key):
+            got[key] = dev_full[key]
+    ok, why = iossess.status_for_ios(raw)
+    return {
+        "ios_token": token,
+        "ios_model": dev_full.get("model") or dev.get("model", ""),
+        "ios_version": dev_full.get("ios_version") or dev.get("ios_version", ""),
+        "uuids": devmod.dump(got) if got else "",
+        "ios_device_json": json.dumps(dev_full, ensure_ascii=False),
+        "ios_ua_json": json.dumps(iossess.ua_from_dump(dump) or {},
+                                  ensure_ascii=False),
+        "ios_app_json": json.dumps(iossess.app_from_dump(dump) or {},
+                                   ensure_ascii=False),
+        "ios_meta_json": json.dumps(iossess.session_from_dump(dump) or {},
+                                    ensure_ascii=False),
+        "status": "" if ok else "login_required",
+        "status_detail": ("" if ok else
+                          (why or "Нужна iOS-сессия (Base64 / Bearer IGT:2)")),
+        "cookies": "", "password": "", "totp_secret": "",
+        "auth_mode": "cookies",
+    }
+
+
 @app.post("/api/accounts/{aid}/cookies")
 def set_cookies(aid: int, body: CookiesIn):
     from .cookies import parse, summary, CookieError
-    if not store.account(aid):
+    from . import ios_session as iossess
+    acc = store.account(aid)
+    if not acc:
         raise HTTPException(404, "нет аккаунта")
     if not body.cookies.strip():
         store.update_account(aid, cookies="")
         return {"ok": True, "cleared": True}
+    raw = body.cookies
+    # iOS-аккаунт: строка сессии (Base64 / Bearer IGT:2) кладётся в
+    # ios_token и блоки дампа, а не в веб-куки.
+    if (acc.get("platform") or "ios").lower() == "ios" and (
+            iossess.extract_token(raw) or iossess.decode_dump(raw)):
+        fields = _ios_session_fields(raw)
+        if fields:
+            store.update_account(aid, **fields)
+            try:
+                from .session_files import purge_account_sessions
+                purge_account_sessions(store.account(aid))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("очистка кэша сессии после смены сессии: %s", exc)
+            return {"ok": True, "ios_session": True,
+                    "ios_model": fields["ios_model"],
+                    "status_detail": fields["status_detail"]}
     try:
-        jar = parse(body.cookies)
+        jar = parse(raw)
     except CookieError as exc:
         raise HTTPException(400, str(exc)) from exc
     info = summary(jar)
     if not info["valid"]:
         raise HTTPException(400, info["message"])
-    store.update_account(aid, cookies=body.cookies)
-    # старая сессия может конфликтовать с новыми куками
-    sess = DATA_DIR / "sessions" / store.account(aid)["name"] / "session.json"
-    sess.unlink(missing_ok=True)
+    store.update_account(aid, cookies=raw)
+    # старая сессия может конфликтовать с новыми куками — убираем ВСЕ файлы
+    # сессии аккаунта (session.json, device.json, кэш устройства), а не
+    # только session.json: иначе device.json доносит старый device_id.
+    try:
+        from .session_files import purge_account_sessions
+        purge_account_sessions(store.account(aid))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("очистка кэша сессии после смены кук: %s", exc)
     return {"ok": True, **info}
 
 
@@ -3132,6 +3276,56 @@ def validate_cookies(body: CookiesIn):
         return summary(parse(body.cookies))
     except CookieError as exc:
         return {"valid": False, "message": str(exc), "count": 0}
+
+
+@app.post("/api/accounts/{aid}/reset-session")
+def reset_session(aid: int):
+    """
+    «Сбросить кэш сессии»: удалить файлы сессии с диска + статус «Не проверен».
+
+    Нужно, когда сессия на диске расходится с базой (аккаунт подхватил чужой
+    session.json после переимпорта) или когда Instagram отвечает
+    login_required, а в базе лежит рабочий токен: сброс заставляет движок
+    войти заново, а статус честно показывает, что аккаунт ещё не проверяли.
+    """
+    acc = store.account(aid)
+    if not acc:
+        raise HTTPException(404, "нет аккаунта")
+    removed = []
+    try:
+        from .session_files import purge_account_sessions
+        removed = purge_account_sessions(acc)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("сброс кэша сессии %s: %s", aid, exc)
+    store.update_account(aid, status="new", status_detail="",
+                         cooldown_until=0)
+    store.log(aid, "info", "кэш сессии сброшен"
+                           + (f" (удалено файлов: {len(removed)})" if removed
+                              else ""))
+    return {"ok": True, "removed": len(removed)}
+
+
+@app.post("/api/logs/open-folder")
+def open_logs_folder():
+    """Открыть папку логов в Проводнике/файловом менеджере."""
+    import platform
+    import subprocess
+    folder = DATA_DIR / "logs"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise HTTPException(500, f"нет папки логов: {exc}") from exc
+    system = platform.system().lower()
+    try:
+        if system == "windows":
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        elif system == "darwin":
+            subprocess.run(["open", str(folder)], check=False)
+        else:
+            subprocess.run(["xdg-open", str(folder)], check=False)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"не открылось: {exc}") from exc
+    return {"ok": True, "folder": str(folder)}
 
 
 # ---------------- 2FA ----------------
@@ -5166,13 +5360,14 @@ def browser_login_start(aid: int, body: BrowserLoginIn | None = None):
                                                          level=lvl))
             store.update_account(aid, cookies=json.dumps(res["cookies"]),
                                  auth_mode="auto")
-            # старая сессия может конфликтовать с новыми куками
-            sf = DATA_DIR / "sessions" / acc["name"] / "session.json"
-            if sf.exists():
-                try:
-                    sf.unlink()
-                except OSError:
-                    pass
+            # старая сессия может конфликтовать с новыми куками — убираем
+            # все файлы сессии аккаунта (session.json, device.json, кэш)
+            try:
+                from .session_files import purge_account_sessions
+                purge_account_sessions(acc)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("очистка кэша сессии после браузерного входа: %s",
+                            exc)
             store.set_status(aid, "ok", "вход через браузер, куки сохранены")
             store.step(aid, f"✅ куки сохранены в аккаунт ({res['count']} шт), "
                             "теперь залив пойдёт через API", stage="browser")

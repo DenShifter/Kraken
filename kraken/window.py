@@ -122,6 +122,98 @@ def _webview2_runtime() -> bool:
     return False
 
 
+def _arm_text_select(win) -> None:
+    """
+    Настроить выделение текста на окне pywebview.
+
+    Правила CSS вставляем на событии ``loaded``: до загрузки страницы
+    ``evaluate_js`` выполнять негде (и вставка потерялась бы при первой же
+    перерисовке), а само окно к этому моменту уже существует.
+
+    На уровне контрола ничего форсировать не нужно: WebView2 выделяет текст,
+    если страница это разрешает. Задача — снять запрет с блоков, где он стоит
+    по невнимательности (кнопки — да, логи и таблицы — нет).
+    """
+    def _on_loaded():
+        try:
+            _inject_select_css()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("CSS выделения текста не вставлен: %s", exc)
+        try:
+            _enable_webview2_context_menu(win)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("контекстное меню WebView2 не включено: %s", exc)
+
+    try:
+        events = getattr(win, "events", None)
+        if events is not None and hasattr(events, "loaded"):
+            events.loaded += _on_loaded
+        else:  # запасной путь: окно уже загружено (например, about:blank)
+            _on_loaded()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("обработчик loaded не назначен: %s", exc)
+
+
+def _enable_text_select() -> None:
+    """Совместимость: настроить выделение на активном окне pywebview."""
+    win = _active_window()
+    if win is not None:
+        _arm_text_select(win)
+
+
+_SELECT_CSS = """
+(function(){
+  var css = document.createElement('style');
+  css.textContent = [
+    '.log,.term,.logterm,.tasklogs,table,td,.toast,#toasts,',
+    '.filelist,.filerow,.path-box,pre,code,.acc-modal-card,.sub,',
+    '.logrow,.ln,.waitline,.queue-panel-text{user-select:text !important;',
+    '-webkit-user-select:text !important;}'
+  ].join('\\n');
+  (document.head || document.documentElement).appendChild(css);
+})();
+"""
+
+
+def _inject_select_css(win=None) -> None:
+    """Вставить правила CSS после загрузки страницы (через JS-мост)."""
+    win = win or _active_window()
+    if win is None:
+        return
+    win.evaluate_js(_SELECT_CSS)
+
+
+def _enable_webview2_context_menu(win=None) -> None:
+    """
+    Включить контекстное меню на уровне WebView2 (pythonnet, только Windows).
+
+    Любая ошибка — не повод падать: страница уже получила CSS с
+    ``user-select:text``, а копирование работает и через Ctrl+C.
+    """
+    if not sys.platform.startswith("win"):
+        return
+    win = win or _active_window()
+    if win is None:
+        return
+    try:
+        settings = win.web_view_controller.Settings
+        settings.AreDefaultContextMenusEnabled = True
+    except Exception:  # noqa: BLE001
+        # pythonnet не поднялся или контроллёр ещё не готов — не страшно:
+        # выделение уже разрешено правилами CSS на странице.
+        pass
+
+
+def _active_window():
+    """Активное окно pywebview или None."""
+    try:
+        import webview
+        windows = getattr(webview, "windows", None) or []
+        return windows[0] if windows else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _pywebview_import_error() -> str:
     """Причина, по которой pywebview не поднялся (для лога)."""
     try:
@@ -132,12 +224,17 @@ def _pywebview_import_error() -> str:
         return f"{type(exc).__name__}: {exc}"[:200]
 
 
-def open_pywebview(url: str) -> bool:
+def open_pywebview(url: str, text_select: bool = True) -> bool:
     """
     Окно через pywebview. Блокирует вызывающий поток до закрытия окна.
 
     Возвращает True, только если окно реально открывалось этим способом:
     вызывающий код по False уйдёт на fallback (Edge ``--app=…``).
+
+    ``text_select`` — разрешить выделять и копировать текст (логи, таблицы,
+    сообщения). По умолчанию включено: без этого в окне нельзя было ни
+    скопировать строку лога, ни выделить логин из таблицы, а это первое,
+    что просит пользователь, когда что-то не работает.
     """
     try:
         import webview
@@ -145,7 +242,7 @@ def open_pywebview(url: str) -> bool:
         profile = profile_dir()
         profile.mkdir(parents=True, exist_ok=True)
 
-        webview.create_window(
+        win = webview.create_window(
             WINDOW_TITLE,
             url=url,
             width=WINDOW_WIDTH,
@@ -155,6 +252,8 @@ def open_pywebview(url: str) -> bool:
             confirm_close=False,
             background_color="#0E0F14",
         )
+        if text_select:
+            _arm_text_select(win)
         # storage_path — куда WebView2 кладёт профиль; без него pywebview
         # свалдует всё в %APPDATA%\pywebview, а нам нужен профиль KRAKEN.
         # Порядок важен: storage_path задаёт профиль WebView2, а private_mode
@@ -282,13 +381,16 @@ class WindowHandle:
 
 
 def open_window(url: str, *, browser: bool = False,
-                force_native: bool = True) -> WindowHandle | None:
+                force_native: bool = True,
+                text_select: bool = True) -> WindowHandle | None:
     """
     Показать программу в отдельном окне.
 
     ``browser=True`` — принудительно обычный браузер (флаг ``--browser``).
     ``force_native=False`` — не настаивать на нативном окне: если pywebview
     не встал, просто браузер (режим разработки).
+    ``text_select`` — разрешить выделять/копировать текст в нативном окне
+    (логи, таблицы). В обычном браузере это работает само.
 
     Возвращает handle окна или None, если ничего не открылось.
     """
@@ -297,7 +399,7 @@ def open_window(url: str, *, browser: bool = False,
 
     if sys.platform.startswith("win"):
         if pywebview_available():
-            if open_pywebview(url):
+            if open_pywebview(url, text_select=text_select):
                 return WindowHandle("webview")
         proc = open_app_window(url)
         if proc is not None:
@@ -307,7 +409,7 @@ def open_window(url: str, *, browser: bool = False,
     # дисплея это падает — тогда просто браузер.
     if pywebview_available():
         try:
-            if open_pywebview(url):
+            if open_pywebview(url, text_select=text_select):
                 return WindowHandle("webview")
         except Exception:  # noqa: BLE001
             log.info("нативное окно не поднялось: %s", _pywebview_import_error())

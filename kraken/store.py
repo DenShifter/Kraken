@@ -514,6 +514,10 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "tagbank_no_repeat": "1",
     "verbose_steps": "1",
     "log_http": "0",
+    # Подробные HTTP/TLS-логи: адрес, прокси, статус, разрешённые
+    # заголовки, тело ответа при ошибке. Только по тумблеру, по умолчанию
+    # выключено — иначе лента событий тонет в шум.
+    "log_http_detail": "0",
     "totp_max_attempts": "2",
     "totp_clock_check": "1",
     "browser_login_headless": "0",
@@ -1230,10 +1234,14 @@ class Store:
         Так у каждого запуска получается СВОЙ изолированный лог, и в
         терминале задания не мешаются строки прошлых прогонов.
         """
+        # Тот же ремонт mojibake, что и в task_log: строка шага попадает
+        # и в «Логи» (steps), и в лог задания. Без ремонта в общей ленте
+        # оставался мусор вместо русского текста.
         self._exec(
             "INSERT INTO steps (account_id, job_id, stage, message, level,"
             " created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (account_id, job_id, stage, message[:500], level, time.time()))
+            (account_id, job_id, stage, normalize_log_text(message)[:500],
+             level, time.time()))
         # держим последние 2000, чтобы база не пухла
         self._exec("DELETE FROM steps WHERE id < (SELECT MAX(id) - 2000 FROM steps)")
 
@@ -1925,8 +1933,18 @@ class Store:
 
     def delete_account_list(self, lid: int) -> None:
         """Удаляет список вместе с аккаунтами (они принадлежат списку)."""
+        rows = [dict(r) for r in self.conn.execute(
+            "SELECT * FROM accounts WHERE list_id = ?", (lid,)).fetchall()]
         self._exec("DELETE FROM accounts WHERE list_id = ?", (lid,))
         self._exec("DELETE FROM account_lists WHERE id = ?", (lid,))
+        # файлы сессий — за тем же кругом: иначе папки остаются и потом
+        # подсовываются новым аккаунтам с тем же логином
+        try:
+            from .session_files import purge_account_sessions
+            for row in rows:
+                purge_account_sessions(row)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("сессии списка %s не подчищены: %s", lid, exc)
 
     def account_list(self, lid: int) -> dict | None:
         r = self.conn.execute("SELECT * FROM account_lists WHERE id = ?",
@@ -2116,7 +2134,24 @@ class Store:
         return aid, True
 
     def delete_account(self, aid: int) -> None:
+        """
+        Удалить аккаунт из базы вместе с его файлами сессии на диске.
+
+        Раньше здесь был только SQL DELETE, и папка `<данные>/sessions/<имя>`
+        оставалась. Следующий аккаунт с тем же логином подхватывал чужую
+        сессию (`session.json`), либо рядом с новым токеном лежал старый
+        кэш — движок читал его раньше нового. Теперь файлы сессии
+        подчищаются теми же ключами (логин, ds_user_id, id), что и при
+        смене сессии в окне «Изменить».
+        """
+        row = self.account(aid)
         self._exec("DELETE FROM accounts WHERE id = ?", (aid,))
+        if row:
+            try:
+                from .session_files import purge_account_sessions
+                purge_account_sessions(row)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("сессия аккаунта %s не подчищена: %s", aid, exc)
 
     def accounts(self, only_enabled: bool = False,
                  list_id: int = 0) -> list[dict]:

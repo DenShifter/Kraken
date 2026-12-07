@@ -540,6 +540,27 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
     _set_app_id(cl, aid)
     _drop_android_headers(cl)
     _patch_ios_base_headers()
+
+    # ── ЗАГОЛОВКИ СОСТОЯНИЯ ИЗ ДАМПА ──────────────────────────────────
+    # X-Bloks-Version-Id обязателен на POST: без него Instagram отвечает
+    # login_required уже на configure. Берём из блока app дампа
+    # (device_from_stored умеет bloks_version), кладём и в заголовки, и в
+    # state клиента — иначе после пересборки клиента значение теряется.
+    try:
+        bloks = str(stored.get("bloks_version") or "").strip()
+        if bloks:
+            headers = getattr(cl, "headers", None)
+            if isinstance(headers, dict):
+                headers["X-Bloks-Version-Id"] = bloks
+            # у legacy-клиента заголовки живут в сессии private
+            sess_headers = getattr(getattr(cl, "private", None), "headers", None)
+            if isinstance(sess_headers, dict):
+                sess_headers["X-Bloks-Version-Id"] = bloks
+            state = getattr(cl, "state", None)
+            if isinstance(state, dict):
+                state["bloks_version"] = bloks
+    except Exception as exc:  # noqa: BLE001
+        log.debug("iOS: X-Bloks-Version-Id не выставлен: %s", exc)
     try:
         cl._kraken_ios_uuids = dict(uuids)
     except Exception:  # noqa: BLE001

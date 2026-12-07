@@ -477,6 +477,14 @@ code{
 }
 .log div,.term div{padding:1px 0;border-bottom:1px solid rgba(255,255,255,.03);word-break:break-word}
 .log div:last-child,.term div:last-child{border-bottom:none}
+/* Текст в логах, таблицах и уведомлениях должен выделяться и копироваться:
+   без этого первую строку лога сохранить в поддержку невозможно. Кнопки и
+   вкладки остаются user-select:none — их выделять не нужно. */
+.log,.term,.logterm,.tasklogs,table,td,.toast,#toasts,.filelist,.filerow,
+.path-box,pre,code,.acc-modal-card,.sub,.logrow,.ln,.waitline,
+.queue-panel-text,.note,select,input,textarea,.chip.static{
+  user-select:text;-webkit-user-select:text;
+}
 .term .t-ok{color:#6EE7B7}
 .term .t-err{color:#FCA5A5}
 .term .t-warn{color:#FCD34D}
@@ -1767,6 +1775,7 @@ user:pass@9.9.9.9:3128
     <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-autostart"><span>Запускать залив сразу при старте программы <b style="color:#ffb454">(не рекомендуется)</b></span></label>
     <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-auto_stats"><span>Собирать статистику по таймеру <span class="muted">(может совпасть с заливом и войти в аккаунт второй раз)</span></span></label>
     <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-log_http"><span>Писать в консоль каждый HTTP-запрос <span class="muted">(для отладки, сильно шумит)</span></span></label>
+    <label class="check"><input type="checkbox" id="set-log_http_detail"><span>Подробные логи (HTTP/TLS) <span class="muted">(метод, адрес, прокси, статус, заголовки без секретов, тело ответа при ошибке)</span></span></label>
   </div>
 
   <div class="card">
@@ -1832,7 +1841,14 @@ user:pass@9.9.9.9:3128
 
 <div class="page" id="p-logs">
   <div class="card">
-    <h3>События <div class="spacer"></div><button class="sm" onclick="loadEvents()">Обновить</button></h3>
+    <h3>События
+      <div class="spacer"></div>
+      <button class="sm ghost" onclick="copyStepsLog()"
+              title="Скопировать весь лог в буфер обмена">Скопировать лог</button>
+      <button class="sm ghost" onclick="openLogsFolder()"
+              title="Открыть папку логов программы">Открыть папку логов</button>
+      <button class="sm" onclick="loadEvents()">Обновить</button>
+    </h3>
     <button class="to-bottom" id="live-jump" onclick="liveJumpToEnd()"
             title="Прокрутить лог к последним строкам">
       В конец <span class="cnt" id="live-new">0</span>
@@ -1893,6 +1909,11 @@ user:pass@9.9.9.9:3128
     <div class="row" style="margin-top:18px">
       <button class="primary" onclick="saveAcc()">Сохранить</button>
       <button onclick="closeModal()">Отмена</button>
+      <div class="spacer"></div>
+      <button class="sm ghost" id="m-reset-session" onclick="resetSessionCache()"
+              title="Удалить файл сессии с диска и поставить статус «Не проверен»">
+        ♻ Сбросить кэш сессии
+      </button>
     </div>
   </div>
 </div>
@@ -5630,6 +5651,11 @@ function renderTasks(){
           <span class="lf ${TK_FILTER[t.id]==='err'?'active':''}" onclick="tkSetFilter(${t.id},'err')">Ошибки</span>
           <span class="lf ${TK_FILTER[t.id]==='ok'?'active':''}" onclick="tkSetFilter(${t.id},'ok')">Успех</span>
           <span class="lf ${TK_FILTER[t.id]==='plain'?'active':''}" onclick="tkSetFilter(${t.id},'plain')">Без подробностей</span>
+          <div class="spacer"></div>
+          <button class="xs ghost" onclick="tkCopyLog(${t.id})"
+                  title="Скопировать лог задания в буфер обмена">Скопировать лог</button>
+          <button class="xs ghost" onclick="openLogsFolder()"
+                  title="Открыть папку логов программы">Открыть папку логов</button>
         </div>
         <button class="to-bottom" id="tk-jump-${t.id}"
                 onclick="tkJumpToEnd(${t.id})"
@@ -6721,7 +6747,8 @@ function fillSettings(){
   ['delete_after_upload','uniqueizer_enabled','api_verify_upload','api_warmup_session',
    'share_to_feed','rotate_proxy_on_start','normalize','caption_spintax',
    'totp_clock_check','verbose_steps',
-   'autostart','auto_stats','log_http','proxy9_auto_replace',
+   'autostart','auto_stats','log_http','log_http_detail',
+   'proxy9_auto_replace',
    'update_auto_check'].forEach(k=>{
       const el=$('set-'+k); if(el)el.checked=(s[k]??'1')==='1';});
   // команда уникализатора (на вкладке Креативы)
@@ -6980,6 +7007,94 @@ async function testAcc(id){
 async function setEngine(id,eng){await api(`/api/accounts/${id}/engine?engine=${eng}`,'POST');toast('Движок: '+eng);refresh();}
 async function toggleAcc(id,v){await api(`/api/accounts/${id}/enable?enabled=${v}`,'POST');refresh();}
 async function delAcc(id){if(await askConfirm('Удалить аккаунт?','Аккаунт будет удалён из базы вместе с сессией.')){await api('/api/accounts/'+id,'DELETE');showToast('Аккаунт удалён','success');refresh();}}
+
+/* ---------- ЛОГИ: копирование и папка на диске ---------- */
+/* Текст из логов надо уметь забрать в поддержку/в файл. Раньше в нативном
+   окне он вообще не выделялся, а в браузере приходилось тащить мышью по
+   строкам. Теперь — кнопка и буфер обмена. */
+async function copyText(text){
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      await navigator.clipboard.writeText(text); return true;
+    }
+  }catch(e){/* старые WebView2 не отдают clipboard без жеста — идём дальше */}
+  try{
+    const ta=document.createElement('textarea');
+    ta.value=text; ta.style.position='fixed'; ta.style.opacity='0';
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    const ok=document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  }catch(e){ return false; }
+}
+
+function tkLogText(tid){
+  const rows = TK_LOGS[tid] || [];
+  const f = TK_FILTER[tid] || 'all';
+  let view = rows;
+  if (f === 'err') view = rows.filter(r => r.level === 'error' || r.level === 'warn');
+  else if (f === 'ok') view = rows.filter(r => r.level === 'success');
+  else if (f === 'plain') view = rows.filter(r => !r.is_detail);
+  if (!view.length) return '';
+  return view.map(r => {
+    const t = r.created_at ? new Date(r.created_at*1000)
+      .toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',
+                               minute:'2-digit',second:'2-digit'}) : '';
+    return `${t}  ${r.account_login||''}  ${(r.message||'').trim()}`;
+  }).join('\n');
+}
+
+async function tkCopyLog(tid){
+  const text = tkLogText(tid);
+  if(!text){ showToast('Лог пуст — копировать нечего', 'info', 4000); return; }
+  const ok = await copyText(`Лог задания #${tid}\n\n${text}`);
+  showToast(ok ? '✅ Лог задания скопирован в буфер' : 'Не удалось скопировать',
+            ok ? 'success' : 'error', 5000);
+}
+
+async function copyStepsLog(){
+  const rows = (typeof STEPS !== 'undefined' && STEPS.length) ? STEPS : [];
+  if(!rows.length){
+    // вкладка «Логи» могла ещё не подгрузить события — пробуем с сервера
+    try{ const ev = await api('/api/events?limit=150');
+      if(ev && ev.length){
+        const text = ev.map(e => `${ts(e.created_at)}  ${e.account_name||'система'}  ${e.message}`).join('\n');
+        const ok = await copyText(text);
+        showToast(ok?'✅ Лог скопирован в буфер':'Не удалось скопировать',
+                  ok?'success':'error',5000); return;
+      }
+    }catch(e){}
+    showToast('Лог пуст — копировать нечего','info',4000); return;
+  }
+  const text = rows.map(st => `${new Date(st.created_at*1000)
+    .toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',
+                             minute:'2-digit',second:'2-digit'})}  ${st.account_name||''}  ${st.message}`).join('\n');
+  const ok = await copyText(text);
+  showToast(ok?'✅ Лог скопирован в буфер':'Не удалось скопировать',
+            ok?'success':'error',5000);
+}
+
+async function openLogsFolder(){
+  try{
+    const r = await api('/api/logs/open-folder','POST',{});
+    showToast('📂 ' + (r.folder || 'папка логов'), 'success', 5000);
+  }catch(e){ showToast('Не открылось: ' + e.message, 'error', 6000); }
+}
+
+async function resetSessionCache(){
+  const id = +($('m-id')||{}).value || 0;
+  if(!id){ return; }
+  if(!await askConfirm('Сбросить кэш сессии?',
+      'Файлы сессии на диске будут удалены, статус аккаунта станет «Не проверен». '
+      + 'Сам токен в базе сохранится.')) return;
+  try{
+    const r = await api(`/api/accounts/${id}/reset-session`,'POST',{});
+    showToast(r.removed
+      ? `♻ Кэш сессии сброшен (удалено файлов: ${r.removed})`
+      : '♻ Кэш сессии сброшен', 'success', 6000);
+    closeModal(); refresh();
+  }catch(e){ showToast('❌ ' + e.message, 'error', 6000); }
+}
 async function assignProxies(){const r=await api('/api/proxies/assign?mode='+$('set-proxy_assign_mode').value,'POST');toast(`Назначено ${r.assigned}`);refresh();}
 async function addProxy(){await api('/api/proxies','POST',{name:$('p-name').value||'proxy',dsn:$('p-dsn').value,rotate_url:$('p-rotate').value,country:$('p-country').value});toast('Прокси добавлен');['p-name','p-dsn','p-rotate','p-country'].forEach(i=>$(i).value='');refresh();}
 async function bulkProxies(){const r=await api('/api/proxies/bulk','POST',{text:$('bulk-proxy').value});toast(`Добавлено ${r.added}`);$('bulk-proxy').value='';refresh();}
@@ -7329,7 +7444,8 @@ async function saveSettings(){
   ['delete_after_upload','uniqueizer_enabled','api_verify_upload','api_warmup_session',
    'share_to_feed','rotate_proxy_on_start','normalize','caption_spintax',
    'totp_clock_check','verbose_steps',
-   'autostart','auto_stats','log_http','proxy9_auto_replace',
+   'autostart','auto_stats','log_http','log_http_detail',
+   'proxy9_auto_replace',
    'update_auto_check'
   ].forEach(k=>{const el=$('set-'+k);if(el)v[k]=el.checked?'1':'0';});
   await api('/api/settings','POST',{values:v});
