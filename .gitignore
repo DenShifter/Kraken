@@ -75,3 +75,4 @@ Thumbs.db
 *~
 # профиль нативного окна (WebView2/Edge) при запуске из исходников
 webview_profile/
+tmp/

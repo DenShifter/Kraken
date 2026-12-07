@@ -2419,6 +2419,8 @@ async function prSelect(id){
   // обложки и фото раньше не считались вовсе — оставалось «Посчитаю файлы…»
   if (p.story_cover_folder) prCountFolder('story_cover_folder', p.story_cover_folder);
   if (p.photo_folder) prCountFolder('photo_folder', p.photo_folder);
+  // папка обложек пресета — теперь тоже считается (раньше поле молчало)
+  if (p.cover_folder) prCountFolder('cover_folder', p.cover_folder);
   // строки профилей из CSV — если режим био выбран или они уже есть
   if (p.bio_mode === 'csv' || p.clean_on) prProfLoad(p.id);
 }
@@ -2723,7 +2725,7 @@ function renderPresetPanel(p){
             <button class="sm" onclick="prPickFolder('cover_folder',${p.id})">Выбрать</button>
           </div>
           <div class="hint" style="margin-top:7px" id="pr-cfcount">
-            JPG, PNG, WEBP
+            Обложка берётся только из этой папки (JPG, PNG, WEBP)
           </div>
         </div>
         <div class="field-block">
@@ -4120,12 +4122,12 @@ const PR_FIELD_WORDS = {
 const PR_FIELD_COUNTER = {
   video_folder: 'pr-vcount', story_folder: 'pr-scount',
   avatar_folder: 'pr-avcount', story_cover_folder: 'pr-sccount',
-  photo_folder: 'pr-phcount',
+  photo_folder: 'pr-phcount', cover_folder: 'pr-cfcount',
 };
 const PR_FIELD_INPUT = {
   video_folder: 'pr-vpath', story_folder: 'pr-spath',
   avatar_folder: 'pr-avpath', story_cover_folder: 'pr-scpath',
-  photo_folder: 'pr-phpath',
+  photo_folder: 'pr-phpath', cover_folder: 'pr-cfpath',
 };
 
 /* Раскрывашки для новых тумблеров: показываем блок только когда включён.
@@ -4370,9 +4372,20 @@ async function prCountFolder(field, folder){
     return;
   }
   if (field === 'video_folder'){ prScanFolder(folder); return; }
-  // новые папки пресета тоже считаем: обложки, фоны, оверлеи
+  // новые папки пресета тоже считаем: обложки, фоны, оверлеи.
+  // Раньше здесь был самовызов (бесконечная рекурсия): счётчик под полем
+  // обложек никогда не появлялся. Сервер сам знает, какие файлы считать
+  // для каждого поля — спрашиваем у него.
   if (field === 'cover_folder' || field === 'bg_folder'
-      || field === 'overlay_folder'){ prCountFolder(field, folder); return; }
+      || field === 'overlay_folder'){
+    try{
+      const r = await api('/api/folders/check','POST',{folder, field});
+      prShowCount(field, r);
+    }catch(e){
+      if (box) box.textContent = '';
+    }
+    return;
+  }
   try{
     const r = await api('/api/folders/check','POST',{folder, field});
     prShowCount(field, r);

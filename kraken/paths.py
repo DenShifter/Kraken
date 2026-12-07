@@ -60,9 +60,15 @@ def _data_dir() -> Path:
 PROG_DIR = _prog_dir()
 DATA_DIR = _data_dir()
 
+# Временные файлы программы (кадры-обложки, превью, черновики уникализатора).
+# Раньше кадр писался рядом с роликом — то есть в ПОЛЬЗОВАТЕЛЬСКУЮ папку с
+# видео, и там оставался мусор `<ролик>.thumb.jpg`. Теперь всё живёт здесь:
+# в сборке это `%LOCALAPPDATA%\KRAKEN\tmp`, из исходников — `<корень>/tmp`.
+TMP_DIR = DATA_DIR / "tmp"
+
 # Что создаём в папке данных при первом запуске.
 DATA_SUBDIRS = ("logs", "sessions", "work", "data", "creatives",
-                "storage", "storage/presets")
+                "storage", "storage/presets", "tmp")
 
 
 def ensure_dirs() -> None:

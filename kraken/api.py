@@ -22,8 +22,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__, checker, folder_picker, media, proxies, tls, updater
+from .media_types import IMAGE_EXT, VIDEO_EXT
 from .engines import ENGINES, make_engine
-from .paths import DATA_DIR, PROG_DIR, ensure_dirs, migrate_legacy_data
+from .paths import DATA_DIR, PROG_DIR, TMP_DIR, ensure_dirs, migrate_legacy_data
 from .stats import StatsCollector
 from .store import Store
 from .telegram_bot import TelegramNotifier, TelegramPoller
@@ -2844,7 +2845,9 @@ async def batch_run(body: BatchRunIn | None = None, size: int | None = None):
 # Пользователь держит папку с готовыми роликами и пополняет её.
 # «Сканировать» добавляет в библиотеку всё новое, что появилось в папке.
 
-VIDEO_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
+# Расширения видео/картинок — из общего модуля kraken/media_types.py (см.
+# импорт наверху файла). Проверка строго по конечному расширению:
+# `clip.mp4.jpg` — это картинка, и в очередь на залив он не попадает.
 
 
 def _scan_folder(folder: str) -> dict:
@@ -3294,7 +3297,12 @@ def reset_session(aid: int):
     removed = []
     try:
         from .session_files import purge_account_sessions
-        removed = purge_account_sessions(acc)
+        # remove_root=True: чистим и саму папку аккаунта в sessions/. Раньше
+        # оставались пустые каталоги-сироты (browser/, пустые вложенные),
+        # и при следующем импорте сессия могла «подхватить» мусорный
+        # session.json. Сами файлы сессии в %LOCALAPPDATA%\KRAKEN\sessions —
+        # временные; исходная iOS-сессия хранится в базе.
+        removed = purge_account_sessions(acc, remove_root=True)
     except Exception as exc:  # noqa: BLE001
         log.warning("сброс кэша сессии %s: %s", aid, exc)
     store.update_account(aid, status="new", status_detail="",
@@ -4221,14 +4229,15 @@ async def preset_preview(body: PreviewIn):
     if not pres:
         raise HTTPException(404, "нет пресета для образца")
 
-    out_dir = DATA_DIR / "data"
+    # Тестовый образец — временный файл, а не часть папки данных:
+    # он нужен только чтобы посмотреть качество, и расти в data/ ему незачем.
+    out_dir = TMP_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if body.kind == "photo":
         folder = (body.source or pres.get("photo_folder") or "").strip()
         files = sorted(Path(folder).glob("*")) if folder else []
-        files = [f for f in files if f.suffix.lower() in
-                 (".jpg", ".jpeg", ".png", ".webp")]
+        files = [f for f in files if f.suffix.lower() in IMAGE_EXT]
         if not files:
             raise HTTPException(400, "в папке с фото нет файлов")
         dst = out_dir / "preview_test_photo.jpg"
@@ -4239,10 +4248,16 @@ async def preset_preview(body: PreviewIn):
                 "seconds": res.get("seconds", 0),
                 "detail": res, "source": files[0].name}
 
+    # Раньше здесь стоял `glob("*.mp4")` — все .mov/.m4v/.avi/.mkv из
+    # папки молча выпадали, а файл с двойным расширением (clip.mp4.jpg)
+    # мог уехать в конвейер как «видео». Теперь — единый список видео.
     folder = (body.source or pres.get("video_folder") or "").strip()
-    files = sorted(Path(folder).glob("*.mp4")) if folder else []
+    files = sorted(p for p in Path(folder).glob("*")
+                   if p.is_file() and p.suffix.lower() in VIDEO_EXT) if folder else []
     if not files:
-        raise HTTPException(400, f"в папке с видео нет mp4: {folder or '—'}")
+        raise HTTPException(400, "в папке с видео нет видеофайлов "
+                                 "(.mp4/.mov/.m4v/.avi/.mkv/.webm): "
+                                 f"{folder or '—'}")
     dst = out_dir / "preview_test.mp4"
 
     # ── ПОДЛОЖКА ──
@@ -4554,6 +4569,13 @@ _FIELD_EXT = {
     "story_cover_folder": ("photos",),
     "avatar_folder": ("photos",),
     "photo_folder": ("photos",),
+    # Папка обложек: считаем ТОЛЬКО картинки. Раньше поле не было в списке,
+    # и счётчик под ним говорил «Найдено: N» по всем файлам папки — включая
+    # случайный ролик. Обложка из папки видео всё равно не уедет
+    # (presets.pick_cover читает только cover_folder), но цифра в интерфейсе
+    # должна быть честной.
+    "cover_folder": ("photos",),
+    "bg_folder": ("photos",),
 }
 
 
@@ -4588,9 +4610,11 @@ def folders_check(body: FolderCheckIn):
 
     found = st.scan_folder(target)
     photos, videos = len(found["photos"]), len(found["videos"])
-    total = photos + videos
-    if body.field == "video_folder":
-        total = videos
+    want = _FIELD_EXT.get(body.field, ("photos", "videos"))
+    # «Найдено» считается по тому, что реально пойдёт в это поле: в папке
+    # видео — только ролики, в папке обложек — только картинки.
+    total = (videos if "videos" in want else 0) + \
+            (photos if "photos" in want else 0)
 
     reason = ""
     if total == 0:

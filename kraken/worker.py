@@ -17,6 +17,8 @@ from . import (captions, media, photos, proxies, scenarios, stories,
                tagbank, uniqueizer)
 from . import scenarios as scenes
 from .engines import EngineError, ErrorKind, make_engine
+from .media_types import IMAGE_EXT, VIDEO_EXT
+from .paths import TMP_DIR
 from .store import Store
 from .warmup import IosWarmupEngine
 
@@ -130,6 +132,10 @@ class Runner:
         # live-статус для шапки задачи: {"text": ..., "ts": ...}
         self.queue_status: dict = {}
         self._ready_hash = ""
+        # Временные файлы текущего поста: уникальная копия ролика и
+        # кадр-превью. Оба убираются в finally, независимо от исхода.
+        self._temp_path: Path | None = None
+        self._temp_thumb: Path | None = None
         # pHash готового файла: считается вместе с SHA-256 и сбрасывается
         # перед каждым заданием, иначе хеш предыдущего поста уйдёт в
         # историю следующего (дубли «находились» бы там, где их нет)
@@ -1182,6 +1188,13 @@ class Runner:
         src = Path(creative["path"])
         if not src.exists():
             raise FileNotFoundError(f"нет файла {src}")
+        # Строгий фильтр по КОНЕЧНОМУ расширению. Имя креатива приходит из
+        # папки/библиотеки и в общем случае может быть любым: файл
+        # `clip.mp4.jpg` — это картинка, и в конвейер видео он не попадает.
+        # Именно такие файлы и приводили к «залили не то».
+        if src.suffix.lower() not in VIDEO_EXT:
+            raise media.MediaError(
+                f"файл не видео: {src.name} ({src.suffix.lower() or 'без расширения'})")
 
         # Уникализация: тумблер пресета главнее глобальной настройки.
         # Если пресет явно сказал «включить» — включаем даже при
@@ -1361,8 +1374,14 @@ class Runner:
         # «Обложек на аккаунт = 0» движок обложку не брал вовсе и писал
         # «обложка: из ролика», хотя папка выбрана. Теперь 0 = первая
         # обложка по алфавиту, N = до N штук по кругу.
+        # Выключатель обложек — оба поля: новое cover_enabled и старое
+        # cover_on. Проверяли только cover_on, поэтому у пресетов, где
+        # тумблер включён новым полем, обложка молча превращалась в кадр
+        # из ролика, а папка обложек игнорировалась.
+        cover_wanted = bool(preset and (
+            preset.get("cover_enabled") or preset.get("cover_on")))
         cover = None
-        if preset and preset.get("cover_on"):
+        if cover_wanted:
             from . import presets as pmod
             try:
                 cv = pmod.pick_cover(self.store, preset, index=idx)
@@ -1372,8 +1391,10 @@ class Runner:
             if cv:
                 try:
                     cp = Path(cv["path"])
-                    if cp.exists() and cp.suffix.lower() in (
-                            ".jpg", ".jpeg", ".png", ".webp"):
+                    # Обложка — строго из папки обложек пресета и строго
+                    # картинка. Если это ролик (кто-то положил .mp4 в
+                    # cover_folder), молча уезжать на сервер нельзя.
+                    if cp.exists() and cp.suffix.lower() in IMAGE_EXT:
                         # КАЖДАЯ копия проходит фото-уникализатор:
                         # 20 роликов одного аккаунта не должны получить
                         # одинаковый SHA-256 превью — Instagram видит
@@ -1404,7 +1425,10 @@ class Runner:
         # Для API-движка это лишняя работа с файлом — не делаем.
         thumb = None
         if self.store.sbool("make_thumbnail"):
-            thumb = self.work_dir / f"{video.stem}.jpg"
+            # Кадр-превью — временный файл (data/tmp), а не папка работ:
+            # он нужен одному посту и не должен копиться рядом с копиями.
+            thumb = TMP_DIR / f"{video.stem}_{video.stat().st_mtime_ns}.jpg"
+            TMP_DIR.mkdir(parents=True, exist_ok=True)
             if not thumb.exists():
                 try:
                     media.thumbnail(video, thumb, offset=1.0)
@@ -1596,10 +1620,18 @@ class Runner:
                 "max_tasks_per_account_per_day", "2") or 2) > 0
         except (TypeError, ValueError):
             quota_enabled = True
+        # П.5: пачка собирается только при ВЫКЛЮЧЕННЫХ кулдауне/квоте.
+        # Включаешь троттлинг — задания идут по одному через next_job(), и
+        # остаток не загребается в тот же вход.
         rest = ([] if cooldown_enabled or quota_enabled else
                 [j for j in self.store.pending_jobs(acc["id"])
                  if j["id"] != job["id"]])
         jobs = [job] + rest
+        # Сессия истекла/чекпоинт — остальным заданиям аккаунта не ждать:
+        # пачку всё равно придётся отменить, и перезапуск на мёртвой
+        # сессии превратится в серию баней. Помечаем факт, чтобы
+        # _run_session погасил остаток сразу, не входя в аккаунт.
+        self._batch_aborted = False
 
         ok, reason = self.can_post(acc)
         if not ok:
@@ -1965,10 +1997,27 @@ class Runner:
                                 else "ban", acc, stop_reason)
                 # остаток пачки снимаем с очереди: они не «ждут», они
                 # больше не поедут на этот аккаунт
+                # Снимаем и те задания, что ещё НЕ доехали до цикла: индекс
+                # idx — позиция упавшего задания, а могли быть пропущены и
+                # более ранние (чужой claimed_id, отменённые). Берём всё,
+                # что ещё pending/running по этому аккаунту в этом списке.
+                # Уже отработанные (или отменённые) задания не трогаем:
+                # finish_job поверх 'published' превратил бы успешный пост в
+                # ошибку. Берём всё, что ещё не закрыто — включая пропущенные
+                # в цикле (чужой claimed_id) и те, что остались за кадром.
+                done_ids = {j["id"] for j in jobs[:idx]}
                 try:
-                    for rest in jobs[idx:]:
-                        self.store.finish_job(rest["id"], "failed",
-                                              error=f"аккаунт: {kind_word}")
+                    for rest in jobs:
+                        if rest["id"] in done_ids:
+                            continue
+                        current = self.store.job(rest["id"])
+                        if not current or current.get("status") in (
+                                "cancelled", "stopped", "published", "failed"):
+                            continue
+                        self.store.finish_job(
+                            rest["id"], "failed",
+                            error=f"аккаунт: {kind_word} — пачка отменена")
+                        failed += 1
                 except Exception as exc:  # noqa: BLE001
                     log.debug("снятие остатка пачки: %s", exc)
             else:
@@ -2071,6 +2120,7 @@ class Runner:
                                          idx=idx,
                                          preset=self._preset_for(job))
             self._temp_path = video
+            self._temp_thumb = thumb
             self.store.step(aid, f"[{idx}/{total}] файл готов: {video.name}",
                             stage="prepare", job_id=jid)
 
@@ -2195,8 +2245,11 @@ class Runner:
             # Исходник из папки пресета не трогаем никогда: он лежит вне
             # work_dir, а _drop_temp_copy проверяет путь перед удалением.
             tmp = getattr(self, "_temp_path", None)
+            # Превью-кадр (если создавали) и копия ролика — временные файлы,
+            # убираем их в любом исходе джобы.
+            if getattr(self, "_temp_thumb", None):
+                self._drop_temp_copy(self._temp_thumb, aid, jid)
             if tmp:
-                # обложка лежит рядом с копией: <имя>.thumb.jpg
                 self._drop_temp_copy(
                     Path(tmp).with_suffix(".thumb.jpg"), aid, jid)
             self._drop_temp_copy(tmp, aid, jid)
@@ -2218,10 +2271,24 @@ class Runner:
             return
         if not p or not p.exists():
             return
-        # предохранители: не удаляем то, что лежит вне work_dir и не .mp4
+        # Предохранители: не удаляем то, что лежит вне НАШИХ временных
+        # каталогов (work/ и data/tmp), и не видео/картинку. Кадр-превью
+        # теперь живёт в data/tmp, поэтому проверка «только work_dir»
+        # оставляла бы мусор в tmp.
+        real = None
         try:
-            p.resolve().relative_to(self.work_dir.resolve())
+            real = p.resolve()
+            for root in (self.work_dir.resolve(), TMP_DIR.resolve()):
+                try:
+                    real.relative_to(root)
+                    break
+                except ValueError:
+                    continue
+            else:
+                return
         except (ValueError, OSError):
+            return
+        if real.suffix.lower() not in (VIDEO_EXT | IMAGE_EXT):
             return
         try:
             p.unlink()

@@ -51,6 +51,60 @@ from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse
 
 log = logging.getLogger("kraken.tls")
 
+# Локаль/зона — единый расчёт по ГЕО прокси или дампу сессии.
+from .geo_locale import (  # noqa: E402
+    apply_to_user_agent, locale_headers, norm_country, norm_locale,
+    resolve_locale)
+
+
+def _proxy_country(account: dict | None) -> str:
+    """
+    Страна прокси аккаунта — из колонки ``proxies.country``.
+
+    Нужна для локали и часового пояса: ``US`` → ``en_US``, ``DE`` →
+    ``de_DE`` и т.д. Пусто, если страна неизвестна — тогда локаль берётся
+    из дампа сессии или нейтральный ``en_US``.
+    """
+    account = account or {}
+    for key in ("proxy_country", "country", "proxy_country_code"):
+        value = norm_country(str(account.get(key) or "").strip())
+        if value:
+            return value
+    pid = str(account.get("proxy_id") or "").strip()
+    if not pid.isdigit():
+        return ""
+    # База живёт в kraken.store; тянем её через уже открытый объект, если
+    # он есть (иначе — тихий пусто, сработает дамп/en_US).
+    try:
+        from .store import Store
+        holder = getattr(Store, "_ACTIVE", None)
+        db = getattr(holder, "conn", None) if holder is not None else None
+    except Exception:  # noqa: BLE001
+        db = None
+    if db is None:
+        return ""
+    try:
+        row = db.execute(
+            "SELECT country FROM proxies WHERE id=?", (int(pid),)).fetchone()
+    except Exception:  # noqa: BLE001
+        return ""
+    return norm_country(str((row or {}).get("country") or ""))
+
+
+def _language_matches(header: str, locale: str) -> bool:
+    """
+    Согласован ли Accept-Language с вычисленной локалью.
+
+    Сравниваем только ОСНОВНОЙ язык: ``en-US,en;q=0.9`` и ``en_US``
+    совпадают, а ``id-ID, en-US`` и ``en_US`` — нет.
+    """
+    text = str(header or "").strip().lower()
+    if not text:
+        return False
+    first = text.split(",")[0].split(";")[0].strip()
+    lang = str(norm_locale(locale) or "").lower().split("_")[0]
+    return first.split("-")[0].split("_")[0] == lang
+
 
 class CaseInsensitiveDict(dict):
     """Словарь заголовков без учёта регистра.
@@ -749,6 +803,9 @@ class IosSession:
         if not self._proxy or not self._proxies:
             raise TransportUnavailable("прокси не применился — прямой выход запрещён")
         log.info("TLS: proxy=%s · direct egress=blocked", self._proxy.rsplit("@", 1)[-1])
+        # IP выхода: запоминаем после первого успешного запроса — в
+        # диагностике 4xx/5xx мы называем IP прокси, а не только его адрес.
+        self.last_ip = ""
 
     def _lock_h2(self) -> None:
         """
@@ -1141,7 +1198,30 @@ class NativeIosClient:
         ua = s.get("user_agent") or s.get("ua") or ""
         if not str(ua).startswith("Instagram ") or "iPhone" not in str(ua):
             ua = DEFAULT_IOS_USER_AGENT
-        locale = s.get("locale") or u.get("locale") or "en_US"
+        # Локаль и зона — по ГЕО прокси/дампу, а не по зашитому id-ID.
+        # Раньше здесь стоял зашитый дефолт с индонезийским языком: на
+        # американском прокси Instagram отвечал по-индонезийски («Anda Sudah
+        # Logout») и отвергал POST как чужую сессию. Источник — дамп
+        # (реальная локаль устройства), иначе страна прокси, иначе en_US.
+        try:
+            from . import ios_session as _ios
+            _dump_state0 = _ios.state_headers_from_dump(self.account)
+        except Exception:  # noqa: BLE001
+            _dump_state0 = {}
+        country = _proxy_country(self.account)
+        locale, locale_src = resolve_locale(
+            country=country,
+            dump={"ua_profile": {"locale": s.get("locale") or u.get("locale") or ""}
+                  } if (s.get("locale") or u.get("locale")) else {},
+            explicit=_dump_state0.get("locale") or "")
+        # Локаль в User-Agent обязана совпадать с заголовками: «en_US в UA,
+        # id_ID в заголовке» — это и есть видимый антифроду рассинхрон.
+        ua = apply_to_user_agent(ua, locale)
+        loc_headers = locale_headers(locale, country)
+        self.state["locale"] = locale
+        self.state["locale_source"] = locale_src
+        self.state["timezone_offset"] = loc_headers["X-IG-Timezone-Offset"]
+        self._locale_source = locale_src
         auth = s.get("authorization") or s.get("authorization_data") or {}
         if isinstance(auth, dict):
             token = auth.get("authorization") or auth.get("Authorization") or ""
@@ -1149,13 +1229,17 @@ class NativeIosClient:
             token = str(auth or "")
         token = token or self.account.get("ios_token") or ""
         self.headers.update({
-            "Accept": "*/*", "Accept-Language": s.get("accept_language", "id-ID, en-US"),
+            "Accept": "*/*",
+            "Accept-Language": loc_headers["Accept-Language"],
             "Accept-Encoding": DEFAULT_ACCEPT_ENCODING, "User-Agent": ua,
             "X-IG-App-ID": str(s.get("app_id") or u.get("app_id") or self.APP_ID),
             "X-IG-Device-ID": u.get("device_id", ""),
             "X-IG-Family-Device-ID": u.get("family_device_id", ""),
-            "X-IG-App-Locale": locale, "X-IG-Device-Locale": locale,
-            "X-IG-Mapped-Locale": locale, "X-IG-Network-Type": "WiFi",
+            "X-IG-App-Locale": loc_headers["X-IG-App-Locale"],
+            "X-IG-Device-Locale": loc_headers["X-IG-Device-Locale"],
+            "X-IG-Mapped-Locale": loc_headers["X-IG-Mapped-Locale"],
+            "X-IG-Timezone-Offset": loc_headers["X-IG-Timezone-Offset"],
+            "X-IG-Network-Type": "WiFi",
             "X-IG-WWW-Claim": s.get("www_claim") or s.get("ig_www_claim", ""),
             "X-MID": s.get("mid", ""),
             "X-Bloks-Is-Layout-RTL": "false", "X-Bloks-Is-Panorama-Enabled": "true",
@@ -1203,6 +1287,16 @@ class NativeIosClient:
                 self.headers["X-IG-Mapped-Locale"] = dump_state["locale"]
             if dump_state.get("bloks_version"):
                 self.headers["X-Bloks-Version-Id"] = dump_state["bloks_version"]
+        # Accept-Language из файла сессии — только если он СОГЛАСОВАН с
+        # вычисленной локалью. Расхождение (en_US в заголовках и id-ID в
+        # этом поле) хуже, чем отсутствие поля: Instagram читает язык из
+        # заголовка как настройку устройства.
+        saved_lang = str(s.get("accept_language") or "").strip()
+        if saved_lang and _language_matches(saved_lang, locale):
+            self.headers["Accept-Language"] = saved_lang
+        else:
+            self.headers["Accept-Language"] = loc_headers["Accept-Language"]
+
         if token and not token.lower().startswith("bearer "):
             token = "Bearer " + token
         if token:
@@ -1292,9 +1386,12 @@ class NativeIosClient:
         headers = CaseInsensitiveDict(self.headers)
         headers.update(kwargs.pop("headers", {}) or {})
         kwargs.pop("allow_redirects", None)
-        response = self.private.request(method, self.BASE_URL + path,
-                                         headers=headers, allow_redirects=False,
-                                         **kwargs)
+        try:
+            response = self.private.request(
+                method, self.BASE_URL + path, headers=headers,
+                allow_redirects=False, **kwargs)
+        except Exception:
+            raise
         redirect_error = _redirect_error(response)
         if redirect_error:
             kind = "checkpoint" if "чекпоинт" in redirect_error else "session_error"
@@ -1313,8 +1410,64 @@ class NativeIosClient:
                                    response.http_version)
             log.error("Native API HTTP %s headers=%s body=%s",
                       response.status_code, dict(response.headers), response.text[:1000])
+            # Диагностическая строка — то, чего не хватало при разборе
+            # «POST → 403 login_required, а GET проходит»: в логе задания
+            # видно метод, путь, язык, наличие Authorization, IP прокси и
+            # полное тело ответа. Без этого причина угадывалась.
+            self._diag_line(method, path, headers, response)
             raise NativeHttpError(response)
         return response
+
+    def _diag_line(self, method: str, path: str, headers, response) -> str:
+        """
+        Одна строка диагностики неудачного запроса.
+
+        Зачем: при «GET current_user проходит, а POST set_biography → 403
+        login_required» в логе задания не было ни языка, ни признака
+        Authorization, ни IP прокси — причину приходилось угадывать.
+        Строка идёт и в файл лога, и в ленту событий (через http_log с
+        force=True: диагностика важнее тумблера «подробные логи»), поэтому
+        её видно и на вкладке «Логи».
+
+        Секреты (Bearer, куки) не печатаются: только факт их наличия.
+        """
+        proxy = getattr(self.private, "proxy", "") or ""
+        ip = str(getattr(self.private, "last_ip", "") or "")
+        if not ip and proxy:
+            try:
+                from . import http_log
+                ip = http_log._resolve_ip(
+                    http_log._clean_proxy(proxy).rsplit(":", 1)[0])
+            except Exception:  # noqa: BLE001
+                ip = ""
+        auth = str(headers.get("Authorization") or
+                   self.headers.get("Authorization") or "")
+        line = (
+            f"HTTP {response.status_code} {method} {path} · "
+            f"Accept-Language={headers.get('Accept-Language', '—')} · "
+            f"X-IG-App-Locale={headers.get('X-IG-App-Locale', '—')} · "
+            f"X-IG-Device-Locale={headers.get('X-IG-Device-Locale', '—')} · "
+            f"X-IG-Timezone-Offset={headers.get('X-IG-Timezone-Offset', '—')} · "
+            f"Authorization={'есть' if auth else 'НЕТ'} · "
+            f"X-IG-App-ID={headers.get('X-IG-App-ID', '—')} · "
+            f"X-IG-WWW-Claim={'есть' if headers.get('X-IG-WWW-Claim') else 'НЕТ'} · "
+            f"X-MID={'есть' if headers.get('X-MID') else 'НЕТ'} · "
+            f"ig-u-ds-user-id={'есть' if headers.get('ig-u-ds-user-id') else 'НЕТ'} · "
+            f"ig-u-rur={'есть' if headers.get('ig-u-rur') else 'НЕТ'} · "
+            f"IP прокси={ip or http_log._clean_proxy(proxy) if proxy else '—'} · "
+            f"cookies={sorted(self.private.cookies.get_dict())} · "
+            f"тело={str(response.text or '')[:400]}"
+        )
+        log.error("%s", line)
+        try:
+            from . import http_log
+            http_log.record(method, self.BASE_URL + path, proxy=proxy,
+                            status=int(response.status_code),
+                            headers=dict(response.headers or {}),
+                            body=str(response.text or "")[:1000], force=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return line
 
     def get_current_user(self):
         return self.request("GET", "/api/v1/accounts/current_user/?edit=true").json()
@@ -1432,7 +1585,22 @@ class NativeIosClient:
         return self._form("/api/v1/accounts/edit_profile/", fields)
 
     def set_biography(self, biography):
-        return self._form("/api/v1/accounts/set_biography/", {"raw_text": biography})
+        """
+        Сменить «О себе».
+
+        Тело — то же, что отправляет приложение, а не один `raw_text`:
+        без `_uid`/`_uuid`/`device_id` Instagram отвечает 403
+        `login_required`, хотя заголовки и подпись верны. Именно это и
+        отличало рабочий GET от нерабочего POST.
+        """
+        u = dict(self.uuids)
+        payload = {
+            "raw_text": biography,
+            "_uid": str(self.user_id or u.get("ds_user_id") or ""),
+            "_uuid": str(u.get("device_id") or ""),
+            "device_id": str(u.get("phone_id") or u.get("device_id") or ""),
+        }
+        return self._form("/api/v1/accounts/set_biography/", payload)
 
     def change_profile_picture(self, image_bytes, upload_id):
         self.upload_photo("profile_picture", image_bytes, upload_id)

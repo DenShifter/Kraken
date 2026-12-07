@@ -74,6 +74,13 @@ class FakeEngine(ApiEngine):
             return {}
         return self._responses.pop(0)
 
+    def _ios_native_post(self, endpoint, payload, *, label=""):
+        # Лента Reels (clips/discover/) — POST; тест отдаёт те же заранее
+        # заданные ответы, что и для GET.
+        if not self._responses:
+            return {}
+        return self._responses.pop(0)
+
 
 class _FakeClient:
     def __init__(self, liked, ok=True):

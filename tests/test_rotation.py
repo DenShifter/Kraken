@@ -32,7 +32,10 @@ fake=[{"id":i,"filename":f"pinterest_{c}_htqepr.jpg","used_count":0}
 import types
 presets.preset_media = lambda store, preset, kind: fake
 preset={"id":9,"cover_enabled":1,"covers_per_acc":0}
-got=[presets.pick_cover(None,preset,i)["filename"] for i in range(20)]
+# covers передаём готовым списком: список фиктивный, папка не читается.
+# Раньше тест подменял preset_media — этим пользовались до того, как
+# pick_cover начал читать папку обложек напрямую.
+got=[presets.pick_cover(None,preset,i,covers=fake)["filename"] for i in range(20)]
 print("  ", " ".join(g[10] for g in got))
 adj=sum(1 for a,b in zip(got,got[1:]) if a==b)
 from collections import Counter

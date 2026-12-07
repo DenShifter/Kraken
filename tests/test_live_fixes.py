@@ -86,9 +86,11 @@ chk("нет /feed/reels_media/ как рабочего эндпоинта",
 # то, что рабочие на месте.
 from kraken.engines.api_engine import ApiEngine as _AE
 _warm = [ep.lstrip("/") for _k, ep, _p, _l in _AE.WARM_SOURCES]
-chk("рабочие эндпоинты: нативные (Reels + Explore + clips)",
-    "clips/discover/" in _warm and any("explore" in ep for ep in _warm)
-    and not any("reels_media" in ep for ep in _warm),
+chk("рабочие эндпоинты: только нативная лента Reels",
+    "clips/discover/" in _warm
+    and not any("reels_media" in ep for ep in _warm)
+    and not any("reels_tray" in ep for ep in _warm)
+    and not any("topical_explore" in ep for ep in _warm),
     f"источники={_warm}")
 
 # 1.3 URL собирается с /v1/ — иначе ClientNotFoundError
@@ -263,7 +265,7 @@ chk("бан не ставит «Отработан»",
     "перван на" not in w and "if stopped:" in w
     and "_maybe_mark_exhausted(acc, preset0, posted)" in w)
 chk("остаток пачки снимается с очереди",
-    "for rest in jobs[idx:]" in w)
+    "for rest in jobs:" in w and "пачка отменена" in w)
 chk("статус «Бан» выставляется", 'self.store.set_status(acc["id"], "ban"' in w)
 chk("чекпоинт НЕ выключает аккаунт",
     'self.store.set_status(acc["id"], "challenge", text[:300])' in w

@@ -35,6 +35,8 @@ from typing import Any
 
 from . import ios_session as ios
 from .engines.api_engine import ios_user_agent
+from .geo_locale import (apply_to_user_agent, locale_headers, norm_locale,
+                         resolve_locale)
 
 log = logging.getLogger("kraken.ios_upload")
 
@@ -432,6 +434,32 @@ def _apply_device_settings(cl, settings: dict) -> None:
         pass
 
 
+def _apply_locale_headers(cl, headers: dict) -> None:
+    """
+    Локаль и зона — во все живые заголовки клиента.
+
+    Иначе UA приводится к новой локали, а `Accept-Language`/`X-IG-App-Locale`
+    остаются старыми (или зашитыми id-ID) — ровно тот раскол, из-за которого
+    Instagram отвечал «Anda Sudah Logout» и отвергал POST.
+    """
+    if not headers:
+        return
+    for sess_name in ("private", "public", "graphql"):
+        node = getattr(getattr(cl, sess_name, None), "headers", None)
+        if node is None:
+            continue
+        try:
+            node.update(headers)
+        except Exception:  # noqa: BLE001
+            pass
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        try:
+            own.update(headers)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _apply_user_agent(cl, ua: str) -> None:
     if not ua:
         return
@@ -492,7 +520,20 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
     app_ver = str(stored.get("app_version") or tok_dev.get("app_version") or "").strip()
     build = str(stored.get("build_number") or "").strip()
     ua_profile = dump.get("ua_profile") if isinstance(dump.get("ua_profile"), dict) else {}
-    locale = str(stored.get("locale") or ua_profile.get("locale") or "en_US")
+    locale = str(stored.get("locale") or ua_profile.get("locale") or "")
+    # Локаль — по ГЕО прокси/дампу, а не по зашитому «en_US». Дамп важнее
+    # (это реальная настройка устройства), иначе страна выхода, иначе
+    # нейтральный en_US. Заголовки и User-Agent обязаны совпадать: рассин-
+    # хрон «en_US в UA, id_ID в заголовке» — причина отказов Instagram.
+    try:
+        from . import tls as _tls
+        country = _tls._proxy_country(account)
+    except Exception:  # noqa: BLE001
+        country = ""
+    locale, locale_source = resolve_locale(country=country, dump=dump,
+                                           explicit=locale)
+    locale = norm_locale(locale) or "en_US"
+    loc_headers = locale_headers(locale, country)
 
     aid = str(app_id or "").strip() or ios.app_id_from_dump(dump) or ios.APP_ID_IOS
 
@@ -512,6 +553,9 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
             ua = ""
     if not ua:
         ua = str(getattr(cl, "user_agent", "") or "")
+    # UA из дампа может нести старую локаль (id_ID) — приводим её к той,
+    # что уйдёт в заголовках. Иначе User-Agent и Accept-Language разъезжаются.
+    ua = apply_to_user_agent(ua, locale)
 
     settings: dict[str, str] = {}
     if model:
@@ -536,6 +580,7 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
 
     _apply_device_settings(cl, settings)
     _apply_user_agent(cl, ua)
+    _apply_locale_headers(cl, loc_headers)
     _apply_uuids(cl, uuids)
     _set_app_id(cl, aid)
     _drop_android_headers(cl)
@@ -567,7 +612,9 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
         pass
 
     return {"ua": ua, "model": model, "app_id": aid,
-            "device": settings, "uuids": dict(uuids)}
+            "device": settings, "uuids": dict(uuids),
+            "locale": locale, "locale_source": locale_source,
+            "locale_headers": dict(loc_headers)}
 
 
 # ═══════════════════════════════════════════════════════════════════

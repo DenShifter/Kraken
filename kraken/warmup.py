@@ -123,13 +123,16 @@ class IosWarmupEngine:
                               ErrorKind.UNKNOWN, retryable=False,
                               short="межроликовый прогрев отключён")
         want = int(self.settings.get("warmup_posts_max", 4) or 4)
-        tray = self._get("feed/reels_tray/", {"reason": "cold_start"})
-        self.stats["stories"] += self._count_items(tray)
-        explore = self._get("discover/topical_explore/", {"module": "explore"})
-        self.stats["feed"] += self._count_items(explore)
+        # Лента Reels — ТОЛЬКО нативный POST /api/v1/clips/discover/.
+        # Раньше сюда добавлялись GET feed/reels_tray/ и
+        # discover/topical_explore/: это веб-маршруты, в нативной схеме они
+        # отвечают ClientNotFoundError, и «прогрев» проходил в основном на
+        # отказных запросах. Теперь остался ровно тот маршрут, который
+        # работает у приложения.
+        clips = self._post_form("clips/discover/", {"seen_reels": json.dumps([]),
+            "container_module": "clips_viewer_clips_tab"})
+        self.stats["feed"] += self._count_items(clips)
         if mode != "feed":
-            clips = self._post_form("clips/discover/", {"seen_reels": json.dumps([]),
-                "container_module": "clips_viewer_clips_tab"})
             items = clips.get("items") or clips.get("sections") or []
             for item in items[:want]:
                 media = item.get("media") or item.get("media_or_ad") or item

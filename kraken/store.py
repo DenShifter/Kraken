@@ -557,9 +557,14 @@ def photo_sig_ncc(a: str, b: str) -> float | None:
         return None
 
 class Store:
+    # Последний созданный Store — нужен тем, кто читает базу без своего
+    # подключения (например, tls._proxy_country для локали по ГЕО прокси).
+    _ACTIVE: "Store | None" = None
+
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
         self._lock = threading.RLock()
+        Store._ACTIVE = self
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")

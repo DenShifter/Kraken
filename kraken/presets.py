@@ -19,10 +19,12 @@ import re
 import shutil
 from pathlib import Path
 
+# Расширения — из общего модуля: раньше здесь был свой список без .avi,
+# и .avi-ролик в одних местах считался видео, а в других нет.
+from .media_types import IMAGE_EXT, MEDIA_EXT  # noqa: E401
+
 log = logging.getLogger("kraken.presets")
 
-MEDIA_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
-IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 KINDS = ("media", "covers", "avatars", "stories")
 
 
@@ -249,9 +251,18 @@ def plan_files(store, preset: dict, total: int,
     return spread(picked, total)
 
 
-def pick_cover(store, preset: dict, index: int = 0) -> dict | None:
+def pick_cover(store, preset: dict, index: int = 0,
+               covers: list[dict] | None = None) -> dict | None:
     """
     Обложка для публикации.
+
+    Откуда берём: ТОЛЬКО папка обложек пресета (``cover_folder``). Файл из
+    папки видео — это не обложка: туда кладут исходники, и случайный
+    ``clip.mp4.jpg`` уехал бы на сервер как «обложка ролика».
+
+    ``covers`` можно передать готовым списком — тогда папка не читается
+    (используется тестами и вызывающим кодом, который уже отсканировал
+    папку).
 
     ПРАВИЛО (новое): значение 0 в «Обложек на аккаунт» больше НЕ
     отключает обложки. Раньше `per <= 0` уходило в random.choice, а
@@ -277,7 +288,15 @@ def pick_cover(store, preset: dict, index: int = 0) -> dict | None:
     # отключала обложки там, где тумблер включён.
     if not (preset.get("cover_enabled") or preset.get("cover_on")):
         return None
-    covers = preset_media(store, preset, "covers")
+    # Обложка берётся ТОЛЬКО из папки обложек пресета (cover_folder). Раньше
+    # откат шёл на загруженные вручную файлы, а при пустом cover_folder —
+    # движок брал кадр из папки видео; в логе при этом писалось
+    # «обложка из папки», и понять, откуда взялась картинка, было нельзя.
+    folder = (preset.get("cover_folder") or "").strip()
+    if covers is None:
+        if not folder:
+            return None
+        covers = folder_files(folder, "covers")
     if not covers:
         return None
 
@@ -309,13 +328,21 @@ def pick_cover(store, preset: dict, index: int = 0) -> dict | None:
         order.sort(key=lambda c: str(c.get("filename") or "").lower())
 
     if len(order) == 1:
+        log.info("обложка: %s (единственный файл %s)",
+                 order[0].get("filename"), folder)
         return order[0]
     # Ротация с перемешиванием: index-й пост получает элемент из
     # круговой последовательности. Соседние индексы никогда не
     # совпадают, стык кругов тоже чистый (len(order) > 1).
     r = random.Random(f"cover:{preset.get('id')}:{len(order)}")
     r.shuffle(order)
-    return order[index % len(order)]
+    chosen = order[index % len(order)]
+    # Имя выбранного файла — в лог задания: иначе «почему на этот ролик
+    # ушла эта картинка» не разобрать (дефект с одной обложкой на всю пачку
+    # так и выглядит извне).
+    log.info("обложка: %s (индекс %s из %s, папка %s)",
+             chosen.get("filename"), index, len(order), folder)
+    return chosen
 
 
 def pause_between(preset: dict) -> float:

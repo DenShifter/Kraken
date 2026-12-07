@@ -175,6 +175,9 @@ def purge_sessions(account: dict | None = None, *,
             except OSError as exc:
                 log.debug("сессия не удалена %s: %s", path, exc)
         if remove_root:
+            # Убираем каталоги аккаунта, но ТОЛЬКО внутри папки сессий и
+            # только пустые/содержащие наши файлы: `root` — это общая папка
+            # sessions, её удалять нельзя (там лежат другие аккаунты).
             for path in sorted(root.rglob("*"),
                                key=lambda p: len(p.parts), reverse=True):
                 if path == root or not path.is_dir():

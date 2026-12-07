@@ -20,7 +20,8 @@ from pathlib import Path
 
 log = logging.getLogger("kraken.stories")
 
-# Расширения, которые Instagram принимает в сторис
+# Расширения, которые Instagram принимает в сторис. Берём из общего
+# модуля, но для сторис список у́же: там не принимают .avi/.mkv/.webm.
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 VIDEO_EXT = {".mp4", ".mov", ".m4v"}
 

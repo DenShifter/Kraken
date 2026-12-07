@@ -53,6 +53,9 @@ a = Analysis(
         # без явного упоминания modulegraph может их пропустить
         "kraken.http_log",
         "kraken.session_files",
+        # локаль/зона по ГЕО и общий список расширений медиа
+        "kraken.geo_locale",
+        "kraken.media_types",
     ],
     hookspath=[],
     hooksconfig={},

@@ -178,14 +178,15 @@ def set_sink(callback) -> None:
 
 
 def record(method: str, url: str, proxy: str = "", status: int = 0,
-           headers=None, body=None, error: str = "") -> str:
+           headers=None, body=None, error: str = "",
+           force: bool = False) -> str:
     """
     Собрать и отправить одну строку подробного HTTP-лога.
 
     Возвращает собранную строку (удобно в тестах). Если тумблер выключен —
     ничего не делает и возвращает пустую строку.
     """
-    if not _ENABLED:
+    if not _ENABLED and not force:
         return ""
     parts = ["ПОДРОБНЫЕ ЛОГИ ·", str(method or "").upper(),
              str(url or "").split("?")[0]]

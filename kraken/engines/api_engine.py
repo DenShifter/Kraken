@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 
 from .. import tls
+
+from ..paths import TMP_DIR
 from .base import (
     AccountInfo, BaseEngine, EngineError, ErrorKind, HealthStatus, UploadResult,
     classify_exception,
@@ -471,12 +473,12 @@ class ApiEngine(BaseEngine):
     supports_stats = True
 
     # Источники прогрева: (ключ настройки, эндпоинт, параметры, подпись в логе).
-    # Маршруты — нативные, iOS Mobile API; /feed/timeline/ и /discover/explore/
-    # здесь не работают (ClientNotFoundError), поэтому их нет.
+    # ОСТАВЛЕН ТОЛЬКО нативный POST /api/v1/clips/discover/ — лента Reels.
+    # Раньше здесь были ещё feed/reels_tray/ и discover/topical_explore/:
+    # это веб-маршруты, в нативной схеме они отвечают ClientNotFoundError,
+    # и треть «прогрева» уходила на отказные запросы. Домашняя лента
+    # /feed/timeline/ в нативном API не работает вовсе.
     WARM_SOURCES = (
-        ("feed", "feed/reels_tray/", {"reason": "cold_start"}, "лента"),
-        ("explore", "discover/topical_explore/", {"module": "explore"},
-         "Explore"),
         ("clips", "clips/discover/", {"seen_reels": "[]",
                                       "container_module":
                                       "clips_viewer_clips_tab"},
@@ -1372,6 +1374,25 @@ class ApiEngine(BaseEngine):
 
     # ---------------- прогрев сессии ----------------
 
+    def _ios_native_post(self, endpoint, payload, *, label=""):
+        """
+        Нативный POST к iOS Mobile API — через ту же подпись, что и залив.
+
+        Лента Reels (`clips/discover/`) принимает только POST; общий заголовочный
+        набор и `signed_body` берутся из `NativeIosClient._form()`, поэтому
+        GET-цепочка сюда не примешивается.
+        """
+        try:
+            return self.cl._form(endpoint, payload)
+        except AttributeError:
+            # legacy-клиент: подпись делает сам вызов private.post
+            url = f"{self.cl.BASE_URL}/api/v1/{endpoint.lstrip('/')}"
+            resp = self.cl.private.post(url, data=payload, timeout=(10, 30))
+            try:
+                return resp.json()
+            except Exception:  # noqa: BLE001
+                return {}
+
     def _ios_native_get(self, endpoint, params=None, *, label="",
                         version="v1"):
         """
@@ -1404,7 +1425,13 @@ class ApiEngine(BaseEngine):
 
     def _warm_medias_ios(self, cfg) -> bool:
         """Нативный прогрев: только iOS-клиент, только iOS-заголовки."""
-        source = str(cfg.get("warmup_source") or "feed").strip()
+        # «clips» — лента Reels (clips/discover/). Ключ «feed» у пресетов
+        # остался с тех пор, когда список был длиннее: теперь он тоже
+        # означает ленту Reels, а «tags» (по хэштегам) — отдельный сценарий,
+        # которого в списке нативных источников нет.
+        source = str(cfg.get("warmup_source") or "clips").strip()
+        if source in ("feed", ""):
+            source = "clips"
         try:
             want_min = int(cfg.get("warmup_posts_min") or 3)
             want_max = int(cfg.get("warmup_posts_max") or want_min)
@@ -1432,8 +1459,14 @@ class ApiEngine(BaseEngine):
             if source and key != source:
                 continue
             try:
-                payload = self._ios_native_get(endpoint, params=params,
-                                               label=label)
+                if endpoint == "clips/discover/":
+                    # Лента Reels — POST, как в приложении: seen_reels=[]
+                    # и container_module=clips_viewer_clips_tab.
+                    payload = self._ios_native_post(endpoint, params,
+                                                    label=label)
+                else:
+                    payload = self._ios_native_get(endpoint, params=params,
+                                                   label=label)
             except Exception as exc:  # noqa: BLE001
                 self.step(f"прогрев: {label} не ответил — {exc}",
                           "warmup", "warn")
@@ -1487,7 +1520,12 @@ class ApiEngine(BaseEngine):
         if thumb and Path(thumb).exists() and Path(thumb).stat().st_size > 0:
             self.step(f"обложка готова: {Path(thumb).name}", "upload")
             return Path(thumb)
-        dst = video.with_suffix(".thumb.jpg")
+        # Кадр-обложка — ВРЕМЕННЫЙ файл (data/tmp), а не рядом с роликом.
+        # Раньше получалось `<ролик>.thumb.jpg` в папке пресета: в папке
+        # пользователя оставался мусор, а сам файл потом выглядел как
+        # отдельный креатив (clip.mp4.jpg — «почти видео»).
+        dst = TMP_DIR / f"{video.stem}_{video.stat().st_mtime_ns}.thumb.jpg"
+        TMP_DIR.mkdir(parents=True, exist_ok=True)
         probe = None
         try:
             if _media.have_ffmpeg():
@@ -1792,6 +1830,7 @@ class ApiEngine(BaseEngine):
         bio = (bio or "")[:150]     # лимит Instagram на описание
         self.cl.set_biography(bio)
         self.save()
+        self.step(f"описание обновлено · {len(bio)} симв.", "profile")
         return True
 
     def my_media_ids(self, limit: int = 30) -> list[str]:
@@ -1944,7 +1983,10 @@ class ApiEngine(BaseEngine):
         if not self._logged_in:
             self.login()
         bio = self._bio_with_link(url, title)
-        self._unsupported_native("account_edit", biography=bio)
+        # Через нативный POST edit_profile — тот же заголовочный набор, что
+        # у остальных POST. Раньше здесь был _unsupported_native, то есть
+        # тихий отказ: ссылка в описании не ставилась, а лог обещал успех.
+        self.cl.account_edit(biography=bio)
         # проверка после сохранения: Instagram мог обрезать или отклонить
         try:
             me = self.cl.get_current_user()
