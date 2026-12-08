@@ -401,12 +401,16 @@ print("=" * 70)
 print("7. ВЕРСИЯ")
 print("=" * 70)
 
+# Версия не зашивается в наборе: иначе каждый бамп релиза ломает его.
+# Сравниваем с фактической версией проекта.
+from kraken.version import __version__ as VER  # noqa: E402
+
 ver = src("kraken/version.py")
-chk("версия 2.1.4", '__version__ = "2.1.4"' in ver)
+chk(f"версия {VER}", f'__version__ = "{VER}"' in ver)
 iss = src("build/installer/KRAKEN.iss")
-chk("установщик 2.1.4", 'MyAppVersion "2.1.4"' in iss)
+chk(f"установщик {VER}", f'MyAppVersion "{VER}"' in iss)
 notes = src("build/release_notes.md")
-chk("заметки о выпуске v2.1.4", "## v2.1.4" in notes)
+chk(f"заметки о выпуске v{VER}", f"## v{VER}" in notes)
 
 print()
 print("=" * 70)

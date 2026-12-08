@@ -3272,13 +3272,122 @@ def set_cookies(aid: int, body: CookiesIn):
     return {"ok": True, **info}
 
 
-@app.post("/api/cookies/validate")
-def validate_cookies(body: CookiesIn):
+class CookiesCheckIn(BaseModel):
+    """Предпроверка сессии ДО добавления аккаунта."""
+    cookies: str
+    proxy: str = ""
+
+
+def _ios_session_precheck(raw: str, proxy: str = "") -> dict:
+    """
+    Предпроверка iOS-сессии (Base64 / Bearer IGT:2) до добавления аккаунта.
+
+    Проверяются две вещи:
+
+      1. сессия разбирается — есть токен и поля sessionid/ds_user_id;
+      2. для неё применится РОВНО iOS-транспорт: `tls_applied: "ios"`,
+         а не `normal`.
+
+    Зачем второй пункт. Предпроверка кук раньше только разбирала строку и
+    никак не касалась транспорта, поэтому отчёт мог остаться с
+    `tls_applied: normal` — то есть сессия проверялась бы без отпечатка
+    Safari iOS. Здесь клиент собирается ровно так же, как в движке
+    (`ApiEngine._build`), и iOS-профиль применяется принудительно.
+
+    Сеть не используется: у добавляемого аккаунта ещё нет прокси, а цель —
+    убедиться, что сессия разбирается и что для неё применится iOS-TLS.
+    `ensure_transport` только проверяет/ставит транспорт и ничего не
+    запрашивает. Файл сессии — временный, в TMP_DIR, и удаляется сразу.
+    """
+    from . import ios_session as iossess
+
+    out = {"valid": False, "count": 0, "tls_applied": "",
+           "ios_session": False, "message": ""}
+    token = iossess.extract_token(raw) or \
+        (iossess.decode_dump(raw) or {}).get("token", "")
+    if not token:
+        out["message"] = ("это не iOS-сессия: нужен Base64-дамп или "
+                          "Bearer IGT:2")
+        return out
+    out["ios_session"] = True
+    ok, why = iossess.status_for_ios(raw)
+    if not ok:
+        out["message"] = why or "Нужна iOS-сессия (Base64 / Bearer IGT:2)"
+        return out
+
+    fields = _ios_session_fields(raw)
+    account = {"id": 0, "name": "precheck", "username": "precheck",
+               "platform": "ios"}
+    account.update(fields)
+    session_file = TMP_DIR / "precheck" / (
+        f"precheck-{abs(hash(raw)) % 10 ** 10}.json")
+    cl = None
+    try:
+        from .tls import NativeIosClient, ensure_transport
+        session_file.parent.mkdir(parents=True, exist_ok=True)
+        # Прокси у нового аккаунта ещё нет: IosSession требует непустой
+        # адрес только чтобы не уйти в прямой выход, соединения он не
+        # создаёт. Подставляем заведомо недоступный локальный адрес.
+        cl = NativeIosClient(session_file, account,
+                             proxy=(proxy or "http://127.0.0.1:1"))
+        applied = ensure_transport(cl)
+        out["tls_applied"] = "ios" if applied else "normal"
+        out["valid"] = bool(applied)
+        if not applied:
+            out["message"] = ("не удалось применить iOS-TLS: транспорт "
+                              "недоступен (curl_cffi / профиль Safari iOS)")
+    except Exception as exc:  # noqa: BLE001
+        out["tls_applied"] = "normal"
+        out["message"] = f"предпроверка не удалась: {exc}"
+    finally:
+        if cl is not None:
+            try:
+                cl.private.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            if session_file.exists():
+                session_file.unlink()
+            # пустую папку предпроверки тоже убираем — в TMP_DIR не должно
+            # оставаться каталогов-сирот
+            session_file.parent.rmdir()
+        except OSError:
+            pass
+    return out
+
+
+def _validate_cookies_raw(raw: str) -> dict:
     from .cookies import parse, summary, CookieError
     try:
-        return summary(parse(body.cookies))
+        return summary(parse(raw))
     except CookieError as exc:
         return {"valid": False, "message": str(exc), "count": 0}
+
+
+@app.post("/api/accounts/check-cookies")
+def check_cookies(body: CookiesCheckIn):
+    """
+    Предпроверка сессии перед добавлением аккаунта.
+
+    Для iOS-сессии (Base64 / Bearer IGT:2) отвечает ещё и тем, какой
+    TLS-профиль будет применён: `tls_applied: "ios"`. Для веб-кук —
+    обычный разбор (`/api/cookies/validate`).
+    """
+    from . import ios_session as iossess
+    raw = (body.cookies or "").strip()
+    if not raw:
+        return {"valid": False, "count": 0, "tls_applied": "",
+                "ios_session": False, "message": "вставь куки или сессию"}
+    if iossess.extract_token(raw) or iossess.decode_dump(raw).get("token"):
+        return _ios_session_precheck(raw, body.proxy)
+    out = _validate_cookies_raw(raw)
+    out["ios_session"] = False
+    return out
+
+
+@app.post("/api/cookies/validate")
+def validate_cookies(body: CookiesIn):
+    return _validate_cookies_raw(body.cookies)
 
 
 @app.post("/api/accounts/{aid}/reset-session")

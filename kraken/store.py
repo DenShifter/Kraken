@@ -1251,6 +1251,15 @@ class Store:
         self._exec("DELETE FROM steps WHERE id < (SELECT MAX(id) - 2000 FROM steps)")
 
         tid = task_id if task_id is not None else getattr(self, "current_task_id", None)
+        if tid and not self._task_exists(tid):
+            # Задание удалили, а store.current_task_id продолжал на него
+            # ссылаться. Тогда ЛЮБОЙ шаг — например, шаг движка при ручной
+            # проверке аккаунта — падал с `FOREIGN KEY constraint failed`
+            # на вставке в task_logs, и проверка отвечала ошибкой базы.
+            if task_id is None:
+                self.current_task_id = None
+            log.warning("шаг не в лог задания: задания #%s больше нет", tid)
+            tid = None
         if tid:
             login = ""
             if account_id:
@@ -1346,6 +1355,12 @@ class Store:
             (preset_id, path))
         if row:
             return row["id"]
+        # preset_files.preset_id — FK на presets(id). Пресет могли удалить
+        # между запросом и вставкой: проверяем родителя, иначе вставка падает.
+        preset_id = self._fk_or_none("presets", preset_id,
+                                     "preset_files.preset_id")
+        if preset_id is None:
+            return None
         cur = self._exec(
             "INSERT INTO preset_files (preset_id, kind, slot, filename, path,"
             " size_mb, created_at) VALUES (?,?,?,?,?,?,?)",
@@ -1413,6 +1428,11 @@ class Store:
         data["name"] = name
         data["created_at"] = now
         data["updated_at"] = now
+        # configs.preset_id — необязательный FK на presets(id). 0 от UI
+        # («пресет не выбран») — это NULL, иначе вставка падала на FK.
+        if "preset_id" in data:
+            data["preset_id"] = self._fk_or_none(
+                "presets", data["preset_id"], "configs.preset_id")
         cols = ", ".join(data)
         marks = ", ".join("?" for _ in data)
         try:
@@ -1429,6 +1449,9 @@ class Store:
         if not fields:
             return
         fields["updated_at"] = time.time()
+        if "preset_id" in fields:
+            fields["preset_id"] = self._fk_or_none(
+                "presets", fields["preset_id"], "configs.preset_id")
         sets = ", ".join(f"{k} = ?" for k in fields)
         self._exec(f"UPDATE configs SET {sets} WHERE id = ?",
                    tuple(fields.values()) + (cid,))
@@ -1596,6 +1619,70 @@ class Store:
         with self._lock:
             row = self.conn.execute(sql, params).fetchone()
             return dict(row) if row else None
+
+    # ------------------------------------------------------------
+    # Внешние ключи: база не должна падать на НЕСУЩЕСТВУЮЩЕМ родителе.
+    #
+    # `PRAGMA foreign_keys = ON` (см. __init__) — это правильно, но любой
+    # INSERT/UPDATE с несуществующим id теперь валится целиком, а не пишет
+    # мусор молча. В живых сценариях такие id приходили двумя путями:
+    #
+    #   • `proxy_id = 0` — «прокси не выбран» приходило ЧИСЛОМ вместо NULL.
+    #     В SQL 0 ≠ NULL: это ссылка на прокси с id=0, которого нет, и
+    #     вставка падала с `FOREIGN KEY constraint failed`;
+    #   • удалённый родитель: прокси удалили из списка, а аккаунт продолжал
+    #     на него ссылаться (ON DELETE SET NULL спасает только при живом
+    #     внешнем ключе; после пересборки таблицы в dbaudit ссылка могла
+    #     остаться на уже удалённую запись).
+    #
+    # Поэтому необязательные FK нормализуются здесь, на входе в хранилище:
+    # 0/пусто/нечисловое → NULL, а неизвестный id → NULL с предупреждением.
+    # ------------------------------------------------------------
+    @staticmethod
+    def _fk_id(value: Any) -> int | None:
+        """0/пустая строка/None у необязательного FK — это NULL, не 0."""
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text or text == "0":
+            return None
+        try:
+            return int(text)
+        except (TypeError, ValueError):
+            return None
+
+    def _parent_exists(self, table: str, row_id: int | None) -> bool:
+        """Есть ли родительская запись. Известные таблицы — только свои."""
+        if row_id is None:
+            return True
+        if table not in ("proxies", "accounts", "presets", "creatives",
+                         "tasks", "jobs", "configs", "account_lists",
+                         "proxy_lists"):
+            return False
+        try:
+            return self.conn.execute(
+                f"SELECT 1 FROM {table} WHERE id = ?", (int(row_id),)
+            ).fetchone() is not None
+        except sqlite3.Error:
+            return False
+
+    def _fk_or_none(self, table: str, value: Any, label: str = "") -> int | None:
+        """Приводит необязательный FK к существующему id или к NULL."""
+        row_id = self._fk_id(value)
+        if row_id is None:
+            return None
+        if self._parent_exists(table, row_id):
+            return row_id
+        log.warning("FK %s: родителя #%s нет в %s — пишу NULL",
+                    label or table, row_id, table)
+        return None
+
+    def _task_exists(self, tid: Any) -> bool:
+        """Живо ли задание. Нужно перед вставкой в task_logs (FK)."""
+        row_id = self._fk_id(tid)
+        if row_id is None:
+            return False
+        return self._parent_exists("tasks", row_id)
 
     # ---------------- settings ----------------
 
@@ -1794,6 +1881,10 @@ class Store:
                 " AND status = 'cancelled'", (int(tid),))
             self.conn.execute("DELETE FROM task_logs WHERE task_id = ?", (tid,))
             self.conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
+            # Сбрасываем «текущее задание», иначе store.step() после удаления
+            # пытался бы писать в task_logs удалённой задачи и падал на FK.
+            if getattr(self, "current_task_id", None) == int(tid):
+                self.current_task_id = None
             self.conn.commit()
 
     def cleanup_orphaned_jobs(self) -> int:
@@ -1832,7 +1923,10 @@ class Store:
     def task_log(self, tid: int, level: str, message: str,
                  account_login: str = "", is_detail: int = 0) -> None:
         """Строка лога строго для конкретного запуска (task_id)."""
-        if not tid:
+        # task_logs.task_id — FK на tasks(id). Если задание уже удалили,
+        # строка не пишется вовсе: падать на FOREIGN KEY нельзя, лог —
+        # второстепенная часть, а проверка/залив должны продолжаться.
+        if not self._task_exists(tid):
             return
         message = normalize_log_text(message)
         self._exec(
@@ -2035,6 +2129,9 @@ class Store:
 
         android: обычный путь — куки, пароль, сессия.
         """
+        # proxy_id — необязательный FK. 0/пусто → NULL (иначе вставка
+        # падала с FOREIGN KEY constraint failed: прокси с id=0 не существует).
+        proxy_id = self._fk_or_none("proxies", proxy_id, "accounts.proxy_id")
         cur = self._exec(
             "INSERT INTO accounts (name, username, password, proxy_id, engine,"
             " anti_profile, hashtags, rotate_proxy, cookies,"
@@ -2079,6 +2176,12 @@ class Store:
         # следующем импорте. Такое значение просто не применяем.
         if "list_id" in sets and sets["list_id"] is None:
             sets.pop("list_id")
+        # proxy_id — необязательный FK: 0 → NULL, неизвестный id → NULL.
+        # Без этого `proxy_id=0` («прокси не выбран» из UI) валил UPDATE
+        # целиком, и статус проверки аккаунта не сохранялся.
+        if "proxy_id" in sets:
+            sets["proxy_id"] = self._fk_or_none(
+                "proxies", sets["proxy_id"], "accounts.proxy_id")
         if not sets:
             log.warning("update_account(%s): ни одно поле не разрешено: %s",
                         aid, sorted(fields))
@@ -2416,6 +2519,19 @@ class Store:
                     return None
             except Exception as exc:  # noqa: BLE001
                 log.debug("проверка дубля задания: %s", exc)
+
+        # jobs.account_id / creative_id — обязательные FK. Аккаунт или
+        # креатив могли удалить, пока задание лежало в очереди: вставка
+        # падала бы на FOREIGN KEY и терялась вся пачка. Такое задание
+        # просто не создаём — оно всё равно неисполнимо.
+        account_id = self._fk_id(account_id)
+        creative_id = self._fk_id(creative_id)
+        if account_id is None or creative_id is None or \
+                not self._parent_exists("accounts", account_id) or \
+                not self._parent_exists("creatives", creative_id):
+            log.warning("задание не создано: нет аккаунта %s или креатива %s",
+                        account_id, creative_id)
+            return None
 
         try:
             # task_id: к какому запуску относится задание. Без него
@@ -2815,6 +2931,15 @@ class Store:
     # ---------------- stats ----------------
 
     def save_media_stats(self, account_id: int, media_pk: str, data: dict) -> None:
+        # media_stats.account_id — обязательный FK, job_id — необязательный.
+        # job_id приходит из статистики и мог быть 0 у поста без задания:
+        # в SQL 0 ≠ NULL, и вставка падала на FOREIGN KEY.
+        account_id = self._fk_id(account_id)
+        if account_id is None or not self._parent_exists("accounts", account_id):
+            return
+        data = dict(data or {})
+        data["job_id"] = self._fk_or_none("jobs", data.get("job_id"),
+                                          "media_stats.job_id")
         self._exec(
             "INSERT OR REPLACE INTO media_stats (account_id, job_id, media_pk,"
             " media_code, caption, taken_at, likes, comments, views, plays,"
@@ -2829,6 +2954,10 @@ class Store:
         )
 
     def save_account_stats(self, account_id: int, data: dict) -> None:
+        # account_stats.account_id — обязательный FK на accounts(id).
+        account_id = self._fk_id(account_id)
+        if account_id is None or not self._parent_exists("accounts", account_id):
+            return
         self._exec(
             "INSERT INTO account_stats (account_id, followers, following,"
             " media_count, total_likes, total_views, total_comments, posts_24h,"
@@ -2914,6 +3043,11 @@ class Store:
 
     def add_profile_rows(self, preset_id: int, rows: list[dict]) -> int:
         """Загрузить строки профилей в базу. Возвращает сколько добавлено."""
+        # preset_profiles.preset_id — обязательный FK на presets(id).
+        preset_id = self._fk_or_none("presets", preset_id,
+                                     "preset_profiles.preset_id")
+        if preset_id is None:
+            return 0
         now = time.time()
         added = 0
         with self._lock:

@@ -16,7 +16,7 @@
 #define MyAppURL "https://github.com/DenShifter/Kraken"
 #define MyAppExeName "KRAKEN.exe"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.1.4"
+  #define MyAppVersion "2.1.5"
 #endif
 
 [Setup]

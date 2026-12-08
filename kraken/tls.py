@@ -88,7 +88,22 @@ def _proxy_country(account: dict | None) -> str:
             "SELECT country FROM proxies WHERE id=?", (int(pid),)).fetchone()
     except Exception:  # noqa: BLE001
         return ""
-    return norm_country(str((row or {}).get("country") or ""))
+    # `db` — живой connection из store.Store, а его row_factory —
+    # sqlite3.Row. У Row нет `.get()`, и строка падала с
+    # `'sqlite3.Row' object has no attribute 'get'` ещё до локали —
+    # то есть проверка аккаунта и залив ломались на ровном месте.
+    # Приводим к dict на уровне чтения, как это уже делают хелперы
+    # store (_all/_one): ни один вызывающий не должен видеть Row.
+    if row is None:
+        return ""
+    if isinstance(row, dict):
+        country = row.get("country")
+    else:
+        try:
+            country = row["country"]
+        except (IndexError, KeyError):
+            country = None
+    return norm_country(str(country or ""))
 
 
 def _language_matches(header: str, locale: str) -> bool:

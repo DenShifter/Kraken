@@ -6849,8 +6849,10 @@ function editAcc(id){
 }
 function closeModal(){$('modal').style.display='none';EDIT=null;}
 async function checkCookies(){
-  try{const r=await api('/api/cookies/validate','POST',{cookies:$('m-cookies').value});
-    $('m-cookie-info').innerHTML=r.valid?`<span class="badge b-ok">ок</span> ${r.count} кук, uid ${r.user_id||'?'}`:`<span class="badge b-err">${esc(r.message)}</span>`;
+  try{const r=await api('/api/accounts/check-cookies','POST',{cookies:$('m-cookies').value});
+    $('m-cookie-info').innerHTML=r.ios_session
+      ?cookieInfoHtml(r)
+      :(r.valid?`<span class="badge b-ok">ок</span> ${r.count} кук, uid ${r.user_id||'?'}`:`<span class="badge b-err">${esc(r.message)}</span>`);
   }catch(e){$('m-cookie-info').innerHTML='<span class="badge b-err">'+esc(e.message)+'</span>';}
 }
 async function testTotp(){
@@ -6984,14 +6986,28 @@ async function testNewTotp(){
     $('a-totp-info').innerHTML=`<b>${r.code}</b> <span class="muted">ещё ${r.remaining}s · ${r.source}</span>`;
   }catch(e){$('a-totp-info').innerHTML='<span class="badge b-err">'+esc(e.message)+'</span>';}
 }
+function cookieInfoHtml(r){
+  // iOS-сессия (Base64 / Bearer IGT:2) — показываем ещё и применённый
+  // TLS-профиль: «normal» здесь был бы признаком, что сессия проверяется
+  // без отпечатка Safari iOS.
+  if(r.ios_session){
+    const tls=r.tls_applied||'';
+    const bad=tls!=='ios';
+    return r.valid
+      ?`<span class="badge b-ok">ок</span> iOS-сессия · tls_applied: <b>${esc(tls)}</b>`
+      :`<span class="badge b-err">${esc(r.message||'сессия не подошла')}</span>`
+        + (bad?` · tls_applied: <b>${esc(tls)}</b>`:'');
+  }
+  return r.valid
+    ?`<span class="badge b-ok">ок</span> ${r.count} шт · ${esc((r.important_present||[]).join(', '))}`
+    :`<span class="badge b-err">${esc(r.message)}</span>`;
+}
 async function checkNewCookies(){
   const c=$('a-cookies').value.trim();
   if(!c){toast('Вставь куки');return;}
   try{
-    const r=await api('/api/cookies/validate','POST',{cookies:c});
-    $('a-cookie-info').innerHTML=r.valid
-      ?`<span class="badge b-ok">ок</span> ${r.count} шт · ${esc((r.important_present||[]).join(', '))}`
-      :`<span class="badge b-err">${esc(r.message)}</span>`;
+    const r=await api('/api/accounts/check-cookies','POST',{cookies:c});
+    $('a-cookie-info').innerHTML=cookieInfoHtml(r);
   }catch(e){$('a-cookie-info').innerHTML='<span class="badge b-err">'+esc(e.message)+'</span>';}
 }
 async function testAcc(id){

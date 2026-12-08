@@ -11,6 +11,9 @@ numpy>=1.24.0
 fastapi>=0.110.0
 uvicorn>=0.27.0
 python-multipart>=0.0.9
+# httpx нужен только тестам: FastAPI TestClient (tests/test_v215.py) без
+# него не поднять. В приложение не импортируется, в сборку не попадает.
+httpx>=0.27.0
 requests>=2.31.0
 playwright>=1.40.0
 # TLS-отпечаток Safari/iOS и Chrome/Android для API-движка
