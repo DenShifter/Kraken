@@ -220,6 +220,13 @@ class Runner:
         "_ready_phash": "",          # pHash готового файла
         "_active_account_id": None,  # аккаунт, который сейчас пишет лог
         "_photo_ready": None,        # [(sha256, sig), ...] для карусели
+        # Пачка заданий текущего входа и признак её досрочной остановки.
+        # Нужны, чтобы _handle_error мог погасить ОСТАТОК пачки ДО того,
+        # как ниже по стеку запланирован таймер задержки (кулдаун/
+        # scheduled_at): иначе в логе появлялось «очередь стоит —
+        # отложенный старт» для заданий, которые уже никогда не поедут.
+        "_batch_jobs": None,
+        "_batch_aborted": False,
     }
 
     def _ctx_local(self):
@@ -280,6 +287,22 @@ class Runner:
     @_active_account_id.setter
     def _active_account_id(self, value):
         self._ctx_set("_active_account_id", value)
+
+    @property
+    def _batch_jobs(self):
+        return self._ctx_get("_batch_jobs")
+
+    @_batch_jobs.setter
+    def _batch_jobs(self, value):
+        self._ctx_set("_batch_jobs", list(value or []))
+
+    @property
+    def _batch_aborted(self):
+        return bool(self._ctx_get("_batch_aborted"))
+
+    @_batch_aborted.setter
+    def _batch_aborted(self, value):
+        self._ctx_set("_batch_aborted", bool(value))
 
     @property
     def _photo_ready(self) -> list:
@@ -1627,10 +1650,10 @@ class Runner:
                 [j for j in self.store.pending_jobs(acc["id"])
                  if j["id"] != job["id"]])
         jobs = [job] + rest
-        # Сессия истекла/чекпоинт — остальным заданиям аккаунта не ждать:
-        # пачку всё равно придётся отменить, и перезапуск на мёртвой
-        # сессии превратится в серию баней. Помечаем факт, чтобы
-        # _run_session погасил остаток сразу, не входя в аккаунт.
+        # Пачка этого входа — в поток-локальный контекст: _handle_error
+        # сможет погасить её остаток при login_required/чекпоинте/бане
+        # ДО планирования таймера задержки.
+        self._batch_jobs = list(jobs)
         self._batch_aborted = False
 
         ok, reason = self.can_post(acc)
@@ -1688,6 +1711,10 @@ class Runner:
         aid, jid = acc["id"], job["id"]
         kind = self.pick_engine(acc)
         engine = None
+        # У сценария пачка — одно задание: не даём _handle_error снести
+        # чужие ожидающие задания аккаунта вместе с ним.
+        self._batch_jobs = [job]
+        self._batch_aborted = False
         titles = {"sniper": "Снайпер", "farm": "Автономный фарм",
                   "follow": "Массфолловинг"}
         try:
@@ -1700,7 +1727,10 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                if verbose:
+                # Шаги прогрева пишем ВСЕГДА, даже при verbose_steps=0:
+                # иначе включённый тумблер не оставляет в логе задания
+                # ни одной строки, и непонятно, прогрелся аккаунт или нет.
+                if verbose or stage == "warmup":
                     self.store.step(aid, msg, stage=stage, level=level,
                                     job_id=jid)
                 self.store.update_account(aid,
@@ -1770,6 +1800,9 @@ class Runner:
             order[c["id"]] = idx
         jobs = sorted(jobs, key=lambda j: (order.get(j["creative_id"], 10**6),
                                            j.get("scheduled_at") or 0, j["id"]))
+        # Пачка, которую везём в этом входе (после сортировки) — её и
+        # гасит _handle_error при бане/чекпоинте/истёкшей сессии.
+        self._batch_jobs = list(jobs)
         total = len(jobs)
         posted = failed = 0
         engine = None
@@ -1800,7 +1833,7 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                if verbose:
+                if verbose or stage == "warmup":
                     self.store.step(aid, msg, stage=stage, level=level)
                 self.store.update_account(aid, status_detail=f"{stage}: {msg}"[:300])
 
@@ -2005,19 +2038,12 @@ class Runner:
                 # finish_job поверх 'published' превратил бы успешный пост в
                 # ошибку. Берём всё, что ещё не закрыто — включая пропущенные
                 # в цикле (чужой claimed_id) и те, что остались за кадром.
-                done_ids = {j["id"] for j in jobs[:idx]}
+                # Остаток пачки гасят в _handle_error (до статуса и пауз).
+                # Здесь — только добор того, что не попало в контекст
+                # (например, задания, появившиеся после начала входа).
                 try:
-                    for rest in jobs:
-                        if rest["id"] in done_ids:
-                            continue
-                        current = self.store.job(rest["id"])
-                        if not current or current.get("status") in (
-                                "cancelled", "stopped", "published", "failed"):
-                            continue
-                        self.store.finish_job(
-                            rest["id"], "failed",
-                            error=f"аккаунт: {kind_word} — пачка отменена")
-                        failed += 1
+                    failed += self._cancel_batch(
+                        acc, f"аккаунт: {kind_word} — пачка отменена")
                 except Exception as exc:  # noqa: BLE001
                     log.debug("снятие остатка пачки: %s", exc)
             else:
@@ -2053,6 +2079,8 @@ class Runner:
         # пачка может не прийти (прямой вызов) — тогда считаем её одним
         # текущим заданием: пресет всё равно нужен для настроек прогрева
         batch = list(jobs) if jobs else [job]
+        self._batch_jobs = list(batch)
+        self._batch_aborted = False
         try:
             _pid = next((j.get("preset_id") for j in batch
                          if j.get("preset_id")), None)
@@ -2065,7 +2093,7 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                if verbose:
+                if verbose or stage == "warmup":
                     self.store.step(aid, msg, stage=stage, job_id=jid, level=level)
                 self.store.update_account(aid, status_detail=f"{stage}: {msg}"[:300])
 
@@ -3592,6 +3620,61 @@ class Runner:
                        f"{res['new_port']} после 429")
         return res
 
+    def _cancel_batch(self, acc: dict, reason: str,
+                      skip_ids=None) -> int:
+        """
+        Гасит ОСТАТОК пачки аккаунта — ДО планирования таймера задержки.
+
+        Зачем именно здесь. При `login_required`/`checkpoint_required`
+        пачку нельзя ни продолжать, ни возвращать в очередь: следующий заход
+        на мёртвой сессии — прямой путь к бану. Раньше снятие остатка
+        происходило ПОСЛЕ обработчика ошибки, а тот успевал поставить
+        аккаунту кулдаун/отложенный старт. В итоге в логе было
+        «очередь стоит — отложенный старт до 22:40» для заданий, которые
+        уже отменены, — и непонятно, работает программа или зависла.
+
+        Уже закрытые задания (published/failed/cancelled/stopped) не
+        трогаем: `finish_job` поверх 'published' превратил бы успешный пост
+        в ошибку.
+        """
+        skip = {int(x) for x in (skip_ids or []) if x}
+        jobs = [j for j in (self._batch_jobs or []) if j]
+        if not jobs:
+            # Пачка не сохранена в контексте (прямой вызов) — берём всё
+            # ожидающее по аккаунту: это и есть его невыполненная пачка.
+            try:
+                jobs = self.store.pending_jobs(acc["id"])
+            except Exception:  # noqa: BLE001
+                jobs = []
+        cancelled = 0
+        for item in jobs:
+            jid = int((item or {}).get("id") or 0)
+            if not jid or jid in skip:
+                continue
+            try:
+                current = self.store.job(jid)
+            except Exception:  # noqa: BLE001
+                continue
+            if not current or current.get("status") in (
+                    "cancelled", "stopped", "published", "failed"):
+                continue
+            try:
+                self.store.finish_job(jid, "failed", error=reason[:1000])
+                cancelled += 1
+            except Exception:  # noqa: BLE001
+                continue
+        if cancelled:
+            try:
+                self.store.log(acc["id"], "warn",
+                               f"остаток пачки отменён ({cancelled} заданий): "
+                               f"{reason[:200]}")
+                self.store.step(acc["id"],
+                                f"⛔ остаток пачки отменён: {cancelled} заданий "
+                                f"— {reason[:160]}", stage="stop", level="warn")
+            except Exception:  # noqa: BLE001
+                pass
+        return cancelled
+
     def _handle_error(self, job: dict, acc: dict, exc: Exception,
                       kind: str) -> None:
         ekind = getattr(exc, "kind", ErrorKind.UNKNOWN)
@@ -3609,6 +3692,13 @@ class Runner:
         # к бану). Файл сессии не трогаем: пользователь может переимпортировать
         # ту же сессию или вставить новую.
         if ekind == ErrorKind.SESSION:
+            # Сначала гасим остаток пачки, потом — статус и выключение
+            # аккаунта. Порядок важен: снятие с очереди должно произойти
+            # ДО любого кулдауна/отложенного старта.
+            self._batch_aborted = True
+            self._cancel_batch(
+                acc, f"сессия истекла (login_required): {text[:200]}",
+                skip_ids=[job.get("id")])
             self.store.finish_job(job["id"], "failed", error=text, engine=kind)
             self.store.set_status(
                 acc["id"], "login_required",
@@ -3635,6 +3725,14 @@ class Runner:
             return
 
         if ekind in (ErrorKind.AUTH, ErrorKind.CHALLENGE):
+            # Бан/чекпоинт: пачку дальше не везём. Остаток снимаем ДО
+            # статуса «Бан»/«Чекпоинт» и любых пауз — иначе отменённые
+            # задания выглядят как «очередь стоит — отложенный старт».
+            self._batch_aborted = True
+            self._cancel_batch(
+                acc, f"{'чекпоинт' if ekind == ErrorKind.CHALLENGE else 'бан'}"
+                     f": {text[:200]}",
+                skip_ids=[job.get("id")])
             self.store.finish_job(job["id"], "failed", error=text, engine=kind)
             # ═══ П.4: ТОЧНЫЙ СТАТУС, А НЕ «challenge» НА ВСЁ ═══
             # Раньше ЛЮБАЯ AUTH-ошибка ставила статус «challenge» и

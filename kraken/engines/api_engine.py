@@ -1320,6 +1320,9 @@ class ApiEngine(BaseEngine):
             self._warm_session(self.settings)
         except Exception as exc:  # noqa: BLE001
             log.debug("[%s] прогрев не удался: %s", self.account_name, exc)
+            # Причина — в лог задания, а не только в файл: «тумблер
+            # включён, а прогрева нет» иначе выглядит как молчание.
+            self.step(f"прогрев: не удался — {str(exc)[:160]}", "warmup", "warn")
         return True
 
     @staticmethod
@@ -1453,6 +1456,10 @@ class ApiEngine(BaseEngine):
         watched = 0
         liked = 0
         seen: set[str] = set()
+        # Старт прогрева — в лог задания всегда. Без этой строки тумблер
+        # «прогрев» выглядел включённым, а в логе не было ни одного шага.
+        self.step(f"прогрев: старт · источник «{source}» · лимит "
+                  f"{want_max}", "warmup")
         for key, endpoint, params, label in self.WARM_SOURCES:
             if watched >= want_max:
                 break

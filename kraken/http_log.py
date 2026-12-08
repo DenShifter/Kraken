@@ -158,6 +158,53 @@ def _body_line(body) -> str:
     return text
 
 
+def _header_value(headers, name: str) -> str:
+    """Значение заголовка без учёта регистра (headers — dict или пара)."""
+    if not headers:
+        return ""
+    items = headers.items() if hasattr(headers, "items") else headers
+    want = name.lower()
+    for key, value in items:
+        if str(key).lower() == want:
+            return str(value if value is not None else "").strip()
+    return ""
+
+
+def request_line(method: str, url: str, headers=None,
+                 proxy: str = "", status: int = 0) -> str:
+    """
+    Строка диагностики ИСХОДЯЩЕГО запроса — то, что реально ушло в сеть.
+
+    Зачем: при `403 login_required` в логе задания не было ни одного из
+    полей, по которым видно, ЧЕМ именно POST отличается от проходящего GET —
+    наличием Bearer, типом тела и веб-кукой sessionid. Теперь в строке:
+    `req_auth`, `req_content_type`, `req_has_cookie`, `X-Mid`,
+    `X-IG-WWW-Claim`, `Accept-Language`.
+
+    Секреты не печатаются: Bearer и Cookie только признаком наличия.
+    """
+    method = str(method or "").upper()
+    path = str(url or "").split("?")[0]
+    auth = _header_value(headers, "Authorization")
+    cookie = _header_value(headers, "Cookie")
+    out = [f"ИСХОДЯЩИЙ {method} {path}"]
+    if proxy:
+        out.append(f"прокси {_clean_proxy(proxy)}")
+    if status:
+        out.append(f"HTTP {status}")
+    out.append(f"req_auth={bool(auth)}")
+    out.append("req_content_type="
+               + (_header_value(headers, "Content-Type") or "—"))
+    out.append(f"req_has_cookie={bool(cookie)}")
+    out.append("X-Mid=" + (_header_value(headers, "X-Mid")
+                           or _header_value(headers, "X-MID") or "—"))
+    out.append("X-IG-WWW-Claim="
+               + (_header_value(headers, "X-IG-WWW-Claim") or "—"))
+    out.append("Accept-Language="
+               + (_header_value(headers, "Accept-Language") or "—"))
+    return " · ".join(out)
+
+
 def set_enabled(value: bool) -> None:
     global _ENABLED
     _ENABLED = bool(value)

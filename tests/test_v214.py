@@ -80,10 +80,14 @@ chk("DE: +3600 (зима)", geo_locale.timezone_offset_for("de_DE", "DE") == 360
 chk("неизвестная страна → 0, а не чужая зона",
     geo_locale.timezone_offset_for("", "XX") == 0)
 
-# Приоритет: дамп > прокси > default
+# Приоритет: прокси > дамп > default (v2.1.6: дамп больше НЕ главнее)
 loc, source = geo_locale.resolve_locale(country="US", dump={
     "ua_profile": {"locale": "de_DE"}})
-chk("локаль из дампа важнее прокси", (loc, source) == ("de_DE", "dump"),
+chk("страна прокси важнее дампа", (loc, source) == ("en_US", "proxy"),
+    f"{loc}/{source}")
+loc, source = geo_locale.resolve_locale(country="", dump={
+    "ua_profile": {"locale": "de_DE"}})
+chk("нет прокси — локаль из дампа", (loc, source) == ("de_DE", "dump"),
     f"{loc}/{source}")
 loc, source = geo_locale.resolve_locale(country="US", dump={})
 chk("нет дампа — локаль по стране прокси", (loc, source) == ("en_US", "proxy"),
@@ -141,16 +145,25 @@ chk("DE-прокси: de_DE и de-DE", de.headers.get("X-IG-App-Locale") == "de_
     and de.headers.get("Accept-Language", "").startswith("de-DE"),
     f'{de.headers.get("X-IG-App-Locale")} / {de.headers.get("Accept-Language")}')
 
-# Дамп с другой локалью важнее прокси
+# v2.1.6: локаль выхода прокси — главнее локали из дампа. В покупных
+# дампах зашита страна регистрации (fr_FR), а залив идёт через US-прокси.
 dump_acc = ios_account(proxy_country="US", ios_meta_json=json.dumps(
     {"ds_user_id": "5522113344", "mid": "MID1"},
     ensure_ascii=False), ios_app_json=json.dumps(
     {"app_id": "124024574287414", "bloks_version": "BLOKS",
      "locale": "fr_FR"}))
 fr = tls.NativeIosClient(tmp / "s3.json", dump_acc, proxy="http://127.0.0.1:8000")
-chk("дамп с locale=fr_FR важнее US-прокси",
-    fr.headers.get("X-IG-App-Locale") == "fr_FR",
+chk("US-прокси важнее дампа с locale=fr_FR",
+    fr.headers.get("X-IG-App-Locale") == "en_US",
     f'{fr.state.get("locale")}/{fr.state.get("locale_source")}')
+# Без страны прокси дамп снова решает сам
+no_proxy = ios_account(proxy_country="", ios_app_json=json.dumps(
+    {"app_id": "124024574287414", "locale": "fr_FR"}, ensure_ascii=False))
+fr2 = tls.NativeIosClient(tmp / "s3b.json", no_proxy,
+                          proxy="http://127.0.0.1:8000")
+chk("нет ГЕО прокси — локаль из дампа (fr_FR)",
+    fr2.headers.get("X-IG-App-Locale") == "fr_FR",
+    f'{fr2.state.get("locale")}/{fr2.state.get("locale_source")}')
 
 # Старый accept_language из файла сессии не должен разъезжаться с заголовками
 state_file = tmp / "s4.json"
@@ -383,9 +396,22 @@ print("6. ОТМЕНА ОСТАТКА ПАЧКИ И СБРОС КЭША")
 print("=" * 70)
 
 chk("остаток пачки снимается со статусом «пачка отменена»",
-    "for rest in jobs:" in ws and "пачка отменена" in ws)
+    "_cancel_batch" in ws and "пачка отменена" in ws)
 chk("снятие остатка не трогает уже закрытые задания",
     'current.get("status") in (' in ws and '"published", "failed"' in ws)
+# v2.1.6: остаток гасится в _handle_error ДО статуса/кулдауна — иначе
+# отменённые задания выглядят как «очередь стоит — отложенный старт».
+_h = ws.find("def _handle_error")
+_start = ws.find("if ekind == ErrorKind.SESSION:", _h)
+_end = ws.find("if ekind in (ErrorKind.AUTH", _start)
+_session_branch = ws[_start:_end] if _start != -1 and _end != -1 else ""
+chk("ветка SESSION найдена в _handle_error", bool(_session_branch))
+if _session_branch:
+    chk("отмена пачки стоит раньше статуса и кулдауна",
+        _session_branch.find("_cancel_batch")
+        < _session_branch.find("set_status("),
+        f'cancel={_session_branch.find("_cancel_batch")} '
+        f'status={_session_branch.find("set_status(")}')
 chk("кулдаун/квота отключают пачку",
     "cooldown_enabled or quota_enabled" in ws)
 chk("reset-session вызывает purge с remove_root=True",

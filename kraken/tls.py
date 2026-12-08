@@ -1255,8 +1255,12 @@ class NativeIosClient:
             "X-IG-Mapped-Locale": loc_headers["X-IG-Mapped-Locale"],
             "X-IG-Timezone-Offset": loc_headers["X-IG-Timezone-Offset"],
             "X-IG-Network-Type": "WiFi",
-            "X-IG-WWW-Claim": s.get("www_claim") or s.get("ig_www_claim", ""),
-            "X-MID": s.get("mid", ""),
+            # У заголовков состояния два источника: дамп сессии и свежий
+            # ответ `ig-set-*` на current_user (см. _capture_state_headers).
+            # Именно пустой `www_claim` в дампе ронял следующий POST.
+            "X-IG-WWW-Claim": (s.get("www_claim") or s.get("ig_www_claim")
+                                or s.get("x-ig-www-claim") or ""),
+            "X-MID": s.get("mid") or s.get("x-mid") or "",
             "X-Bloks-Is-Layout-RTL": "false", "X-Bloks-Is-Panorama-Enabled": "true",
             "X-FB-Client-IP": "True", "X-FB-Server-Cluster": "True",
             "X-Pigeon-Session-Id": u.get("pigeon_session_id", str(uuid.uuid4())),
@@ -1269,6 +1273,10 @@ class NativeIosClient:
                     "ig-u-shbid", "ig-u-shbts", "ig-u-rur"):
             if s.get(key):
                 self.headers[key] = s[key]
+        # `rur` — состояние из ответа current_user; заголовок называется
+        # иначе, поэтому переносим отдельно.
+        if s.get("rur") and not self.headers.get("ig-u-rur"):
+            self.headers["ig-u-rur"] = s["rur"]
 
         # ── ЗАГОЛОВКИ СОСТОЯНИЯ ИЗ ДАМПА СЕССИИ ──────────────────────────
         # X-MID, ig-u-ds-user-id, ig-u-rur, X-IG-WWW-Claim и
@@ -1296,10 +1304,10 @@ class NativeIosClient:
                 self.headers["ig-u-rur"] = dump_state["rur"]
             if dump_state.get("app_id"):
                 self.headers["X-IG-App-ID"] = dump_state["app_id"]
-            if dump_state.get("locale"):
-                self.headers["X-IG-App-Locale"] = dump_state["locale"]
-                self.headers["X-IG-Device-Locale"] = dump_state["locale"]
-                self.headers["X-IG-Mapped-Locale"] = dump_state["locale"]
+            # Локаль из дампа сюда НЕ переносим: она зашита страной
+            # регистрации аккаунта (pt_BR), а залив идёт через прокси
+            # другой страны. Приоритет уже вычислен в resolve_locale
+            # (прокси → дамп → en_US) и отражён в loc_headers выше.
             if dump_state.get("bloks_version"):
                 self.headers["X-Bloks-Version-Id"] = dump_state["bloks_version"]
         # Accept-Language из файла сессии — только если он СОГЛАСОВАН с
@@ -1457,9 +1465,20 @@ class NativeIosClient:
                 ip = ""
         auth = str(headers.get("Authorization") or
                    self.headers.get("Authorization") or "")
+        # Исходящие заголовки — отдельной строкой и в лог, и в диагностике:
+        # именно их не было видно, когда GET проходил, а POST получал
+        # login_required. Секреты (Bearer, Cookie) — только признаком наличия.
+        try:
+            from . import http_log
+            outgoing = http_log.request_line(
+                method, self.BASE_URL + path, headers, proxy=proxy,
+                status=int(response.status_code))
+        except Exception:  # noqa: BLE001
+            outgoing = ""
         line = (
             f"HTTP {response.status_code} {method} {path} · "
-            f"Accept-Language={headers.get('Accept-Language', '—')} · "
+            + (outgoing + " · " if outgoing else "")
+            + f"Accept-Language={headers.get('Accept-Language', '—')} · "
             f"X-IG-App-Locale={headers.get('X-IG-App-Locale', '—')} · "
             f"X-IG-Device-Locale={headers.get('X-IG-Device-Locale', '—')} · "
             f"X-IG-Timezone-Offset={headers.get('X-IG-Timezone-Offset', '—')} · "
@@ -1476,16 +1495,60 @@ class NativeIosClient:
         log.error("%s", line)
         try:
             from . import http_log
+            # В подробный лог идут ОБА набора: исходящие заголовки (что ушло)
+            # и ответ при 4xx/5xx. Раньше записывался только ответ.
             http_log.record(method, self.BASE_URL + path, proxy=proxy,
                             status=int(response.status_code),
-                            headers=dict(response.headers or {}),
+                            headers=dict(headers or {}),
                             body=str(response.text or "")[:1000], force=True)
         except Exception:  # noqa: BLE001
             pass
         return line
 
+    # Заголовки, которые Instagram ВЫДАЁТ в ответ на current_user и которые
+    # обязаны быть в состоянии клиента. В дампе сессии `www_claim` бывает
+    # пустым (`""`), а без свежего claim/мids POST отвечает login_required.
+    _STATE_RESPONSE_HEADERS = (
+        ("x-ig-set-www-claim", "www_claim", "X-IG-WWW-Claim"),
+        ("ig-set-x-mid", "mid", "X-MID"),
+        ("ig-set-ig-u-rur", "rur", "ig-u-rur"),
+    )
+
+    def _capture_state_headers(self, response) -> dict:
+        """
+        Переносит ig-set-* заголовки ОТВЕТА current_user в состояние клиента.
+
+        Зачем отдельно от `sync_session_headers`: тот пишет только в
+        `private.headers` и пропускает пустые значения, а здесь нужен еще и
+        файл сессии — после перезапуска свежие `X-IG-WWW-Claim`/`X-MID`/
+        `ig-u-rur` должны вернуться без повторного разбора дампа (в дампе
+        они могут быть пустыми или устаревшими).
+        """
+        headers = dict(getattr(response, "headers", {}) or {})
+        saved: dict[str, str] = {}
+        for src, state_key, header_name in self._STATE_RESPONSE_HEADERS:
+            value = ""
+            for key, val in headers.items():
+                if str(key).lower() == src:
+                    value = str(val or "").strip()
+                    break
+            if not value:
+                continue
+            saved[state_key] = value
+            self.state[state_key] = value
+            self.headers[header_name] = value
+        if saved:
+            try:
+                self._save_state()
+            except Exception:  # noqa: BLE001
+                pass
+        return saved
+
     def get_current_user(self):
-        return self.request("GET", "/api/v1/accounts/current_user/?edit=true").json()
+        response = self.request(
+            "GET", "/api/v1/accounts/current_user/?edit=true")
+        self._capture_state_headers(response)
+        return response.json()
 
     def _form(self, path, payload, headers=None):
         # `signed_body` обязан быть ПОЛНОСТЬЮ URL-кодирован — так делает
@@ -1493,12 +1556,39 @@ class NativeIosClient:
         # Раньше здесь стоял голый `json.dumps`: фигурные скобки, кавычки и
         # двоеточия уходили как есть, Instagram читал такое тело как
         # повреждённую подпись и отвечал 403/400 вместо публикации.
+        #
+        # Любое POST в /api/v1/ — ТОЛЬКО form-urlencoded с signed_body.
+        # `application/json` здесь давал 403 login_required при живом
+        # current_user: GET проходил, а следующий POST отвергался.
+        payload = dict(payload or {})
+        # `_uid` — обязательное поле тела: без него Instagram считает
+        # запрос «от нового клиента» и отвечает login_required, даже когда
+        # заголовки и подпись верны. Значение — ds_user_id из токена.
+        uid = str(self.user_id or self.uuids.get("ds_user_id") or "").strip()
+        if uid and not str(payload.get("_uid") or "").strip():
+            payload["_uid"] = uid
         body = "signed_body=SIGNATURE." + quote_plus(json.dumps(
             payload, ensure_ascii=False, separators=(",", ":")))
-        return self.request("POST", path, data=body, headers={
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            **(headers or {}),
-        }).json()
+        req_headers = {}
+        # Bearer IGT:2 — единственный источник авторизации; веб-куки
+        # sessionid в Cookie не отправляются (их снимает IosSession).
+        # Пустые значения не навязываем: пустой Authorization перекрыл бы
+        # тот, что уже стоит в сессии.
+        for src, dest in (("Authorization", "Authorization"),
+                          ("User-Agent", "User-Agent"),
+                          ("X-IG-App-ID", "X-IG-App-ID"),
+                          ("X-Bloks-Version-Id", "X-Bloks-Version-Id")):
+            value = str(self.headers.get(src) or "").strip()
+            if value:
+                req_headers[dest] = value
+        req_headers["X-IG-App-ID"] = req_headers.get("X-IG-App-ID",
+                                                     self.APP_ID)
+        req_headers.update(headers or {})
+        # Content-Type — не переопределяем: он обязателен и строгий.
+        req_headers["Content-Type"] = \
+            "application/x-www-form-urlencoded; charset=UTF-8"
+        return self.request("POST", path, data=body,
+                            headers=req_headers).json()
 
     def init_upload_settings(self, upload_uuid, video_meta, user_id):
         m = dict(video_meta or {})
@@ -1530,12 +1620,21 @@ class NativeIosClient:
                 "preview_spec": {"spec_version": 1, "video_dur_ms": ms,
                                  "audio_dur_ms": ms}}
         raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
-        return self.request("POST", f"/upload_settings/{upload_uuid}", json=body,
-                            headers={"Content-Type": "application/json", "Offset": "0",
-                                     "X-Entity-Name": "upload_settings",
+        # НАТИВНЫЙ АДРЕС. `POST /upload_settings/{id}` отдавал
+        # `HTTP 403 {"message":"login_required"}` — веб-ручка не принимает
+        # IGT:2-сессию. Приложение iPhone шлёт эти настройки на
+        # `/rupload_igvideo/{upload_id}`, и только там они принимаются.
+        params = {"upload_id": str(upload_uuid), "session_id": str(upload_uuid),
+                  "media_type": "2", "is_clips_video": "1", "share_type": "reels"}
+        return self.request("POST", f"/rupload_igvideo/{upload_uuid}", data=raw,
+                            headers={"Content-Type": "application/json",
+                                     "Offset": "0",
+                                     "X-Entity-Name": str(upload_uuid),
                                      "X-Entity-Type": "application/json",
                                      "X-Entity-Length": str(len(raw)),
                                      "Content-Length": str(len(raw)),
+                                     "X-Instagram-Rupload-Params":
+                                         json.dumps(params, separators=(",", ":")),
                                      "X_FB_VIDEO_WATERFALL_ID": f"{upload_uuid}_settings"}).json()
 
     def upload_video(self, entity_name, video_bytes, upload_id, waterfall_id, video_meta):
@@ -1548,17 +1647,29 @@ class NativeIosClient:
                   "upload_media_duration_ms": str(m.get("duration_ms") or 0),
                   "content_tags": "use_default_cover", "upload_id": str(upload_id),
                   "session_id": str(upload_id), "media_type": "2"}
+        rupload_params = json.dumps(params, separators=(",", ":"))
         url = f"/rupload_igvideo/{entity_name}"
-        self.request("GET", url, headers={"X-Entity-Type": "video/mp4",
-                    "Segment-Start-Offset": "0", "Segment-Type": "3",
-                    "X_FB_VIDEO_WATERFALL_ID": waterfall_id})
-        return self.request("POST", url, data=video_bytes, headers={
-            "Content-Type": "application/octet-stream", "X-Entity-Type": "video/mp4",
-            "X-Entity-Name": entity_name, "X-Entity-Length": str(len(video_bytes)),
-            "Content-Length": str(len(video_bytes)), "Offset": "0",
+        # pre-flight GET и чанковый POST — один и тот же нативный адрес и
+        # один и тот же набор заголовков. Раньше GET уходил без
+        # X-Instagram-Rupload-Params/Offset/X-Entity-*, и сервер видел
+        # «другой» запрос: 403 login_required на ровном месте.
+        pre_headers = {
+            "X-Entity-Type": "video/mp4",
+            "X-Entity-Name": entity_name,
+            "X-Entity-Length": str(len(video_bytes)),
+            "Offset": "0",
             "Segment-Start-Offset": "0", "Segment-Type": "3",
             "X_FB_VIDEO_WATERFALL_ID": waterfall_id,
-            "X-Instagram-Rupload-Params": json.dumps(params, separators=(",", ":"))}).json()
+            "X-Instagram-Rupload-Params": rupload_params,
+        }
+        self.request("GET", url, headers=dict(pre_headers))
+        post_headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(video_bytes)),
+            **pre_headers,
+        }
+        return self.request("POST", url, data=video_bytes,
+                            headers=post_headers).json()
 
     def upload_photo(self, entity_name, image_bytes, upload_id):
         return self.request("POST", f"/rupload_igphoto/{entity_name}", data=image_bytes,
@@ -1574,7 +1685,8 @@ class NativeIosClient:
         m = dict(video_meta or {})
         u = dict(session_uuids or self.uuids)
         ms = int(m.get("duration_ms") or 0)
-        payload = {"_uuid": u.get("device_id", ""), "device_id": u.get("phone_id", ""),
+        payload = {"_uid": str(self.user_id or u.get("ds_user_id") or ""),
+                   "_uuid": u.get("device_id", ""), "device_id": u.get("phone_id", ""),
                    "filter_type": "0", "timezone_offset": str(self.state.get("timezone_offset", 0)),
                    "location": "{}", "source_type": "4", "caption": caption or "",
                    "usertags": '{"in":[]}', "clips_share_preview_to_feed": "1",
@@ -1597,7 +1709,12 @@ class NativeIosClient:
         return self._form("/api/v1/media/configure_to_clips/?video=1", payload)
 
     def account_edit(self, **fields):
-        return self._form("/api/v1/accounts/edit_profile/", fields)
+        u = dict(self.uuids)
+        payload = dict(fields or {})
+        payload.setdefault("_uid", str(self.user_id or u.get("ds_user_id") or ""))
+        payload.setdefault("_uuid", str(u.get("device_id") or ""))
+        payload.setdefault("device_id", str(u.get("phone_id") or u.get("device_id") or ""))
+        return self._form("/api/v1/accounts/edit_profile/", payload)
 
     def set_biography(self, biography):
         """
@@ -1619,7 +1736,13 @@ class NativeIosClient:
 
     def change_profile_picture(self, image_bytes, upload_id):
         self.upload_photo("profile_picture", image_bytes, upload_id)
-        return self._form("/api/v1/accounts/change_profile_picture/", {"upload_id": str(upload_id)})
+        u = dict(self.uuids)
+        return self._form("/api/v1/accounts/change_profile_picture/", {
+            "upload_id": str(upload_id),
+            "_uid": str(self.user_id or u.get("ds_user_id") or ""),
+            "_uuid": str(u.get("device_id") or ""),
+            "device_id": str(u.get("phone_id") or u.get("device_id") or ""),
+        })
 
 
 # ────────────────────────────────────────────────────────────────

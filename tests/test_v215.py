@@ -314,18 +314,20 @@ def main():
     chk("PRAGMA integrity_check — ok", integrity == ["ok"], str(integrity))
 
     # ═══════════════════════════════════════════════════════════════
-    head("8. ВЕРСИЯ 2.1.5 В СЕРДЦАХ СБОРКИ")
+    head("8. ВЕРСИЯ В СЕРДЦАХ СБОРКИ")
     # ═══════════════════════════════════════════════════════════════
+    # Версия не зашивается: набор должен жить и после бампа релиза.
     from kraken.version import __version__ as VER
-    chk(f"kraken/version.py = {VER}", VER == "2.1.5", VER)
+    chk(f"kraken/version.py = {VER}", VER == "2.1.6", VER)
     iss = (ROOT / "build" / "installer" / "KRAKEN.iss").read_text(
         encoding="utf-8")
-    chk("KRAKEN.iss: MyAppVersion 2.1.5",
-        'MyAppVersion "2.1.5"' in iss)
+    chk("KRAKEN.iss: MyAppVersion совпадает с версией",
+        f'MyAppVersion "{VER}"' in iss)
     notes = (ROOT / "build" / "release_notes.md").read_text(encoding="utf-8")
-    chk("release_notes.md: есть раздел v2.1.5", "## v2.1.5" in notes)
-    chk("release_notes.md: упомянут установщик 2.1.5",
-        "KRAKEN-Setup-2.1.5.exe" in notes)
+    chk("release_notes.md: есть раздел текущей версии",
+        f"## v{VER}" in notes)
+    chk("release_notes.md: упомянут установщик текущей версии",
+        f"KRAKEN-Setup-{VER}.exe" in notes)
 
     print()
     print("-" * 70)

@@ -1,3 +1,18 @@
+## v2.1.6 — нативная загрузка видео, заголовки сессии и честный прогрев
+
+- **Загрузка видео переведена на нативный `rupload_igvideo`.** `POST /upload_settings/{id}` отдавал `HTTP 403 {"message":"login_required"}` — это веб-ручка, она не принимает IGT:2-сессию. Теперь и настройки загрузки, и pre-flight `GET`, и чанковый `POST` идут на `https://i.instagram.com/rupload_igvideo/{id}` с `Authorization: Bearer IGT:2:`, `X-Instagram-Rupload-Params`, `Offset`, `X-Entity-Length`, `X-Entity-Name`, `X-Entity-Type` и iOS `User-Agent` из профиля сессии.
+- **`GET current_user` теперь кормит состояние клиента.** Из ответа сохраняются `x-ig-set-www-claim` → `X-IG-WWW-Claim`, `ig-set-x-mid` → `X-Mid`, `ig-set-ig-u-rur` → `ig-u-rur` — в заголовки и в файл сессии. В покупных дампах `www_claim` бывает пустым (`""`), и без этого заголовка следующий POST получал `403 login_required`, хотя GET проходил.
+- **Каждый POST в `/api/v1/` — строго как у приложения.** `Content-Type: application/x-www-form-urlencoded; charset=UTF-8` и тело `signed_body=SIGNATURE.<json>` (не `application/json`), `_uid` = `ds_user_id` из токена; на запросе `Authorization: Bearer IGT:2:`, `User-Agent`, `X-IG-App-ID`, `X-Bloks-Version-Id` из дампа, без веб-куки `sessionid` в `Cookie`.
+- **В подробный HTTP-лог при 4xx/5xx попадают исходящие заголовки:** `req_auth`, `req_content_type`, `req_has_cookie`, `X-Mid`, `X-IG-WWW-Claim`, `Accept-Language`. Секреты (Bearer, Cookie) — только признаком наличия.
+- **Приоритет локали: страна прокси → дамп сессии → `en_US`.** В дампах локаль зашита страной регистрации (`pt_BR`), а залив идёт через прокси другой страны — рассинхрон «бразильская локаль, немецкий IP» давал отказ. Теперь ГЕО выхода главнее дампа.
+- **Прогрев Reels снова виден в логе.** `POST /api/v1/clips/discover/` уходит исправленным iOS POST (со `signed_body` и Bearer), а в лог задания всегда пишутся старт прогрева, число полученных/просмотренных рилсов либо конкретная причина HTTP-ошибки.
+- **Очередь не врёт при остановке пачки.** При `login_required`/`checkpoint_required` остаток пачки гасится ДО постановки таймера задержки — «очередь стоит — отложенный старт» для уже отменённых заданий больше не появляется.
+- **Тест `tests/test_v216.py`** — 101 проверка: нативный `rupload_igvideo` (GET+POST), сохранение `X-IG-WWW-Claim` после `current_user`, формат POST, приоритет ГЕО, лог прогрева, отмена пачки до кулдауна.
+
+### Установка
+- **`KRAKEN-Setup-2.1.6.exe`** — выбор папки, ярлыки, удаление через «Установку и удаление программ».
+- **`KRAKEN-2.1.6-win64.zip`** — портативный вариант: распаковать и запустить `KRAKEN.exe`.
+
 ## v2.1.5 — хотфикс: целостность SQLite и честная предпроверка iOS-сессии
 
 - **`'sqlite3.Row' object has no attribute 'get'` больше не валит проверку и залив.** Строки базы приводятся к `dict` на уровне хелперов выборки из `state.db` (`store._all`/`_one` и все публичные списки), а `tls._proxy_country` больше не вызывает `.get()` на `sqlite3.Row`. Ни один эндпоинт не получает голую строку БД.

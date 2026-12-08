@@ -181,8 +181,10 @@ class RequestSpy:
         if "rupload_igvideo" in url:
             return FakeResponse(200, {"status": "ok",
                                       "upload_id": "1760000000000"}, url=url)
-        if "upload_settings" in url:
-            return FakeResponse(200, {"status": "ok"}, url=url)
+        # v2.1.6: настроек загрузки на /upload_settings/ больше НЕТ — всё
+        # уходит на нативный /rupload_igvideo/. Ветки нет намеренно: если
+        # код вернётся к веб-ручке, тест это заметит (и упадёт ниже на
+        # проверке «ни одного upload_settings»).
         if "current_user" in url:
             return FakeResponse(200, {"status": "ok", "user": {
                 "pk": 47391234567, "username": "ios_user"}}, url=url)
@@ -409,6 +411,11 @@ def main() -> int:
         elapsed = time.time() - t0
         conf = spy2.find("configure_to_clips")
         rup = spy2.find("rupload_igvideo")
+        # v2.1.6: в ЭТОМ наборе cl2 — настоящий instagrapi Client, и его
+        # собственный clip_upload по-прежнему шлёт настройки на
+        # /upload_settings/ (это библиотека, не наш код). Наш путь —
+        # NativeIosClient.init_upload_settings → /rupload_igvideo/, его
+        # проверяет tests/test_v216.py.
         # instagrapi кладёт базовые заголовки в СЕССИЮ (cl.private.headers),
         # а per-request отдаёт только доп. поля. Собираем оба источника —
         # так видно то, что реально уйдёт в сеть.

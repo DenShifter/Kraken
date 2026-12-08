@@ -265,7 +265,7 @@ chk("бан не ставит «Отработан»",
     "перван на" not in w and "if stopped:" in w
     and "_maybe_mark_exhausted(acc, preset0, posted)" in w)
 chk("остаток пачки снимается с очереди",
-    "for rest in jobs:" in w and "пачка отменена" in w)
+    "_cancel_batch" in w and "пачка отменена" in w)
 chk("статус «Бан» выставляется", 'self.store.set_status(acc["id"], "ban"' in w)
 chk("чекпоинт НЕ выключает аккаунт",
     'self.store.set_status(acc["id"], "challenge", text[:300])' in w

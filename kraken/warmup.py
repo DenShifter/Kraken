@@ -44,6 +44,10 @@ class IosWarmupEngine:
     def _log_response(self, method: str, endpoint: str, response, data: dict) -> None:
         status = int(getattr(response, "status_code", 0) or 0)
         count = self._count_items(data)
+        if response is None:
+            # Ответа как объекта нет, но запрос прошёл через `_form`.
+            self._say(f"warmup: {method} {endpoint} -> ok; items={count}")
+            return
         if status >= 400 or not data:
             body = str(getattr(response, "text", "") or "")[:300]
             self._say(f"warmup: {method} {endpoint} -> {status or 'empty'}; "
@@ -78,11 +82,30 @@ class IosWarmupEngine:
 
     def _post_form(self, endpoint: str, data: dict | None = None,
                    *, version: str = "v1", json_body: bool = False) -> dict:
+        """
+        POST в нативный iOS Mobile API.
+
+        Приоритет — исправленный iOS POST: `NativeIosClient._form()` ставит
+        `Authorization: Bearer IGT:2:`, строгий
+        `Content-Type: application/x-www-form-urlencoded; charset=UTF-8` и тело
+        `signed_body=SIGNATURE.<json>`. Раньше здесь был прямой
+        `cl.private.post(data=dict)`: тело уходило обычной формой, без
+        signed_body, и Instagram отвечал 403 login_required — исключение
+        глоталось, и в логе задания не оставалось ни строки.
+        """
         payload = dict(data or {})
         uuids = getattr(self.cl, "_kraken_ios_uuids", {}) or {}
         payload.setdefault("_uuid", uuids.get("uuid", getattr(self.cl, "uuid", "")))
         payload.setdefault("device_id", uuids.get("device_id", ""))
         payload.setdefault("phone_id", uuids.get("phone_id", ""))
+        if not json_body and hasattr(self.cl, "_form"):
+            try:
+                result = self.cl._form(endpoint, payload)
+                self.successful_requests += 1
+                self._log_response("POST", endpoint, None, result)
+                return result
+            except Exception as exc:
+                raise classify_exception(exc) from exc
         headers = {"Content-Type": "application/json" if json_body else
                    "application/x-www-form-urlencoded; charset=UTF-8"}
         try:
@@ -100,8 +123,11 @@ class IosWarmupEngine:
         return result
 
     def _soft_error(self, method, endpoint, status):
-        text = f"warmup: {method} {endpoint} returned {status or 'empty'}"
-        log.debug(text)
+        text = f"warmup: {method} {endpoint} → HTTP {status or 'empty'}"
+        # Причину видно в логе задания ВСЕГДА, а не только при 401/403:
+        # иначе «прогрев включён, а в логе ни строки» — ровно та жалоба,
+        # из-за которой этот шаг и переделывается.
+        self._say(text, "warn")
         if int(status or 0) in (401, 403):
             raise EngineError(text, ErrorKind.SESSION, retryable=True,
                               short="iOS-сессия отклонена")
@@ -129,6 +155,10 @@ class IosWarmupEngine:
         # отвечают ClientNotFoundError, и «прогрев» проходил в основном на
         # отказных запросах. Теперь остался ровно тот маршрут, который
         # работает у приложения.
+        # Старт прогрева — в лог задания всегда: без этой строки тумблер
+        # «прогрев» выглядел включённым, но в логе не было ни одного шага.
+        self._say(f"warmup: старт · лента Reels (clips/discover) · "
+                  f"лимит {want}", "info")
         clips = self._post_form("clips/discover/", {"seen_reels": json.dumps([]),
             "container_module": "clips_viewer_clips_tab"})
         self.stats["feed"] += self._count_items(clips)
@@ -154,10 +184,16 @@ class IosWarmupEngine:
                 self.stats["reels"] += 1
         actions = self.stats["feed"] + self.stats["stories"] + self.stats["reels"]
         if actions <= 0:
+            self._say("warmup: прогрев не выполнен — Instagram не вернул ни "
+                      "одного рилса (ни одного действия)", "warn")
             raise EngineError(
                 "нативный iOS-прогрев не выполнен: Instagram не вернул ни одного действия",
                 ErrorKind.UNKNOWN, retryable=True,
                 short="прогрев не пройден")
+        # Итог — числом: сколько рилсов получено и сколько просмотрено.
+        self._say(f"warmup: готово · получено рилсов {self.stats['feed']}, "
+                  f"просмотрено {self.stats['reels']}, "
+                  f"лайков {self.stats['likes']}", "info")
         result = dict(self.stats)
         result["ok"] = True
         return result
