@@ -170,6 +170,25 @@ def _header_value(headers, name: str) -> str:
     return ""
 
 
+def auth_scheme(value: str) -> str:
+    """
+    Схема авторизации БЕЗ самого токена: `Bearer`, `IGT:2`, `Basic`, …
+
+    В логе важно видеть не только «Authorization есть», но и ЧТО в нём:
+    `Bearer IGT:2:…` — нативная iOS-сессия, а голый `IGT:2:…` или `Basic …`
+    означают, что заголовок собран не так. Само значение не печатаем.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    head = text.split(" ", 1)[0]
+    # `IGT:2:...` без слова Bearer: схема — это `IGT:2`, а не весь токен.
+    if " " not in text and head.count(":") >= 2:
+        parts = head.split(":", 2)
+        return f"{parts[0]}:{parts[1]}"
+    return head or text.split(":", 1)[0]
+
+
 def request_line(method: str, url: str, headers=None,
                  proxy: str = "", status: int = 0) -> str:
     """
@@ -178,21 +197,25 @@ def request_line(method: str, url: str, headers=None,
     Зачем: при `403 login_required` в логе задания не было ни одного из
     полей, по которым видно, ЧЕМ именно POST отличается от проходящего GET —
     наличием Bearer, типом тела и веб-кукой sessionid. Теперь в строке:
-    `req_auth`, `req_content_type`, `req_has_cookie`, `X-Mid`,
-    `X-IG-WWW-Claim`, `Accept-Language`.
+    `req_auth`/`has_auth`/`auth_scheme`, `req_content_type`,
+    `req_has_cookie`, `X-Mid`, `X-IG-WWW-Claim`, `Accept-Language`.
 
-    Секреты не печатаются: Bearer и Cookie только признаком наличия.
+    Секреты не печатаются: Bearer и Cookie только признаком наличия и
+    схемой (`Bearer`), сам токен не выводится.
     """
     method = str(method or "").upper()
     path = str(url or "").split("?")[0]
     auth = _header_value(headers, "Authorization")
     cookie = _header_value(headers, "Cookie")
+    scheme = auth_scheme(auth)
     out = [f"ИСХОДЯЩИЙ {method} {path}"]
     if proxy:
         out.append(f"прокси {_clean_proxy(proxy)}")
     if status:
         out.append(f"HTTP {status}")
     out.append(f"req_auth={bool(auth)}")
+    out.append(f"has_auth={bool(auth)}")
+    out.append(f"auth_scheme={scheme or '—'}")
     out.append("req_content_type="
                + (_header_value(headers, "Content-Type") or "—"))
     out.append(f"req_has_cookie={bool(cookie)}")

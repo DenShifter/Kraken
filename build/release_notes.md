@@ -1,3 +1,20 @@
+## v2.1.7 — нативная загрузка Reels из трёх запросов и гарантированный Authorization
+
+Подробный HTTP-лог v2.1.6 показал четыре точные причины `HTTP 403 login_required` на всех POST. Все четыре закрыты.
+
+- **JSON-инициализации загрузки больше нет.** В логе уходило `POST https://i.instagram.com/rupload_igvideo/{id}` с `content-type=application/json`, `x-entity-type=application/json`, `x-entity-length=949` и ПУСТЫМ `x-instagram-rupload-params`. В API Instagram такой инициализации не существует — адрес принимает только бинарные байты медиа. Метод `init_upload_settings` удалён, вызов из движка убран.
+- **Загрузка Reels — строго три нативных шага** (`kraken/ios_upload.py`): обложка `POST /rupload_igphoto/{upload_id}_0_{rand}` (сырые байты JPEG, `X-Entity-Type: image/jpeg`, `media_type: 2`), ролик `GET` + `POST /rupload_igvideo/{upload_id}` (сырые байты `.mp4`, `X-Entity-Type: video/mp4`, `upload_media_duration_ms`, `xsharing_user_ids`, `extract_audio_chunk`), публикация `POST /api/v1/media/configure_to_clips/?video=1` (`upload_id`, `caption`, `_uid`, `_uuid`, `device_id`, `source_type="4"`).
+- **`Authorization: Bearer IGT:2:…` гарантированно на каждом POST.** Бинарные загрузки собирают заголовки через общий `_rupload_headers()` — тот же набор, что и у клиента, плюс поля конкретного шага. Забыть токен на одном из шагов теперь нельзя.
+- **В HTTP-логе видно авторизацию:** `has_auth=True/False`, `auth_scheme=Bearer` (сам токен не печатается), плюс прежние `req_auth`, `req_content_type`, `req_has_cookie`, `X-Mid`, `X-IG-WWW-Claim`, `Accept-Language`.
+- **Устройство читается из блока `device` дампа** (с фолбэком на верхний уровень): `device_id`, `family_device_id`, `guid`, `phone_id`, `fb_anon_id`, `pigeon_session`, `waterfall_id`, `machine_id`, `cloud_trust`. Приоритет дампа над токеном. `X-IG-Device-ID`, `X-IG-Family-Device-ID`, `X-Pigeon-Session-Id` больше не уходят пустыми, а `_uuid`/`device_id` в теле POST совпадают с дампом. Пустой `guid` больше не подменяется случайным значением.
+- **User-Agent собран из `ua_profile` дампа** (`ua_version`, `device_model`, `ios_ver`, `scale`, `resolution`) и `app.build_number`, локаль — по стране прокси. Шаблон `iPhone15,4; iOS 17_4_1` больше не подставляется вместо родного телефона.
+- **`Accept-Encoding: gzip, deflate, br`** — как у нативного iPhone-клиента (распаковка br уже есть в `decode_body`).
+- **Тест `tests/test_v217.py`** — 102 проверки на моке HTTP-транспорта: `set_biography`, `rupload_igphoto`, `rupload_igvideo`, `media/configure_to_clips` реально уходят с непустым `Authorization: Bearer IGT:2:…`, непустыми `X-IG-Device-ID`/`X-IG-Family-Device-ID`, UA из `ua_profile` и бинарным `video/mp4` без JSON-инициализации.
+
+### Установка
+- **`KRAKEN-Setup-2.1.7.exe`** — выбор папки, ярлыки, удаление через «Установку и удаление программ».
+- **`KRAKEN-2.1.7-win64.zip`** — портативный вариант: распаковать и запустить `KRAKEN.exe`.
+
 ## v2.1.6 — нативная загрузка видео, заголовки сессии и честный прогрев
 
 - **Загрузка видео переведена на нативный `rupload_igvideo`.** `POST /upload_settings/{id}` отдавал `HTTP 403 {"message":"login_required"}` — это веб-ручка, она не принимает IGT:2-сессию. Теперь и настройки загрузки, и pre-flight `GET`, и чанковый `POST` идут на `https://i.instagram.com/rupload_igvideo/{id}` с `Authorization: Bearer IGT:2:`, `X-Instagram-Rupload-Params`, `Offset`, `X-Entity-Length`, `X-Entity-Name`, `X-Entity-Type` и iOS `User-Agent` из профиля сессии.

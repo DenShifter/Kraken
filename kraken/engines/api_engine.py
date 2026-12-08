@@ -1584,22 +1584,41 @@ class ApiEngine(BaseEngine):
                 self.step(f"загружаю видео в Instagram · попытка "
                           f"{attempt}/{self.max_retries}", "upload")
 
+                from .. import ios_upload
                 from .. import media as _media
                 probe = _media.probe(video)
                 upload_id = str(int(time.time() * 1000))
-                entity_name = f"{upload_id}.mp4"
                 meta = {"width": probe.width, "height": probe.height,
                         "duration_sec": probe.duration,
                         "duration_ms": int(probe.duration * 1000),
                         "size": video.stat().st_size,
                         "fps": getattr(probe, "fps", 0) or 0}
                 raw = video.read_bytes()
-                self.cl.init_upload_settings(upload_id, meta, self.cl.user_id)
-                uploaded = self.cl.upload_video(
-                    entity_name, raw, upload_id,
-                    self.cl.uuids.get("waterfall_id", upload_id), meta)
-                result_body = self.cl.configure_clips(
-                    upload_id, caption, meta, self.cl.uuids)
+                # Нативная iOS-цепочка Reels: обложка → видео → публикация.
+                # JSON-инициализации загрузки в API Instagram нет: живой лог
+                # v2.1.6 показал `POST /rupload_igvideo/{id}` с
+                # `content-type=application/json` и пустым
+                # `x-instagram-rupload-params` → 403 login_required.
+                cover_path = Path(thumb) if thumb else None
+                cover_raw = b""
+                if cover_path is not None and cover_path.exists():
+                    cover_raw = cover_path.read_bytes()
+                if not cover_raw:
+                    raise EngineError(
+                        "не смог прочитать обложку ролика — залив отменён",
+                        ErrorKind.MEDIA, False,
+                        short="нет обложки для залива")
+                try:
+                    tw = (float(self.settings.get("ios_transcode_wait_min",
+                                                  3.0)),
+                          float(self.settings.get("ios_transcode_wait_max",
+                                                  6.0)))
+                except (TypeError, ValueError):
+                    tw = ios_upload.TRANSCODE_WAIT
+                result_body = ios_upload.upload_reel(
+                    self.cl, upload_id=upload_id, video_bytes=raw,
+                    cover_bytes=cover_raw, caption=caption, video_meta=meta,
+                    transcode_wait=tw)
                 pk = self._media_pk(result_body) or str(
                     result_body.get("media_id") or upload_id)
                 code = str(result_body.get("code") or pk)

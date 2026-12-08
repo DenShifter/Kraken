@@ -44,7 +44,11 @@ head("ПУНКТ 1. НОЛЬ ANDROID И НОЛЬ REQUESTS В СЕТЕВОМ ДВ
 
 ANDROID_TOKENS = ("X-IG-Android-ID", "X-IG-Capabilities",
                   "X-FB-HTTP-Engine", "retry_context",
-                  "xsharing_user_ids", "X-IG-Connection-Type")
+                  "X-IG-Connection-Type")
+# `xsharing_user_ids` сюда БОЛЬШЕ НЕ ВХОДИТ: это поле Reels-загрузки, оно
+# легально в `X-Instagram-Rupload-Params` нативного iOS (v2.1.7). Для
+# аватарки его по-прежнему быть не должно — это проверяет
+# tests/test_ios_avatar.py («в Rupload-Params НЕТ xsharing_user_ids»).
 
 # ── Как считать правильно ──
 # Токен может встречаться в КОДЕ ДВУМЯ способами, и это разные вещи:

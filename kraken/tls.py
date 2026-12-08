@@ -228,11 +228,12 @@ DEFAULT_HTTP_VERSION = 2
 # Что просим у Instagram по сжатию.
 #
 # legacy client зовёт requests с "zstd, deflate, gzip, br", Instagram честно
-# отвечает zstd/br — и распаковывать должен уже curl, а он у нас отключён
-# (HTTP_CONTENT_DECODING=0). Просим ровно то, что умеем разобрать своим
-# кодом: gzip и deflate. Это и есть штатный Safari-заголовок на iPhone в
-# том же порядке — отпечаток не страдает.
-DEFAULT_ACCEPT_ENCODING = "gzip, deflate"
+# отвечает zstd/br. Мы просим ровно то, что умеем разобрать своим кодом
+# (decode_body: gzip/deflate/br/zstd через пакеты brotli и zstandard) и что
+# шлёт нативный iPhone-клиент: `gzip, deflate, br`. zstd НЕ просим — его в
+# заголовке Safari нет, а лишний кодек в Accept-Encoding уже читался как
+# отпечаток не-телефона.
+DEFAULT_ACCEPT_ENCODING = "gzip, deflate, br"
 DEFAULT_IOS_USER_AGENT = (
     "Instagram 457.0.0.34.70 (iPhone15,4; iOS 17_4_1; en_US; en; "
     "scale=3.00; 1179x2556; 394815438) AppleWebKit/420+"
@@ -1248,8 +1249,11 @@ class NativeIosClient:
             "Accept-Language": loc_headers["Accept-Language"],
             "Accept-Encoding": DEFAULT_ACCEPT_ENCODING, "User-Agent": ua,
             "X-IG-App-ID": str(s.get("app_id") or u.get("app_id") or self.APP_ID),
-            "X-IG-Device-ID": u.get("device_id", ""),
-            "X-IG-Family-Device-ID": u.get("family_device_id", ""),
+            # `guid` в дампе — это и есть device_id в терминах Instagram;
+            # без фолбэка заголовок уходил ПУСТЫМ, и POST получал 403.
+            "X-IG-Device-ID": (u.get("device_id") or u.get("guid") or ""),
+            "X-IG-Family-Device-ID": (u.get("family_device_id")
+                                      or u.get("family_device") or ""),
             "X-IG-App-Locale": loc_headers["X-IG-App-Locale"],
             "X-IG-Device-Locale": loc_headers["X-IG-Device-Locale"],
             "X-IG-Mapped-Locale": loc_headers["X-IG-Mapped-Locale"],
@@ -1263,7 +1267,12 @@ class NativeIosClient:
             "X-MID": s.get("mid") or s.get("x-mid") or "",
             "X-Bloks-Is-Layout-RTL": "false", "X-Bloks-Is-Panorama-Enabled": "true",
             "X-FB-Client-IP": "True", "X-FB-Server-Cluster": "True",
-            "X-Pigeon-Session-Id": u.get("pigeon_session_id", str(uuid.uuid4())),
+            # В дампе ключ называется `pigeon_session`, а не
+            # `pigeon_session_id`: без фолбэка в заголовок уходил новый
+            # случайный id — сервер видел «другое устройство».
+            "X-Pigeon-Session-Id": (u.get("pigeon_session")
+                                    or u.get("pigeon_session_id")
+                                    or str(uuid.uuid4())),
             "X-Tigon-Is-Retry": "False", "X-Zero-Balance": "INIT",
             "X-Zero-Eh": "", "X-Zero-State": "unknown",
             "Zero-HTTP-Network-Interface": "wifi", "Priority": "u=3",
@@ -1590,103 +1599,118 @@ class NativeIosClient:
         return self.request("POST", path, data=body,
                             headers=req_headers).json()
 
-    def init_upload_settings(self, upload_uuid, video_meta, user_id):
-        m = dict(video_meta or {})
-        ms = int(m.get("duration_ms") or round(float(m.get("duration_sec") or 0) * 1000))
-        body = {"composer_session_id": upload_uuid,
-                "upload_setting_properties": {
-                    "upload_settings_version": "v0.1", "codec": {},
-                    "context": {"source_attribution": None,
-                                "enable_video_dimension_upscale": False,
-                                "source_type": "clips", "quality": "",
-                                "target_id": int(user_id)},
-                    "video": {"video_height": int(m.get("height") or 0),
-                              "video_gop_size_sec": 0, "video_rotation_angle": 0,
-                              "video_width": int(m.get("width") or 0),
-                              "source_video_codec": None,
-                              "video_partial_frame_size_bytes": 0,
-                              "asset_id": str(m.get("asset_id") or uuid.uuid4().hex[:12]),
-                              "video_key_frame_size_bytes": 0,
-                              "target_duration": float(m.get("duration_sec") or ms / 1000),
-                              "video_original_file_size": int(m.get("size") or 0),
-                              "video_duration_milliseconds": ms,
-                              "audio_bit_rate_bps": -1, "video_bit_rate_bps": 0,
-                              "audio_codec_type": None, "video_fps": float(m.get("fps") or 0)},
-                    "creative_tools": {"transmuxing_eligible": False,
-                                       "transcoding_required": True},
-                    "network": {"download_latency_connection_quality": "ig_dummy",
-                                "network_connection_name": "ig_dummy",
-                                "download_bandwidth_connection_quality": "ig_dummy"}},
-                "preview_spec": {"spec_version": 1, "video_dur_ms": ms,
-                                 "audio_dur_ms": ms}}
-        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
-        # НАТИВНЫЙ АДРЕС. `POST /upload_settings/{id}` отдавал
-        # `HTTP 403 {"message":"login_required"}` — веб-ручка не принимает
-        # IGT:2-сессию. Приложение iPhone шлёт эти настройки на
-        # `/rupload_igvideo/{upload_id}`, и только там они принимаются.
-        params = {"upload_id": str(upload_uuid), "session_id": str(upload_uuid),
-                  "media_type": "2", "is_clips_video": "1", "share_type": "reels"}
-        return self.request("POST", f"/rupload_igvideo/{upload_uuid}", data=raw,
-                            headers={"Content-Type": "application/json",
-                                     "Offset": "0",
-                                     "X-Entity-Name": str(upload_uuid),
-                                     "X-Entity-Type": "application/json",
-                                     "X-Entity-Length": str(len(raw)),
-                                     "Content-Length": str(len(raw)),
-                                     "X-Instagram-Rupload-Params":
-                                         json.dumps(params, separators=(",", ":")),
-                                     "X_FB_VIDEO_WATERFALL_ID": f"{upload_uuid}_settings"}).json()
+    # ── НАТИВНАЯ ЗАГРУЗКА REELS: ТРИ ЗАПРОСА, БЕЗ JSON-ИНИЦИАЛИЗАЦИИ ──
+    # JSON-настроек загрузки (`POST /upload_settings/{id}` и его перенос на
+    # `/rupload_igvideo/{id}` с `content-type=application/json`) в API
+    # Instagram НЕТ: этот адрес принимает только бинарные байты медиа.
+    # Живой HTTP-лог v2.1.6 это подтвердил дословно: `content-type=application/json`,
+    # `x-entity-type=application/json`, `x-entity-length=949` и ПУСТОЙ
+    # `x-instagram-rupload-params` → HTTP 403 login_required на каждом POST.
+    # Приложение iPhone делает ровно три запроса:
+    #   1. POST /rupload_igphoto/{upload_id}_0_{rand}       — обложка (JPEG);
+    #   2. GET + POST /rupload_igvideo/{upload_id}          — ролик (MP4);
+    #   3. POST /api/v1/media/configure_to_clips/?video=1  — публикация.
 
-    def upload_video(self, entity_name, video_bytes, upload_id, waterfall_id, video_meta):
+    def _rupload_headers(self, extra: dict | None = None) -> dict:
+        """
+        Заголовки бинарной загрузки: авторизация и состояние — гарантированы.
+
+        Без этого собирать `Authorization` в каждом шаге вручную — значит
+        забыть его на одном из них (и получить 403 именно там). Здесь мы
+        берём ТЕ ЖЕ заголовки, что уже стоят в клиенте, и докладываем
+        только поля конкретного шага.
+        """
+        headers: dict[str, str] = {}
+        for src, dest in (("Authorization", "Authorization"),
+                          ("User-Agent", "User-Agent"),
+                          ("X-IG-App-ID", "X-IG-App-ID"),
+                          ("X-IG-Device-ID", "X-IG-Device-ID"),
+                          ("X-IG-Family-Device-ID", "X-IG-Family-Device-ID"),
+                          ("X-IG-WWW-Claim", "X-IG-WWW-Claim"),
+                          ("X-MID", "X-MID"),
+                          ("ig-u-rur", "ig-u-rur")):
+            value = str(self.headers.get(src) or "").strip()
+            if value:
+                headers[dest] = value
+        headers.update(extra or {})
+        return headers
+
+    def upload_photo(self, entity_name, image_bytes, upload_id, video_meta=None):
+        """
+        Шаг 1 — обложка Reels: `POST /rupload_igphoto/{upload_id}_0_{rand}`.
+
+        Сырые байты JPEG. `X-Instagram-Rupload-Params` — строго набор Reels:
+        `media_type: 2` (видео), `upload_id`, размеры кадра. `media_type: 1`
+        (фото) здесь неправильный: обложка принадлежит видео-ролику.
+        """
         m = dict(video_meta or {})
-        params = {"provenance_metadata": '{"origin":["EXTERNAL"]}',
-                  "upload_media_height": str(m.get("height") or 0), "share_type": "reels",
-                  "debug_segment_id": "0", "extract_cover_frame": "1",
-                  "upload_engine_config_enum": "0", "upload_media_width": str(m.get("width") or 0),
-                  "stella_data": "{}", "is_clips_video": "1", "is_optimistic_upload": "true",
-                  "upload_media_duration_ms": str(m.get("duration_ms") or 0),
-                  "content_tags": "use_default_cover", "upload_id": str(upload_id),
-                  "session_id": str(upload_id), "media_type": "2"}
+        params = {"media_type": "2",
+                  "upload_id": str(upload_id),
+                  "upload_media_height": str(m.get("height") or 0),
+                  "upload_media_width": str(m.get("width") or 0)}
+        headers = self._rupload_headers({
+            "Content-Type": "application/octet-stream",
+            "Offset": "0",
+            "X-Entity-Type": "image/jpeg",
+            "X-Entity-Length": str(len(image_bytes)),
+            "X-Entity-Name": str(entity_name),
+            "Content-Length": str(len(image_bytes)),
+            "X_FB_PHOTO_WATERFALL_ID": str(uuid.uuid4()),
+            "X-Instagram-Rupload-Params":
+                json.dumps(params, separators=(",", ":")),
+        })
+        return self.request("POST", f"/rupload_igphoto/{entity_name}",
+                            data=image_bytes, headers=headers).json()
+
+    def upload_video(self, entity_name, video_bytes, upload_id, waterfall_id,
+                     video_meta):
+        """
+        Шаг 2 — сам ролик: `GET` (pre-flight, offset) + `POST /rupload_igvideo/{upload_id}`.
+
+        Тело — сырые байты `.mp4`, никаких JSON. `X-Instagram-Rupload-Params`
+        несёт `media_type: 2`, `upload_media_duration_ms`, `xsharing_user_ids`
+        и `extract_audio_chunk` — без них сервер отвечает login_required.
+        """
+        m = dict(video_meta or {})
+        ms = int(m.get("duration_ms")
+                 or round(float(m.get("duration_sec") or 0) * 1000))
+        params = {"media_type": "2",
+                  "upload_id": str(upload_id),
+                  "upload_media_height": str(m.get("height") or 0),
+                  "upload_media_width": str(m.get("width") or 0),
+                  "upload_media_duration_ms": str(ms),
+                  "xsharing_user_ids": "[]",
+                  "extract_audio_chunk": "0"}
         rupload_params = json.dumps(params, separators=(",", ":"))
-        url = f"/rupload_igvideo/{entity_name}"
-        # pre-flight GET и чанковый POST — один и тот же нативный адрес и
-        # один и тот же набор заголовков. Раньше GET уходил без
-        # X-Instagram-Rupload-Params/Offset/X-Entity-*, и сервер видел
-        # «другой» запрос: 403 login_required на ровном месте.
-        pre_headers = {
+        url = f"/rupload_igvideo/{upload_id}"
+        pre_headers = self._rupload_headers({
             "X-Entity-Type": "video/mp4",
-            "X-Entity-Name": entity_name,
+            "X-Entity-Name": str(entity_name),
             "X-Entity-Length": str(len(video_bytes)),
             "Offset": "0",
-            "Segment-Start-Offset": "0", "Segment-Type": "3",
-            "X_FB_VIDEO_WATERFALL_ID": waterfall_id,
+            "Segment-Start-Offset": "0",
+            "Segment-Type": "3",
+            "X_FB_VIDEO_WATERFALL_ID": str(waterfall_id or upload_id),
             "X-Instagram-Rupload-Params": rupload_params,
-        }
+        })
+        # pre-flight GET: сервер возвращает смещение, с которого продолжать.
+        # Адрес и набор заголовков — те же, что у POST, иначе сервер видит
+        # «другой» запрос.
         self.request("GET", url, headers=dict(pre_headers))
-        post_headers = {
-            "Content-Type": "application/octet-stream",
-            "Content-Length": str(len(video_bytes)),
-            **pre_headers,
-        }
+        post_headers = dict(pre_headers)
+        post_headers["Content-Type"] = "application/octet-stream"
+        post_headers["Content-Length"] = str(len(video_bytes))
         return self.request("POST", url, data=video_bytes,
                             headers=post_headers).json()
-
-    def upload_photo(self, entity_name, image_bytes, upload_id):
-        return self.request("POST", f"/rupload_igphoto/{entity_name}", data=image_bytes,
-            headers={"Content-Type": "application/octet-stream", "X-Entity-Type": "image/jpeg",
-                     "Offset": "0", "X-Entity-Name": entity_name,
-                     "X-Entity-Length": str(len(image_bytes)), "Content-Length": str(len(image_bytes)),
-                     "X_FB_PHOTO_WATERFALL_ID": str(uuid.uuid4()),
-                     "X-Instagram-Rupload-Params": json.dumps({"media_type": "1",
-                         "upload_id": str(upload_id), "image_compression":
-                         '{"lib_name":"moz","lib_version":"3.1.m","quality":"80"}'}, separators=(",", ":"))}).json()
 
     def configure_clips(self, upload_id, caption, video_meta, session_uuids=None):
         m = dict(video_meta or {})
         u = dict(session_uuids or self.uuids)
         ms = int(m.get("duration_ms") or 0)
         payload = {"_uid": str(self.user_id or u.get("ds_user_id") or ""),
-                   "_uuid": u.get("device_id", ""), "device_id": u.get("phone_id", ""),
+                   "_uuid": str(u.get("device_id") or u.get("guid") or ""),
+                   "device_id": str(u.get("phone_id") or u.get("device_id")
+                                    or u.get("guid") or ""),
                    "filter_type": "0", "timezone_offset": str(self.state.get("timezone_offset", 0)),
                    "location": "{}", "source_type": "4", "caption": caption or "",
                    "usertags": '{"in":[]}', "clips_share_preview_to_feed": "1",

@@ -69,7 +69,12 @@ def one_mode(mode):
 
 
 def t_accept_encoding():
-    """Клиент просит zstd/br — адаптер обязан попросить gzip, deflate."""
+    """
+    Клиент просит zstd/br — адаптер приводит к набору iPhone.
+
+    v2.1.7: нативный iOS-клиент просит `gzip, deflate, br` (zstd не просим:
+    его в заголовке Safari нет). Распаковка br есть в decode_body.
+    """
     s, _ = make_session()
     r = s.get(f"{BASE}/auto",
               headers={"Accept-Encoding": "zstd, deflate, gzip, br"}, timeout=15)
@@ -77,7 +82,7 @@ def t_accept_encoding():
     # сервер в режиме /auto не эхо; проверяем через отдельный эхо-эндпоинт
     r2 = s.get(ECHO + "/", timeout=15)
     sent = r2.json().get("accept_encoding")
-    assert sent == "gzip, deflate", f"ушло {sent!r}"
+    assert sent == "gzip, deflate, br", f"ушло {sent!r}"
     return f"в сеть уходит {sent!r} (запрошено 'zstd, deflate, gzip, br')"
 
 
@@ -217,7 +222,7 @@ check("gzip  -> response.json()", one_mode("gzip"))
 check("br    -> response.json()", one_mode("br"))
 check("zstd  -> response.json()", one_mode("zstd"))
 check("без сжатия (контроль)", one_mode("none"))
-check("Accept-Encoding: gzip, deflate", t_accept_encoding)
+check("Accept-Encoding: gzip, deflate, br", t_accept_encoding)
 check("через приватную сессию движка", t_engine_path)
 check("Status 200 + JSONDecodeError != куки", t_parse_error_not_cookies)
 check("понятная ошибка без пакета", t_missing_package_message)

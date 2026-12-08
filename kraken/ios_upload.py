@@ -30,6 +30,7 @@ import json
 import logging
 import random
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -407,6 +408,47 @@ def _apply_uuids(cl, uuids: dict) -> None:
             pass
 
 
+def _apply_device_headers(cl, uuids: dict) -> None:
+    """
+    Родные id устройства — в заголовки клиента и в его HTTP-сессии.
+
+    Заголовки состояния (`X-IG-Device-ID`, `X-IG-Family-Device-ID`,
+    `X-Pigeon-Session-Id`) обязаны совпадать с uuids из дампа: сервер
+    сверяет их с `_uuid`/`device_id` в теле POST. Пустое значение — это
+    «новое устройство», и Instagram отвечает login_required.
+    """
+    if not uuids:
+        return
+    device_id = str(uuids.get("device_id") or uuids.get("guid") or "").strip()
+    family = str(uuids.get("family_device_id")
+                 or uuids.get("family_device") or "").strip()
+    pigeon = str(uuids.get("pigeon_session")
+                 or uuids.get("pigeon_session_id") or "").strip()
+    values = {}
+    if device_id:
+        values["X-IG-Device-ID"] = device_id
+    if family:
+        values["X-IG-Family-Device-ID"] = family
+    if pigeon:
+        values["X-Pigeon-Session-Id"] = pigeon
+    if not values:
+        return
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        try:
+            own.update(values)
+        except Exception:  # noqa: BLE001
+            pass
+    for sess_name in ("private", "public", "graphql"):
+        node = getattr(getattr(cl, sess_name, None), "headers", None)
+        if node is None:
+            continue
+        try:
+            node.update(values)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _apply_device_settings(cl, settings: dict) -> None:
     if not settings:
         return
@@ -508,9 +550,20 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
     stored = device_from_stored(account)
     tok_dev = ios.device_from_token(token)
 
+    # Приоритет — ДАМП СЕССИИ, потом токен. Блок `device` дампа это родное
+    # железо владельца сессии; токен IGT:2 содержит только то, что попало в
+    # его payload, и его device_id легко оказывается сгенерированным. Живой лог
+    # v2.1.6: `x-ig-device-id=` уходил пустым, а `_uuid` в теле не совпадал
+    # с дампом — 403 login_required.
+    _UUID_FIELDS = ("guid", "family_device_id", "phone_id", "device_id",
+                    "uuid", "advertising_id", "pigeon_session", "fb_anon_id",
+                    "waterfall_id", "reg_flow_id", "aac_jid", "machine_id",
+                    "cloud_trust", "ds_user_id")
     uuids: dict[str, str] = {}
-    for source in (ios.uuids_from_token(token),
-                   ios.device_from_dump(dump) if dump else {}):
+    stored_uuids = {k: stored[k] for k in _UUID_FIELDS if stored.get(k)}
+    for source in (ios.device_from_dump(dump) if dump else {},
+                   stored_uuids,
+                   ios.uuids_from_token(token)):
         for key, value in (source or {}).items():
             if value and not uuids.get(key):
                 uuids[key] = str(value)
@@ -608,6 +661,38 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
         log.debug("iOS: X-Bloks-Version-Id не выставлен: %s", exc)
     try:
         cl._kraken_ios_uuids = dict(uuids)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # ── ЗАГОЛОВКИ УСТРОЙСТВА — ПОСЛЕ ПРИМЕНЕНИЯ UUID ──────────────────
+    # `_build_headers()` отработал в __init__ клиента ДО того, как дамп
+    # был прочитан, поэтому X-IG-Device-ID / X-IG-Family-Device-ID /
+    # X-Pigeon-Session-Id остались пустыми. Живой HTTP-лог v2.1.6 это
+    # показал дословно: `x-ig-device-id=` и `x-ig-family-device-id=` ушли
+    # пустыми — и POST получил 403 login_required при живом current_user.
+    rebuild = getattr(cl, "_build_headers", None)
+    if callable(rebuild):
+        try:
+            rebuild()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("iOS: пересборка заголовков не удалась: %s", exc)
+    else:
+        _apply_device_headers(cl, uuids)
+    # `_build_headers` пересчитывает UA/локаль/app_id из state — возвращаем
+    # те значения, которые вычислены здесь (они главнее).
+    _apply_user_agent(cl, ua)
+    _apply_locale_headers(cl, loc_headers)
+    _set_app_id(cl, aid)
+    _apply_device_headers(cl, uuids)
+    try:
+        for sess_name in ("private", "public", "graphql"):
+            node = getattr(getattr(cl, sess_name, None), "headers", None)
+            if node is None:
+                continue
+            node["Accept-Encoding"] = "gzip, deflate, br"
+        own = getattr(cl, "headers", None)
+        if isinstance(own, dict):
+            own["Accept-Encoding"] = "gzip, deflate, br"
     except Exception:  # noqa: BLE001
         pass
 
@@ -956,3 +1041,85 @@ def assert_payload(payload: dict, token: str = "") -> dict:
             problems.append(f"{body_key} не совпал с сессией")
     return {"ok": not problems, "problems": problems, "uuids_match": uuids_match}
 
+
+# ═══════════════════════════════════════════════════════════════════
+#  Нативная iOS-цепочка загрузки Reels: обложка → видео → публикация
+# ═══════════════════════════════════════════════════════════════════
+#
+# Живой HTTP-лог v2.1.6 показал, откуда брался `403 login_required` на
+# ВСЕХ POST: перед заливом уходил JSON-запрос на `/rupload_igvideo/{id}`
+# с `content-type=application/json`, `x-entity-type=application/json` и
+# ПУСТЫМ `x-instagram-rupload-params`. В API Instagram такой
+# инициализации нет — адрес принимает только бинарные байты медиа.
+# Приложение iPhone делает ровно три запроса:
+#   1. POST /rupload_igphoto/{upload_id}_0_{rand}       — обложка (JPEG);
+#   2. GET + POST /rupload_igvideo/{upload_id}          — ролик (MP4);
+#   3. POST /api/v1/media/configure_to_clips/?video=1  — публикация.
+
+
+def cover_entity_name(upload_id: str, rand: str = "") -> str:
+    """
+    Имя сущности обложки: `{upload_id}_0_{rand}`.
+
+    Префикс `upload_id` обязателен — по нему сервер связывает обложку с
+    роликом; суффикс `_0_` — индекс сегмента, дальше случайный хвост.
+    """
+    tail = str(rand or "").strip() or uuid.uuid4().hex[:13]
+    return f"{upload_id}_0_{tail}"
+
+
+def upload_cover(cl, upload_id: str, image_bytes: bytes,
+                 video_meta: dict | None = None) -> dict:
+    """Шаг 1 — обложка Reels: `POST /rupload_igphoto/{upload_id}_0_{rand}`."""
+    name = cover_entity_name(upload_id)
+    return cl.upload_photo(name, image_bytes, upload_id, video_meta)
+
+
+def upload_video_native(cl, upload_id: str, video_bytes: bytes,
+                        video_meta: dict,
+                        waterfall_id: str = "") -> dict:
+    """
+    Шаг 2 — сам ролик: pre-flight `GET` + `POST /rupload_igvideo/{upload_id}`.
+
+    Тело — сырые байты `.mp4`, `Content-Type: application/octet-stream`,
+    `X-Entity-Type: video/mp4`. JSON-инициализации здесь нет и быть не
+    может: её появление и давало 403 login_required.
+    """
+    entity = f"{upload_id}.mp4"
+    wf = str(waterfall_id or "").strip()
+    if not wf:
+        wf = str((getattr(cl, "uuids", {}) or {}).get("waterfall_id")
+                 or upload_id)
+    return cl.upload_video(entity, video_bytes, upload_id, wf, video_meta)
+
+
+def publish_reel(cl, upload_id: str, caption: str, video_meta: dict,
+                 session_uuids: dict | None = None) -> dict:
+    """Шаг 3 — публикация: `POST /api/v1/media/configure_to_clips/?video=1`."""
+    u = session_uuids
+    if u is None:
+        u = dict(getattr(cl, "uuids", {}) or {})
+    return cl.configure_clips(upload_id, caption, video_meta, u)
+
+
+def upload_reel(cl, *, upload_id: str, video_bytes: bytes,
+                cover_bytes: bytes, caption: str, video_meta: dict,
+                transcode_wait=TRANSCODE_WAIT) -> dict:
+    """
+    Полная нативная цепочка Reels из трёх запросов.
+
+    Возвращает тело ответа `configure_to_clips` (в нём `media_id`/`code`
+    опубликованного ролика). Между выгрузкой видео и публикацией — пауза
+    транскодинга: приложение приходит к configure через 3–6 с, иначе
+    сервер отвечает «видео ещё не готово».
+    """
+    upload_cover(cl, upload_id, cover_bytes, video_meta)
+    upload_video_native(cl, upload_id, video_bytes, video_meta)
+    try:
+        low = float(transcode_wait[0])
+        high = float(transcode_wait[1])
+    except (TypeError, ValueError, IndexError):
+        low, high = TRANSCODE_WAIT
+    if high > 0:
+        time.sleep(random.uniform(low, high))
+    return publish_reel(cl, upload_id, caption, video_meta)

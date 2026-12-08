@@ -318,7 +318,7 @@ def main():
     # ═══════════════════════════════════════════════════════════════
     # Версия не зашивается: набор должен жить и после бампа релиза.
     from kraken.version import __version__ as VER
-    chk(f"kraken/version.py = {VER}", VER == "2.1.6", VER)
+    chk(f"kraken/version.py = {VER}", VER == "2.1.7", VER)
     iss = (ROOT / "build" / "installer" / "KRAKEN.iss").read_text(
         encoding="utf-8")
     chk("KRAKEN.iss: MyAppVersion совпадает с версией",

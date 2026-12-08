@@ -133,85 +133,143 @@ def parse_signed(body):
 tmp = Path(tempfile.mkdtemp(prefix="kr_v216_"))
 
 # ═══════════════════════════════════════════════════════════════
-head("1. ЗАГРУЗКА ВИДЕО — НАТИВНЫЙ rupload_igvideo")
+head("1. ЗАГРУЗКА REELS — НАТИВНАЯ ЦЕПОЧКА ИЗ ТРЁХ ЗАПРОСОВ")
 # ═══════════════════════════════════════════════════════════════
 
 tls_src = (ROOT / "kraken" / "tls.py").read_text(encoding="utf-8")
+ios_src = (ROOT / "kraken" / "ios_upload.py").read_text(encoding="utf-8")
 chk("в коде нет адреса /upload_settings/",
     '"/upload_settings/' not in tls_src,
     "старый веб-адрес убран" if '"/upload_settings/' not in tls_src
     else "СТАРЫЙ АДРЕС ОСТАЛСЯ")
-chk("в коде проекта нет upload_settings как URL",
-    "upload_settings/" not in (ROOT / "kraken" / "ios_upload.py").read_text(
-        encoding="utf-8"))
+chk("JSON-инициализации загрузки больше НЕТ",
+    "init_upload_settings" not in tls_src
+    and "upload_setting_properties" not in tls_src,
+    "init_upload_settings удалён" if "init_upload_settings" not in tls_src
+    else "МЕТОД ОСТАЛСЯ")
+chk("нет JSON-тела на rupload_igvideo",
+    'X-Entity-Type": "application/json"' not in tls_src,
+    "JSON-тип сущности убран")
+chk("в ios_upload есть полная цепочка upload_reel",
+    "def upload_reel(" in ios_src and "def upload_cover(" in ios_src
+    and "def upload_video_native(" in ios_src,
+    "обложка → видео → публикация")
 
 cl = make_client(tmp, {"proxy_country": "DE"})
 cl.user_id = "5522113344"
-cl.uuids.update({"uuid": "UUID-1", "device_id": "DEV-1", "phone_id": "PH-1"})
+cl.uuids.update({"uuid": "UUID-1", "device_id": "DEV-1",
+                 "family_device_id": "FAM-1", "phone_id": "PH-1",
+                 "guid": "GUID-1", "pigeon_session": "PIGEON-1"})
+cl.state.update({"mid": "MID-DUMP", "www_claim": "hmac.DUMP",
+                 "rur": "RVA,1", "ds_user_id": "5522113344"})
+cl._build_headers()
+
+# ── ШАГ 1: обложка ────────────────────────────────────────────────
 rec = Recorder()
 cl.private.request = rec
-
-cl.init_upload_settings("1760000000000", META, cl.user_id)
-settings_calls = rec.find("/rupload_igvideo/1760000000000")
-chk("init_upload_settings ушёл на /rupload_igvideo/{id}",
-    len(settings_calls) == 1 and settings_calls[0]["method"] == "POST",
-    f"{len(settings_calls)} вызов(ов)")
-if settings_calls:
-    c = settings_calls[0]
-    chk("settings: это НЕ /upload_settings/",
-        "/upload_settings/" not in c["url"], c["url"])
-    chk("settings: Offset=0", hdr(c, "Offset") == "0", hdr(c, "Offset"))
-    chk("settings: X-Entity-Name=id",
-        hdr(c, "X-Entity-Name") == "1760000000000", hdr(c, "X-Entity-Name"))
-    chk("settings: X-Entity-Length заполнен",
-        hdr(c, "X-Entity-Length").isdigit(), hdr(c, "X-Entity-Length"))
-    chk("settings: X-Instagram-Rupload-Params заполнен",
-        bool(hdr(c, "X-Instagram-Rupload-Params")))
-    chk("settings: Authorization Bearer IGT:2",
+cover_bytes = b"\xff\xd8cover-jpeg-bytes\xff\xd9"
+cover_name = "1760000000000_0_ab12cd34ef567"
+cl.upload_photo(cover_name, cover_bytes, "1760000000000", META)
+cov = rec.find("/rupload_igphoto/")
+chk("обложка: ровно один POST на /rupload_igphoto/",
+    len(cov) == 1 and cov[0]["method"] == "POST",
+    f"{len(cov)} вызов(ов)")
+if cov:
+    c = cov[0]
+    chk("обложка: адрес /rupload_igphoto/{upload_id}_0_{rand}",
+        c["url"].endswith("/rupload_igphoto/" + cover_name), c["url"])
+    chk("обложка: X-Entity-Type image/jpeg",
+        hdr(c, "X-Entity-Type") == "image/jpeg", hdr(c, "X-Entity-Type"))
+    chk("обложка: тело — сырые байты JPEG",
+        c["kw"].get("data") == cover_bytes, str(type(c["kw"].get("data"))))
+    chk("обложка: Content-Type application/octet-stream",
+        hdr(c, "Content-Type") == "application/octet-stream",
+        hdr(c, "Content-Type"))
+    chk("обложка: Offset=0", hdr(c, "Offset") == "0", hdr(c, "Offset"))
+    chk("обложка: X-Entity-Length = размер тела",
+        hdr(c, "X-Entity-Length") == str(len(cover_bytes)),
+        hdr(c, "X-Entity-Length"))
+    params = json.loads(hdr(c, "X-Instagram-Rupload-Params") or "{}")
+    chk("обложка: в params media_type=2 (видео)",
+        params.get("media_type") == "2", str(params.get("media_type")))
+    chk("обложка: в params upload_id и размеры",
+        params.get("upload_id") == "1760000000000"
+        and params.get("upload_media_width") == "1080"
+        and params.get("upload_media_height") == "1920", str(params)[:80])
+    chk("обложка: Authorization Bearer IGT:2",
         hdr(c, "Authorization").startswith("Bearer IGT:2:"),
         hdr(c, "Authorization")[:18])
-    chk("settings: iOS User-Agent из профиля сессии",
-        hdr(c, "User-Agent").startswith("Instagram ")
-        and "iPhone" in hdr(c, "User-Agent"),
-        hdr(c, "User-Agent")[:44])
+    chk("обложка: X-IG-Device-ID из дампа",
+        hdr(c, "X-IG-Device-ID") == "DEV-1", hdr(c, "X-IG-Device-ID"))
+    chk("обложка: X-IG-Family-Device-ID из дампа",
+        hdr(c, "X-IG-Family-Device-ID") == "FAM-1",
+        hdr(c, "X-IG-Family-Device-ID"))
 
+# ── ШАГ 2: сам ролик ──────────────────────────────────────────────
 rec2 = Recorder()
 cl.private.request = rec2
 payload = b"\x00" * 4096
 cl.upload_video("1760000000000.mp4", payload, "1760000000000", "wf-1", META)
-up = rec2.find("/rupload_igvideo/1760000000000.mp4")
-chk("upload_video: ровно два вызова (GET + POST)", len(up) == 2,
+up = rec2.find("/rupload_igvideo/1760000000000")
+chk("видео: ровно два вызова (GET + POST)", len(up) == 2,
     f"{[c['method'] for c in up]}")
-chk("upload_video: оба на /rupload_igvideo/",
-    all("/rupload_igvideo/" in c["url"] for c in up))
+chk("видео: оба на /rupload_igvideo/{upload_id}",
+    all(c["url"].endswith("/rupload_igvideo/1760000000000") for c in up),
+    str([c["url"][-40:] for c in up]))
 methods = [c["method"] for c in up]
-chk("upload_video: порядок GET → POST",
-    methods == ["GET", "POST"], str(methods))
+chk("видео: порядок GET → POST", methods == ["GET", "POST"], str(methods))
 for c in up:
     tag = c["method"]
-    chk(f"{tag}: X-Entity-Type: video/mp4",
+    chk(f"{tag}: X-Entity-Type video/mp4",
         hdr(c, "X-Entity-Type") == "video/mp4", hdr(c, "X-Entity-Type"))
-    chk(f"{tag}: X-Instagram-Rupload-Params заполнен",
-        bool(hdr(c, "X-Instagram-Rupload-Params")))
-    chk(f"{tag}: Offset=0", hdr(c, "Offset") == "0", hdr(c, "Offset"))
+    chk(f"{tag}: X-Entity-Name = mp4-имя",
+        hdr(c, "X-Entity-Name") == "1760000000000.mp4", hdr(c, "X-Entity-Name"))
     chk(f"{tag}: X-Entity-Length = размер тела",
         hdr(c, "X-Entity-Length") == "4096", hdr(c, "X-Entity-Length"))
-    chk(f"{tag}: X-Entity-Name = имя сущности",
-        hdr(c, "X-Entity-Name") == "1760000000000.mp4", hdr(c, "X-Entity-Name"))
+    chk(f"{tag}: Offset=0", hdr(c, "Offset") == "0", hdr(c, "Offset"))
     chk(f"{tag}: Authorization Bearer IGT:2",
         hdr(c, "Authorization").startswith("Bearer IGT:2:"))
-    chk(f"{tag}: iOS User-Agent",
-        hdr(c, "User-Agent").startswith("Instagram ")
-        and "iPhone" in hdr(c, "User-Agent"))
+    chk(f"{tag}: X-IG-Device-ID из дампа",
+        hdr(c, "X-IG-Device-ID") == "DEV-1", hdr(c, "X-IG-Device-ID"))
+    p = json.loads(hdr(c, "X-Instagram-Rupload-Params") or "{}")
+    chk(f"{tag}: params media_type=2 + duration + xsharing_user_ids",
+        p.get("media_type") == "2"
+        and p.get("upload_media_duration_ms") == "12500"
+        and p.get("xsharing_user_ids") == "[]"
+        and p.get("extract_audio_chunk") == "0", str(p)[:90])
 post = next((c for c in up if c["method"] == "POST"), None)
 if post:
-    chk("POST: тело — байты ролика",
+    chk("POST: тело — байты ролика, НЕ JSON",
         post["kw"].get("data") == payload, str(type(post["kw"].get("data"))))
     chk("POST: Content-Type application/octet-stream",
         hdr(post, "Content-Type") == "application/octet-stream",
         hdr(post, "Content-Type"))
 
-# ═══════════════════════════════════════════════════════════════
+# ── полная цепочка через ios_upload ───────────────────────────────
+from kraken import ios_upload  # noqa: E402
+
+cl3 = make_client(tmp, {"proxy_country": "DE"})
+cl3.user_id = "5522113344"
+cl3.uuids.update({"uuid": "UUID-1", "device_id": "DEV-1",
+                  "family_device_id": "FAM-1", "phone_id": "PH-1"})
+cl3._build_headers()
+rec3 = Recorder()
+cl3.private.request = rec3
+res3 = ios_upload.upload_reel(
+    cl3, upload_id="1760000000001", video_bytes=payload,
+    cover_bytes=cover_bytes, caption="подпись", video_meta=META,
+    transcode_wait=(0, 0))
+chk("upload_reel: ответ configure возвращён",
+    isinstance(res3, dict), str(res3)[:60])
+urls3 = [c["url"] for c in rec3.calls]
+chk("upload_reel: обложка → видео(GET+POST) → configure",
+    any("rupload_igphoto/" in u for u in urls3)
+    and sum(1 for u in urls3 if "rupload_igvideo/" in u) == 2
+    and any("configure_to_clips" in u for u in urls3),
+    str([u.split("i.instagram.com")[-1][:34] for u in urls3]))
+chk("upload_reel: JSON-инициализации загрузки НЕТ",
+    not any("upload_settings" in u for u in urls3), str(urls3)[:90])
+
 head("2. ЗАГОЛОВКИ СОСТОЯНИИ ИЗ ОТВЕТА current_user")
 # ═══════════════════════════════════════════════════════════════
 

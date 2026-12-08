@@ -283,7 +283,12 @@ for token in ("HTTP 403", "set_biography", "Accept-Language=",
               "X-IG-Device-Locale=", "Authorization=", "IP прокси=",
               "login_required"):
     chk(f"диагностика содержит «{token}»", token in line)
-chk("диагностика не печатает Bearer", "Bearer" not in line and "IGT:2:" not in line)
+# v2.1.7: схема авторизации (`auth_scheme=Bearer`) в строке ДОПУСТИМА —
+# это не секрет. Запрещено само значение токена: `IGT:2:<…>`.
+chk("диагностика не печатает сам токен IGT:2:",
+    "IGT:2:" not in line, line[:120])
+chk("диагностика печатает схему auth_scheme=",
+    "auth_scheme=" in line, line[:160])
 
 # ═══════════════════════════════════════════════════════════════
 print()
