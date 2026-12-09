@@ -108,6 +108,58 @@ def ensure(raw: str, ios: bool = True) -> tuple[dict[str, str], bool]:
     return current, changed
 
 
+def derive(ds_user_id, ios: bool = True) -> dict[str, str]:
+    """
+    Детерминированный набор UUID по ds_user_id — без случайности.
+
+    Зачем: у старого аккаунта в базе мог остаться только `Bearer IGT:2:…`,
+    без блока `device`. Тогда `x-ig-device-id`/`x-ig-family-device-id`
+    уходили ПУСТЫМИ, и POST получал `403 login_required` при живом
+    current_user. Случайная генерация тут не годится: на следующем запуске
+    вышло бы «новое устройство». UUID5 от строки `kraken:device:<uid>`
+    даёт одно и то же значение всегда — и при этом не совпадает с чужим.
+    """
+    seed = str(ds_user_id or "").strip()
+    if not seed:
+        return {}
+    base = f"kraken:device:{seed}"
+    out: dict[str, str] = {}
+    for key in UUID_KEYS:
+        value = _uuid.uuid5(_uuid.NAMESPACE_URL, f"{base}:{key}")
+        if key == "waterfall_id":
+            out[key] = str(value.int % (10 ** 18))
+        else:
+            text = str(value)
+            out[key] = text.upper() if ios else text
+    return out
+
+
+def ensure_deterministic(raw: str, ds_user_id, ios: bool = True
+                         ) -> tuple[dict[str, str], bool]:
+    """
+    Как `ensure`, но недостающие UUID выводятся из ds_user_id, а не случайно.
+
+    Уже сохранённые значения не меняются: смена выданного Instagram
+    идентификатора — это «переезд на новое устройство».
+    """
+    current = load(raw)
+    derived = derive(ds_user_id, ios)
+    if not derived:
+        return ensure(raw, ios)
+    if not current:
+        return dict(derived), True
+    changed = False
+    for key in UUID_KEYS:
+        if not current.get(key) and derived.get(key):
+            current[key] = derived[key]
+            changed = True
+        elif current.get(key) and derived.get(key):
+            # «РОДНОЙ» не меняем, но тип приводим: в сессии поле может
+            # прийти числом, а UUID_KEYS — только строки.
+            current[key] = str(current[key])
+    return current, changed
+
+
 def is_android_id(value: str) -> bool:
     """Похоже ли значение на Android-идентификатор из legacy client."""
     return (value or "").lower().startswith("android-")

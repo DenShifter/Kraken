@@ -3166,6 +3166,7 @@ class Runner:
                 self.store.step(aid, f"очистка: удалено постов {deleted}",
                                 stage="clean", job_id=jid)
             except Exception as exc:  # noqa: BLE001
+                self._reraise_fatal(exc)
                 self.store.step(aid, f"очистка постов: {str(exc)[:120]}",
                                 stage="clean", level="warn", job_id=jid)
 
@@ -3192,6 +3193,7 @@ class Runner:
                                      f"сторис {len(sts)}",
                                 stage="clean", job_id=jid)
             except Exception as exc:  # noqa: BLE001
+                self._reraise_fatal(exc)
                 self.store.step(aid, f"очистка сторис: {str(exc)[:120]}",
                                 stage="clean", level="warn", job_id=jid)
 
@@ -3242,6 +3244,7 @@ class Runner:
                                     stage="profile", level="warn",
                                     job_id=jid)
                 except Exception as exc:  # noqa: BLE001
+                    self._reraise_fatal(exc)
                     self.store.step(aid, f"аватар не сменён: {str(exc)[:120]}",
                                     stage="profile", level="warn", job_id=jid)
 
@@ -3282,6 +3285,7 @@ class Runner:
                 self.store.step(aid, f"описание обновлено · {len(text)} симв.",
                                 stage="profile", job_id=jid)
             except Exception as exc:  # noqa: BLE001
+                self._reraise_fatal(exc)
                 self.store.step(aid, f"описание не изменено: {str(exc)[:120]}",
                                 stage="profile", level="warn", job_id=jid)
                 # строка не израсходована — вернём в пул
@@ -3315,6 +3319,7 @@ class Runner:
                              + f": {url}", stage="profile",
                         level="info" if ok else "warn", job_id=jid)
                 except Exception as exc:  # noqa: BLE001
+                    self._reraise_fatal(exc)
                     self.store.step(aid, f"ссылка в шапке не поставлена: "
                                          f"{str(exc)[:120]}", stage="profile",
                                     level="warn", job_id=jid)
@@ -3335,6 +3340,7 @@ class Runner:
                     stage="profile", level="info" if ok else "warn",
                     job_id=jid)
             except Exception as exc:  # noqa: BLE001
+                self._reraise_fatal(exc)
                 self.store.step(aid, f"перевод в профессиональный аккаунт не "
                                      f"удался: {str(exc)[:120]}", stage="profile",
                                 level="warn", job_id=jid)
@@ -3674,6 +3680,24 @@ class Runner:
             except Exception:  # noqa: BLE001
                 pass
         return cancelled
+
+    # Профильная фаза глотала ЛЮБУЮ ошибку: 403 login_required от
+    # set_biography превращался в «описание не изменено» (warn), и воркер
+    # шёл дальше — залив обложки и ролика на аккаунте с мёртвой сессией.
+    # Эти типы обязаны прерывать задачу: их гасит _handle_error.
+    _FATAL_KINDS = (ErrorKind.SESSION, ErrorKind.AUTH, ErrorKind.CHALLENGE)
+
+    def _reraise_fatal(self, exc: Exception) -> None:
+        """Пробрасывает исключение, если это мёртвая сессия/бан/чекпоинт."""
+        kind = getattr(exc, "kind", None)
+        if kind is None:
+            try:
+                from .engines.base import classify_exception
+                kind = classify_exception(exc).kind
+            except Exception:  # noqa: BLE001
+                kind = None
+        if kind in self._FATAL_KINDS:
+            raise
 
     def _handle_error(self, job: dict, acc: dict, exc: Exception,
                       kind: str) -> None:

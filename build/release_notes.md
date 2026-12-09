@@ -1,3 +1,19 @@
+## v2.1.8 — полный дамп сессии, стабильные UUID и мгновенная остановка на login_required
+
+Живой лог v2.1.7 нашёл четыре причины, по которым `POST` (`set_biography`, `rupload_igphoto`) всё ещё уходил с пустым `x-ig-device-id=`/`x-ig-family-device-id=`, зашитым User-Agent и пропавшим `ig-u-rur`, а профильная фаза гасила 403 и шла заливать дальше.
+
+- **Полный Base64-дамп сохраняется в базу.** `POST /api/accounts`, `PUT /api/accounts/{id}` и массовый импорт пишут `ios_token`, `ios_device_json`, `ios_ua_json`, `ios_app_json`, `ios_meta_json` и `uuids` из блоков `session`/`device`/`ua_profile`/`app` — не обрезая всё до голого `Bearer IGT:2:…`. В колонке `cookies` дампа больше не остаётся. Принимается и `username:password::<Base64>`, и чистый Base64 в поле пароля.
+- **Детерминированные UUID для старых аккаунтов.** Если в базе только `Bearer IGT:2:…` без блока `device`, недостающие `device_id`, `family_device_id`, `guid`, `phone_id`, `uuid`, `advertising_id`, `waterfall_id`, `machine_id` выводятся из `ds_user_id` (`device.derive` — UUID5 от `kraken:device:<uid>`) и дописываются в БД. Значение одинаково при каждом запуске — это не «новое устройство». Родные сохранённые значения не меняются. Пустые `x-ig-device-id=`/`x-ig-family-device-id=` больше не отправляются.
+- **`_build_headers()` не затирает установленные заголовки.** `Authorization`, `User-Agent`, `X-MID`, `X-IG-WWW-Claim`, `ig-u-rur`, `X-IG-Device-ID`, `X-IG-Family-Device-ID`, `X-Pigeon-Session-Id`, `X-Bloks-Version-Id` сохраняются при пересборке: `prepare_ios_client` и `ios_upload.install` больше не убивают свежие `ig-set-*` из ответа `current_user` и UA из дампа.
+- **Authorization гарантированно на каждом запросе.** Общий метод отправки `NativeIosClient` (все GET/POST: `set_biography`, `rupload_igphoto`, `rupload_igvideo`, `media/configure_to_clips`) перед `curl_cffi` принудительно подставляет `Authorization` из заголовков/`state["authorization"]`/`ios_token` и убирает дубли ключа в разном регистре (`authorization` vs `Authorization`).
+- **В «ПОДРОБНЫЕ ЛОГИ» видно авторизацию:** `has_auth=True|False` и `auth_prefix` (первые 12 символов заголовка, без самого токена), плюс прежние `req_auth`, `req_content_type`, `req_has_cookie`, `X-Mid`, `X-IG-WWW-Claim`, `Accept-Language`.
+- **Мгновенная остановка на 403 `login_required` от `set_biography`.** Профильная фаза (`change_bio`/`set_biography`, обложка, настройки) пробрасывает фатальную ошибку (`SESSION`/`AUTH`/`CHALLENGE` через `classify_exception`) вместо локального `except`: выполнение по аккаунту обрывается, остаток пачки отменяется, до `rupload_igphoto`/`rupload_igvideo` дело не доходит, отложенный старт не ставится. Сетевые сбои пачку не гасят.
+- **Тест `tests/test_v218.py`** — 61 проверка: полный дамп через `POST /api/accounts`/bulk/`PUT`, чистый Base64, автогенерация UUID из `ds_user_id` и стабильность при пересоздании, неизменность `Authorization`+`ig-u-rur`+UA после `prepare_ios_client`, принудительный `Authorization` без дублей, `has_auth`/`auth_prefix`, проброс фатальной ошибки в 6 `except` профильной фазы.
+
+### Установка
+- **`KRAKEN-Setup-2.1.8.exe`** — выбор папки, ярлыки, удаление через «Установку и удаление программ».
+- **`KRAKEN-2.1.8-win64.zip`** — портативный вариант: распаковать и запустить `KRAKEN.exe`.
+
 ## v2.1.7 — нативная загрузка Reels из трёх запросов и гарантированный Authorization
 
 Подробный HTTP-лог v2.1.6 показал четыре точные причины `HTTP 403 login_required` на всех POST. Все четыре закрыты.

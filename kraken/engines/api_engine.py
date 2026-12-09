@@ -1141,8 +1141,27 @@ class ApiEngine(BaseEngine):
                     pass
 
     def _apply_token_uuids(self, cl, uuids: dict) -> None:
-        """Ставит uuids из сессии 1-в-1 и запрещает их перезапись."""
+        """
+        Ставит uuids из сессии 1-в-1 и запрещает их перезапись.
+
+        Если в сессии (или в базе) нет блока `device` — дописываем
+        НЕдостающие UUID детерминированно от ds_user_id. Без этого
+        `x-ig-device-id=`/`x-ig-family-device-id=` уходят пустыми, и
+        каждый POST получает 403 login_required при живом current_user.
+        """
         from .. import device as devmod
+        from .. import ios_session as ios
+        uuids = dict(uuids or {})
+        ds = str(uuids.get("ds_user_id") or "").strip()
+        if not ds:
+            try:
+                ds = str((ios.decode_token(self.ios_token) or {}).get(
+                    "ds_user_id") or "").strip()
+            except Exception:  # noqa: BLE001
+                ds = ""
+        if ds:
+            uuids, _changed = devmod.ensure_deterministic(
+                devmod.dump(uuids), ds)
         try:
             devmod.apply_to_client(cl, dict(uuids))
         except Exception as exc:  # noqa: BLE001

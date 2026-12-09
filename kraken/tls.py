@@ -1208,8 +1208,53 @@ class NativeIosClient:
         except (OSError, ValueError):
             return {}
 
+    # Заголовки, которые пересборка НЕ ИМЕЕТ ПРАВА затирать: их уже
+    # выставила iOS-маска из дампа сессии (см. ios_upload.prepare_ios_client),
+    # и повторный `_build_headers()` стирал `ig-u-rur`/UA/device-id —
+    # в логе v2.1.7 это и дало пустые `x-ig-device-id=` и зашитый UA.
+    _KEEP_HEADERS = ("Authorization", "User-Agent", "X-MID", "X-IG-WWW-Claim",
+                     "ig-u-rur", "X-IG-Device-ID", "X-IG-Family-Device-ID",
+                     "X-Pigeon-Session-Id", "X-Bloks-Version-Id")
+
+    def _ensure_device_uuids(self) -> dict:
+        """
+        Детерминированные UUID, если в сессии их нет вовсе.
+
+        Случай, с которого начинался v2.1.8: в базе только
+        `Bearer IGT:2:…` без блока `device`. Пустые
+        `x-ig-device-id=`/`x-ig-family-device-id=` → `403 login_required`
+        на каждом POST. Значения выводятся из ds_user_id (device.derive),
+        поэтому одинаковы при каждом запуске — это не «новое устройство».
+        """
+        if self.uuids.get("device_id") and self.uuids.get("phone_id") \
+                and self.uuids.get("family_device_id"):
+            return {}
+        ds = str(getattr(self, "user_id", "") or self.state.get("user_id")
+                 or self.uuids.get("ds_user_id") or "").strip()
+        if not ds:
+            return {}
+        try:
+            from . import device as _devmod
+            derived = _devmod.derive(ds)
+        except Exception:  # noqa: BLE001
+            return {}
+        added: dict[str, str] = {}
+        for key in ("device_id", "family_device_id", "guid", "phone_id",
+                    "uuid", "advertising_id", "waterfall_id", "machine_id"):
+            if not self.uuids.get(key) and derived.get(key):
+                self.uuids[key] = derived[key]
+                added[key] = derived[key]
+        if added:
+            self.state["uuids"] = dict(self.uuids)
+        return added
+
     def _build_headers(self):
         s = self.state
+        u = self.uuids
+        # Уже выставленные значения — священны: их вернуть в конце.
+        kept = {name: self.headers.get(name) for name in self._KEEP_HEADERS
+                if self.headers.get(name)}
+        self._ensure_device_uuids()
         u = self.uuids
         ua = s.get("user_agent") or s.get("ua") or ""
         if not str(ua).startswith("Instagram ") or "iPhone" not in str(ua):
@@ -1331,8 +1376,16 @@ class NativeIosClient:
 
         if token and not token.lower().startswith("bearer "):
             token = "Bearer " + token
-        if token:
+        # Authorization уже стоял (например, его обновил ответ
+        # current_user) — не перезаписываем: более свежее значение важнее
+        # пересчитанного из state.
+        if token and not self.headers.get("Authorization"):
             self.headers["Authorization"] = token
+
+        # Возвращаем то, что было выставлено до пересборки.
+        for name, value in kept.items():
+            if value:
+                self.headers[name] = value
 
     # ── совместимость с legacy-клиентом ──────────────────────────────
     # Код движка и тесты обращаются к клиенту как к instagrapi:
@@ -1417,6 +1470,24 @@ class NativeIosClient:
     def request(self, method, path, **kwargs):
         headers = CaseInsensitiveDict(self.headers)
         headers.update(kwargs.pop("headers", {}) or {})
+        # Авторизация — ГАРАНТИРОВАНА на каждом запросе (и GET, и POST:
+        # set_biography, rupload_igphoto, rupload_igvideo,
+        # media/configure_to_clips). Если её забыли собрать в заголовках,
+        # берём из state/account — иначе запрос уходит «пустым» и получает
+        # 403 login_required при живом current_user.
+        auth = (str(self.headers.get("Authorization") or "").strip()
+                or str(self.state.get("authorization") or "").strip()
+                or str(self.account.get("ios_token") or "").strip())
+        if auth and not auth.lower().startswith("bearer "):
+            auth = "Bearer " + auth
+        if auth:
+            # Дубликаты в разном регистре (`authorization` vs `Authorization`)
+            # убираем: libcurl унёс бы оба значения, и Instagram увидел бы
+            # конфликт заголовков.
+            for key in [k for k in headers
+                        if str(k).lower() == "authorization"]:
+                headers.pop(key, None)
+            headers["Authorization"] = auth
         kwargs.pop("allow_redirects", None)
         try:
             response = self.private.request(

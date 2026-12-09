@@ -267,6 +267,17 @@ def record(method: str, url: str, proxy: str = "", status: int = 0,
         line += f" · прокси {label}" + (f" (IP {ip})" if ip else "")
     if status:
         line += f" · HTTP {status}"
+    # v2.1.8: признак авторизации — прямо в строке события. Раньше флаг
+    # был только в диагностике 4xx/5xx (`_diag_line`), а в ленте
+    # «ПОДРОБНЫЕ ЛОГИ · POST … HTTP 403» его не было: не было видно,
+    # ушёл ли токен. `auth_prefix` — первые 12 символов (`Bearer IGT:2`),
+    # сам токен не печатается.
+    auth = _header_value(headers, "Authorization")
+    if auth:
+        prefix = auth.strip()[:12]
+        line += f" · has_auth=True auth_prefix={prefix}"
+    else:
+        line += " · has_auth=False"
     head = _headers_line(headers)
     if head:
         line += " · " + head

@@ -325,8 +325,10 @@ def add_account(body: AccountIn):
 
     dev_json = ua_json = app_json = meta_json = ""
     if platform == "ios":
-        raw = cookies or (body.password if "IGT:2" in (body.password or "")
-                          else "")
+        # Строку приведения (`username:password::base64`) и чистый Base64
+        # принимаем в любое из полей: требовать подстроку «IGT:2» в пароле
+        # нельзя — у дампа она лежит внутри `session.authorization`.
+        raw = cookies or (body.password or "")
         # полный разбор дампа: токен + device + ua_profile + app + session
         dump = iossess.decode_dump(raw)
         token = dump.get("token") or iossess.extract_token(raw)
@@ -344,9 +346,16 @@ def add_account(body: AccountIn):
                            or dev.get("ios_version", ""))
             from . import device as devmod
             got = iossess.uuids_from_token(token)
-            for key in ("device_id", "phone_id", "uuid", "advertising_id"):
+            for key in iossess.UUID_KEYS:
                 if dev_full.get(key) and not got.get(key):
                     got[key] = dev_full[key]
+            # Блока device в дампе может не быть вовсе (старая база,
+            # обрезанная сессия). Тогда пустые device-id давали 403 —
+            # дописываем детерминированные UUID от ds_user_id.
+            _dec = iossess.decode_token(token) or {}
+            _ds = str(_dec.get("ds_user_id") or "")
+            if _ds:
+                got, _ = devmod.ensure_deterministic(devmod.dump(got), _ds)
             if got:
                 uuids = devmod.dump(got)
             dev_json = json.dumps(dev_full, ensure_ascii=False)
@@ -469,6 +478,11 @@ def bulk_accounts(body: BulkAccounts):
             from . import device as devmod
             from . import ios_session as iossess
             got_uuids = shaped.get("uuids_from_token") or {}
+            _dec = iossess.decode_token(ios_token) or {}
+            _ds = str(_dec.get("ds_user_id") or "")
+            if _ds:
+                got_uuids, _ = devmod.ensure_deterministic(
+                    devmod.dump(got_uuids), _ds)
             ok_ios, why = iossess.status_for_ios(line)
             status = "" if ok_ios else "login_required"
             status_detail = "" if ok_ios else why
@@ -1920,6 +1934,11 @@ def account_list_bulk(lid: int, body: dict | None = None):
             from . import ios_session as iossess
             tok = shaped.get("ios_token") or ""
             got_uuids = shaped.get("uuids_from_token") or {}
+            _dec = iossess.decode_token(tok) or {}
+            _ds = str(_dec.get("ds_user_id") or "")
+            if _ds:
+                got_uuids, _ = devmod.ensure_deterministic(
+                    devmod.dump(got_uuids), _ds)
             ok_ios, why = iossess.status_for_ios(line)
             status = "" if ok_ios else "login_required"
             status_detail = "" if ok_ios else why
@@ -3203,9 +3222,13 @@ def _ios_session_fields(raw: str) -> dict:
     dev = iossess.device_from_token(token)
     from . import device as devmod
     got = iossess.uuids_from_token(token)
-    for key in ("device_id", "phone_id", "uuid", "advertising_id"):
+    for key in iossess.UUID_KEYS:
         if dev_full.get(key) and not got.get(key):
             got[key] = dev_full[key]
+    _dec = iossess.decode_token(token) or {}
+    _ds = str(_dec.get("ds_user_id") or "")
+    if _ds:
+        got, _ = devmod.ensure_deterministic(devmod.dump(got), _ds)
     ok, why = iossess.status_for_ios(raw)
     return {
         "ios_token": token,
