@@ -13,11 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import random
 import re
-import tempfile
 import time
+import uuid
 from pathlib import Path
 
 from .. import tls
@@ -368,23 +367,6 @@ CHECKPOINT_MARKERS = (
 )
 
 
-def _is_proxy_auth_error(text: str) -> bool:
-    """
-    Текст ошибки — это отказ ПРОКСИ (HTTP 407 / CONNECT tunnel failed)?
-
-    Используется как последний барьер в iOS-авторизации: такой текст
-    ни при каких обстоятельствах не должен превращаться в «сессия
-    истекла».
-    """
-    low = str(text or "").lower()
-    return any(m in low for m in (
-        "response 407", "407 proxy authentication required",
-        "proxy authentication required", "http 407", "status 407",
-        "connect tunnel failed", "proxy connect aborted",
-        "cannot connect to proxy", "failed to connect to proxy",
-    ))
-
-
 def _is_checkpoint(text: str) -> bool:
     """Похож ли ответ на чекпоинт (требование подтвердить вход)?"""
     low = (text or "").lower()
@@ -711,8 +693,8 @@ class ApiEngine(BaseEngine):
             self.device_file.write_text(json.dumps(dev, indent=2))
         except Exception:  # noqa: BLE001
             pass
-        # одна строка на вход: раньше дублировалась из _login_ios,
-        # _apply_token_device и _build
+        # одна строка на вход: не дублируем лог в основном login(),
+        # при применении _apply_token_device и сборке клиента
         if not getattr(self, "_session_device_logged", False):
             self._session_device_logged = True
             _ig = stored.get("app_version") or ""
@@ -772,6 +754,12 @@ class ApiEngine(BaseEngine):
                                  proxy=self.proxy_dsn or "")
         except tls.TransportUnavailable as exc:
             raise EngineError(str(exc), ErrorKind.PROXY, True) from exc
+        # HTTP 400 должен попадать не только в kraken.log, но и в ленту
+        # шагов задания вместе с телом ответа (первые 300 символов).
+        try:
+            cl._kraken_step = self.step
+        except Exception:  # noqa: BLE001
+            pass
         # какой транспорт реально применён — это и есть ответ на вопрос
         # «не подменился ли он на requests/instagrapi». Раньше здесь
         # всегда оставалось «normal», и в отчёте проверки стояло бы
@@ -898,232 +886,13 @@ class ApiEngine(BaseEngine):
             return ""
 
     def _login_ios(self, mode: str) -> bool:
+        """Совместимый вход для старых callers; всегда делегирует Native login.
+
+        `mode` оставлен только ради прежней сигнатуры. У iOS-аккаунтов
+        нет отдельного cookie/password fallback: единственный путь —
+        `ApiEngine.login()` через NativeIosClient и Bearer IGT:2.
         """
-        Вход в аккаунт Apple iPhone строго через iOS-сессию.
-
-        Ничего кроме `Authorization: Bearer IGT:2:` не используется:
-        веб-куки не подаются вообще, login_by_sessionid не вызывается
-        НИКОГДА, вход по паролю невозможен даже при записанном пароле.
-        """
-        from .. import ios_session as ios
-
-        raw = str(self.account.get("ios_token") or
-                  self.account.get("cookies") or "")
-        token = ios.extract_token(raw) or (
-            ios.decode_dump(raw) or {}).get("token", "")
-        if not token:
-            self.step("⛔ нет iOS-сессии (Base64 / Bearer IGT:2) — "
-                      "в залив не пускаю", "login", "error")
-            try:
-                self.store.set_status(
-                    int(self.account.get("id") or 0), "login_required",
-                    "Нужна iOS-сессия (Base64 / Bearer IGT:2)")
-            except Exception:  # noqa: BLE001
-                pass
-            raise EngineError(
-                "аккаунту Apple iPhone нужна iOS-сессия "
-                "(Base64 / Bearer IGT:2); веб-куки и пароль отключены",
-                ErrorKind.AUTH, False,
-                short="Нужна iOS-сессия (Base64 / Bearer IGT:2)")
-
-        # Полный дамп собираем из всех колонок аккаунта. ios_token содержит
-        # только ds_user_id/sessionid и не является источником device UUID.
-        dump = ios.dump_from_account(dict(self.account or {}))
-        if not dump:
-            dump = ios.decode_dump(raw)
-        desc = ios.describe_account(dict(self.account or {}))
-        uuids = dict(desc.get("uuids") or {})
-        for source in (ios.device_from_dump(dump), ios.uuids_from_token(token)):
-            for key, value in source.items():
-                if value and not uuids.get(key):
-                    uuids[key] = str(value)
-        dev_full = ios.device_from_dump(dump) if dump else {}
-        model = dev_full.get("model") or (desc.get("device") or {}).get("model")
-        ios_ver = (dev_full.get("ios_version")
-                   or (desc.get("device") or {}).get("ios_version"))
-        self.step(
-            "iOS-сессия: " + (model or "iPhone")
-            + (f" В· iOS {ios_ver}" if ios_ver else "")
-            + f" · uuids из сессии: {len(uuids)}", "login")
-
-        cl = self._build(for_login=True)
-
-        # uuids из сессии — раньше любых запросов и НАВСЕГДА (1-в-1)
-        if uuids:
-            self._apply_token_uuids(cl, uuids)
-        self._apply_token_device(cl, {"model": model or "",
-                                      "ios_version": ios_ver or ""})
-
-        # полная iOS-маска клиента: UA из дампа, без Android-заголовков
-        try:
-            from .. import ios_upload
-            mask = ios_upload.prepare_ios_client(
-                cl, token, account=dict(self.account or {}))
-            if mask.get("ua"):
-                self.step(f"UA из сессии: {mask['ua'][:64]}…", "login")
-        except Exception as exc:  # noqa: BLE001
-            self.step(f"iOS-маска не встала: {str(exc)[:120]}", "login", "warn")
-
-        # сам токен
-        data = ios.decode_token(token)
-        if not data.get("ds_user_id"):
-            raise EngineError("в iOS-сессии нет ds_user_id — токен битый",
-                              ErrorKind.AUTH, False,
-                              short="битый IGT:2 (нет ds_user_id)")
-        try:
-            user_id = str(data.get("ds_user_id") or "").strip()
-            if not user_id.isdigit():
-                raise EngineError("в iOS-сессии некорректный ds_user_id",
-                                  ErrorKind.AUTH, False,
-                                  short="битый IGT:2 (некорректный ds_user_id)")
-            # native request берёт Authorization из authorization_data. Ставим
-            # полный IGT payload до любого current_user/account_info вызова.
-            cl.authorization_data = dict(data)
-            cl.authorization_data["ds_user_id"] = user_id
-            # sessionid остаётся только внутри IGT:2. Его cookie вместе с
-            # Bearer Instagram принимает как конфликтующий web-auth сигнал.
-            # При IGT:2 generic account["cookies"] может быть web-контекстом.
-            # Используем только cookies, реально пришедшие из native dump.
-            for name, value in ios.native_cookies(dump, None).items():
-                cl.private.cookies.set(name, value)
-            for name in ("sessionid", "csrftoken", "authorization"):
-                try:
-                    cl.private.cookies.pop(name, None)
-                except Exception:
-                    pass
-            cl.private.cookies.set("ds_user_id", user_id)
-            log.debug("[%s] iOS current_user auth: user_id=%s auth=%s cookies=%s",
-                      self.account_name, user_id,
-                      "Bearer IGT:2:*" if token.startswith("Bearer IGT:2:") else "INVALID",
-                      sorted(cl.private.cookies.get_dict()))
-        except Exception:  # noqa: BLE001
-            raise
-
-        # протокол загрузки (пауза транскодинга, чистка тела)
-        self._install_ios_upload(cl)
-
-        # X-IG-App-ID iOS
-        if hasattr(self, "_force_app_id"):
-            # app_id — из дампа (app.app_id), иначе нативный iOS.
-            # Раньше сюда всегда уходила константа 567067343352427 — это
-            # Android app-id: iPhone-UA + Android X-IG-App-ID Instagram
-            # распознаёт сразу и отдаёт checkpoint_required.
-            dump = ios.dump_from_account(dict(self.account or {})) or ios.decode_dump(raw)
-            self._force_app_id(cl, ios.app_id_from_dump(dump))
-
-        # лёгкая проверка живости
-        try:
-            try:
-                request_headers = cl.private_headers() if hasattr(cl, "private_headers") else dict(getattr(cl, "base_headers", {}) or {})
-                safe_headers = {}
-                for key, value in (request_headers or {}).items():
-                    safe_headers[str(key)] = "Bearer IGT:2:*" if str(key).lower() == "authorization" else str(value)
-                log.debug("[%s] current_user request headers=%s cookies=%s",
-                          self.account_name, sorted(safe_headers.items()),
-                          sorted(cl.private.cookies.get_dict()))
-            except Exception as exc:  # noqa: BLE001
-                log.debug("[%s] current_user request snapshot failed: %s",
-                          self.account_name, exc)
-            res = self.soft_check(cl)
-        except Exception as exc:  # noqa: BLE001
-            err = classify_exception(exc)
-            if err.kind in (ErrorKind.NETWORK, ErrorKind.PROXY):
-                # Прокси отказал (407 и т.п.) — сессия тут ни при чём,
-                # токен цел. Пробрасываем как есть, воркер сменит адрес.
-                word = ("прокси 407 — нужен другой адрес"
-                        if err.kind == ErrorKind.PROXY
-                        else "сеть/прокси")
-                self.step(f"{word}: {str(err)[:140]} — токен цел",
-                          "login", "warn")
-                raise err
-            # чекпоинт — не «сессия отклонена»: аккаунт жив, требует
-            # подтверждения входа с телефона
-            if err.kind == ErrorKind.CHALLENGE or _is_checkpoint(str(err)):
-                self.step("чекпоинт: Instagram просит подтвердить вход — "
-                          "сессия НЕ протухла", "login", "warn")
-                raise EngineError(
-                    f"Чекпоинт (checkpoint_required): "
-                    f"{_strip_kind_prefix(str(err))[:160]}",
-                    ErrorKind.CHALLENGE, False, raw=exc,
-                    short="Чекпоинт (checkpoint_required)")
-            self.step(f"iOS-сессия отклонена: {err.kind.value}",
-                      "login", "warn")
-            raise err
-
-        if not res.get("ok"):
-            why = str(res.get("error") or "")
-            # soft_check may return an empty 400 body; keep a useful reason
-            # without inventing a login expiration.
-            if not why and res.get("status_code"):
-                why = f"HTTP {res['status_code']} Bad Request"
-            kind = classify_exception(Exception(why))
-            # ── СЕТЬ/ПРОКСИ: аккаунт и токен не виноваты ──
-            # Сюда же 407 и CONNECT tunnel failed: это отказ ПРОКСИ, а не
-            # Instagram. Раньше такой текст не распознавался, падал в
-            # UNKNOWN и ниже превращался в «iOS-сессия истекла».
-            if kind.kind in (ErrorKind.NETWORK, ErrorKind.PROXY):
-                self.step("сеть/прокси на проверке — токен цел",
-                          "login", "warn")
-                raise EngineError(why or "сеть", kind.kind, True,
-                                  raw=kind.raw, short=kind.short)
-
-            # ── ЧЕКПОИНТ: это НЕ истёкшая сессия ──
-            # checkpoint_required / ChallengeRequired = «подтверди вход».
-            # Сессия ЖИВАЯ: её нельзя помечать протухшей и требовать новую.
-            if kind.kind == ErrorKind.CHALLENGE or _is_checkpoint(why):
-                self.step("чекпоинт: Instagram просит подтвердить вход — "
-                          "сессия НЕ протухла", "login", "warn")
-                raise EngineError(
-                    f"Чекпоинт (checkpoint_required): "
-                    f"{_strip_kind_prefix(why)[:160]}",
-                    ErrorKind.CHALLENGE, False, raw=why,
-                    short="Чекпоинт (checkpoint_required)")
-
-            # ── ограничение/антибот: тоже не «истекла» ──
-            if kind.kind in (ErrorKind.THROTTLE, ErrorKind.ACTION_BLOCK,
-                             ErrorKind.LOGIN_DELAY):
-                self.step(f"ограничение Instagram: {why[:120]}",
-                          "login", "warn")
-                raise EngineError(
-                    f"Ограничение Instagram ({kind.kind.value}): {why[:160]}",
-                    kind.kind, False, raw=why, short=kind.short)
-
-            # ── ПОСЛЕДНИЙ БАРЬЕР: 407 в тексте = прокси, не сессия ──
-            # Даже если ошибка пришла сюда неклассифицированной (например,
-            # движок обернул её в свой текст), ответ прокси 407 нельзя
-            # выдавать за протухшую сессию: аккаунт получил бы статус
-            # «Сессия истекла» и ушёл бы на повторный вход, которого не
-            # требует Instagram.
-            if _is_proxy_auth_error(why):
-                self.step(f"прокси отказал в авторизации (407): "
-                          f"{why[:120]} — сессия цела", "login", "warn")
-                raise EngineError(
-                    f"Прокси отказал в авторизации (HTTP 407): {why[:160]}",
-                    ErrorKind.PROXY, True, raw=why,
-                    short="прокси 407 — нужен другой адрес")
-
-            if kind.kind == ErrorKind.SESSION:
-                self.step(f"сессия истекла: {why[:120]}", "login", "warn")
-                raise EngineError(
-                    f"iOS-сессия истекла ({why[:120]})", ErrorKind.SESSION, False,
-                    short="Сессия истекла — нужна новая iOS-сессия")
-            # A malformed/empty 400 is a request problem. Do not turn it into
-            # a false expired-session result or invalidate the account.
-            raise EngineError(
-                f"Ошибка запроса Instagram: {why[:160]}", ErrorKind.UNKNOWN, True,
-                raw=why, short=f"Ошибка запроса ({why[:60]})")
-
-        self.cl = cl
-        self._logged_in = True
-        try:
-            self.save()
-        except Exception:  # noqa: BLE001
-            pass
-        user = res.get("user") or {}
-        self.step("✅ iOS-сессия жива"
-                  + (f" В· @{user.get('username')}"
-                     if user.get("username") else ""), "login")
-        return True
+        return self.login()
 
     def _force_app_id(self, cl, app_id: str) -> None:
         """Жёстко ставит X-IG-App-ID в клиента и в обе сессии."""
@@ -1322,10 +1091,26 @@ class ApiEngine(BaseEngine):
         except Exception as exc:
             raise classify_exception(exc) from exc
         user = res.get("user") if isinstance(res, dict) else {}
-        if not isinstance(user, dict):
+        if not isinstance(user, dict) or not user:
+            # HTTP 200 без user сам по себе не доказывает, что сессия умерла:
+            # это может быть пустой/неполный ответ или ошибка запроса. Только
+            # явный auth/challenge-текст переводим в соответствующую категорию.
+            detail = ""
+            if isinstance(res, dict):
+                for key in ("message", "error_type", "error", "reason"):
+                    if res.get(key):
+                        detail = str(res[key]).strip()
+                        break
+            if detail:
+                classified = classify_exception(RuntimeError(detail))
+                if classified.kind != ErrorKind.UNKNOWN:
+                    raise classified
+            message = "Native API не вернул данные пользователя"
+            if detail:
+                message += f": {detail[:160]}"
             raise EngineError(
-                "Native API не вернул данные пользователя",
-                ErrorKind.SESSION, False)
+                message, ErrorKind.UNKNOWN, True, raw=res,
+                short="Native API не вернул пользователя")
         cl.user_id = str(user.get("pk") or user.get("id") or cl.user_id)
         cl.state["user_id"] = cl.user_id
         cl._save_state()
@@ -1634,10 +1419,20 @@ class ApiEngine(BaseEngine):
                                                   6.0)))
                 except (TypeError, ValueError):
                     tw = ios_upload.TRANSCODE_WAIT
-                result_body = ios_upload.upload_reel(
-                    self.cl, upload_id=upload_id, video_bytes=raw,
-                    cover_bytes=cover_raw, caption=caption, video_meta=meta,
-                    transcode_wait=tw)
+                # Конвейер целиком: upload_id/waterfall_id → настройки →
+                # обложка → ролик → пауза → configure с ретраями. Обложка
+                # уходит ОДНИМ файлом: ffmpeg-кадр и «перекомпилированный
+                # mp4» — это не одна и та же обложка, а два разных кадра.
+                from .. import ios_session as _ios_meta
+                _acc = dict(self.account or {})
+                tz_name = str(((_ios_meta.dump_from_account(_acc) or {})
+                               .get("ua_profile") or {}).get("tz_name") or "")
+                result_body = ios_upload.publish_reels(
+                    self.cl, video_bytes=raw, caption=caption,
+                    video_meta=meta, cover_bytes=cover_raw,
+                    upload_id=upload_id, waterfall_id=str(uuid.uuid4()),
+                    transcode_wait=tw,
+                    show_in_grid=self._share_to_feed(), tz_name=tz_name)
                 pk = self._media_pk(result_body) or str(
                     result_body.get("media_id") or upload_id)
                 code = str(result_body.get("code") or pk)

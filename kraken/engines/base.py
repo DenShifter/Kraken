@@ -338,8 +338,10 @@ def classify_exception(exc: Exception) -> EngineError:
                                raw=exc)
 
     # Редирект Instagram — это ответ приложения, а не ошибка JSON/сжатия.
-    # TLS-слой уже сохранил статус, final_url и Location в исключении.
-    if name == "RedirectResponseError":
+    # Два вида: `RedirectResponseError` от IosResponse и наша
+    # `NativeRedirectError` (её IosResponse кидает до возврата наружу,
+    # поэтому TLS-слой оборачивает и отдаёт с готовой категорией).
+    if name in ("RedirectResponseError", "NativeRedirectError"):
         category = str(getattr(exc, "category", "redirect") or "redirect")
         location = str(getattr(exc, "location", "") or "")
         status = getattr(exc, "status_code", "?")
@@ -350,16 +352,67 @@ def classify_exception(exc: Exception) -> EngineError:
                        f"iOS-клиента. Location: {location or '<пустой>'}; "
                        f"final_url: {final_url}")
             kind = ErrorKind.NETWORK
+        elif category == "suspended":
+            message = (f"Instagram вернул HTTP {status}: аккаунт приостановлен "
+                       f"(suspended). Location: {location or '<пустой>'}")
+            kind = ErrorKind.AUTH
         else:
             message = (f"Instagram вернул HTTP {status}: редирект {category}. "
                        f"Location: {location or '<пустой>'}; "
                        f"final_url: {final_url}")
             kind = (ErrorKind.SESSION if category == "login"
                     else ErrorKind.CHALLENGE if category in (
-                        "challenge", "checkpoint", "suspended", "consent")
+                        "challenge", "checkpoint", "consent")
                     else ErrorKind.UNKNOWN)
         return EngineError(message, kind, retryable=(kind == ErrorKind.UNKNOWN),
                            raw=exc, short=message)
+
+    # Нативная ошибка HTTP от TLS: 407 — прокси, 401/403 с login_required —
+    # сессия, challenge/checkpoint — чекпоинт, 429/антибот — троттлинг.
+    # Раньше она падала в общий текстовый разбор, где 400 без признаков
+    # читался как «некорректный запрос», а 407 — как неизвестная ошибка.
+    if name == "NativeHttpError":
+        response = getattr(exc, "response", None)
+        status = int(getattr(response, "status_code", 0) or 0)
+        body = str(getattr(response, "text", "") or "")
+        low = f"{exc} {body}".lower()
+        # прокси: 407 и явные отказы туннеля
+        if status == 407 or any(m in low for m in (
+                "response 407", "407 proxy authentication required",
+                "proxy authentication required", "tunnel connection failed",
+                "proxy connect aborted", "socks5", "curl: (7)", "curl: (28)",
+                "curl: (35)", "curl: (52)", "curl: (56)", "curl: (97)",
+                "could not resolve host", "could not resolve proxy",
+                "failed to connect to", "connection refused", "timed out")):
+            return EngineError(
+                f"Прокси не пускает запрос (HTTP {status}): {str(exc)[:220]}. "
+                f"Аккаунт и сессия целы — до Instagram запрос не дошёл.",
+                ErrorKind.PROXY, retryable=True, raw=exc,
+                short="прокси отказал — нужен другой адрес")
+        if any(m in low for m in ("challenge_required", "checkpoint_required",
+                                  "consent_required")):
+            return EngineError(
+                f"Instagram требует подтверждение входа (HTTP {status}): "
+                f"{str(exc)[:220]}", ErrorKind.CHALLENGE, retryable=False,
+                raw=exc, short="чекпоинт — нужен вход вручную")
+        if any(m in low for m in ("login_required", "login required",
+                                  "/accounts/login/", "user_has_logged_out")):
+            return EngineError(
+                f"Сессия не действительна (HTTP {status}): {str(exc)[:220]}",
+                ErrorKind.SESSION, retryable=True, raw=exc,
+                short="сессия истекла — нужен новый вход")
+        if any(m in low for m in ("please wait", "feedback_required",
+                                  "sentry_block", "too many requests",
+                                  "rate limit", "429")):
+            return EngineError(
+                f"Instagram притормозил запрос (HTTP {status}): {str(exc)[:220]}",
+                ErrorKind.THROTTLE, retryable=True, raw=exc,
+                short="Instagram просит подождать")
+        if status:
+            return EngineError(str(exc), ErrorKind.UNKNOWN, retryable=True,
+                               raw=exc, short=f"HTTP {status}: запрос отклонён")
+        return EngineError(str(exc), ErrorKind.NETWORK, retryable=True,
+                           raw=exc)
 
     # ═══ ПРОКСИ ОТКАЗАЛ В АВТОРИЗАЦИИ (HTTP 407) ═══
     # Самый коварный случай: `curl: (7) CONNECT tunnel failed, response 407`.

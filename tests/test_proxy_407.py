@@ -108,31 +108,25 @@ print("4. iOS-АВТОРИЗАЦИЯ: 407 ≠ «СЕССИЯ ИСТЕКЛА»")
 print("=" * 74)
 
 ae = src("kraken/engines/api_engine.py")
+login_source = ae.split("def login(self) -> bool:", 1)[1].split(
+    "    @staticmethod", 1)[0]
 
-chk("soft_check: PROXY пробрасывается как сеть",
-    "if err.kind in (ErrorKind.NETWORK, ErrorKind.PROXY):" in ae,
-    f"вхождений: {ae.count('ErrorKind.NETWORK, ErrorKind.PROXY')}")
-
-from kraken.engines.api_engine import _is_proxy_auth_error  # noqa: E402
-
-chk("барьер _is_proxy_auth_error ловит 407",
-    _is_proxy_auth_error("curl: (7) CONNECT tunnel failed, response 407"))
-chk("барьер ловит Proxy Authentication Required",
-    _is_proxy_auth_error("407 Proxy Authentication Required"))
-chk("барьер НЕ трогает обычную ошибку сессии",
-    not _is_proxy_auth_error("login_required"))
-chk("барьер НЕ трогает чекпоинт",
-    not _is_proxy_auth_error("checkpoint_required"))
-
-chk("в iOS-авторизации есть ветка PROXY перед SESSION",
-    "ПОСЛЕДНИЙ БАРЬЕР: 407 в тексте = прокси, не сессия" in ae)
-# Ищем ВЫЗОВ барьера (не определение) и ВЫВОД статуса «сессия истекла».
-# Сообщение обёрнуто в f-строку, поэтому сверяемся по префиксу.
-call_at = ae.index("if _is_proxy_auth_error(why):")
-session_at = ae.index("iOS-сессия истекла (")
-chk("ветка PROXY стоит ДО вывода «сессия истекла»",
-    call_at < session_at,
-    f"барьер {call_at}, «сессия истекла» {session_at}")
+chk("Native login delegates errors to the shared classifier",
+    "raise classify_exception(exc) from exc" in login_source)
+proxy_login = classify_exception(Exception(
+    "curl: (7) CONNECT tunnel failed, response 407"))
+chk("Native login keeps 407 as PROXY, not an expired session",
+    proxy_login.kind == ErrorKind.PROXY and proxy_login.retryable,
+    f"kind={proxy_login.kind.value}, retryable={proxy_login.retryable}")
+checkpoint_login = classify_exception(Exception("checkpoint_required"))
+chk("Native login keeps checkpoint as CHALLENGE",
+    checkpoint_login.kind == ErrorKind.CHALLENGE,
+    f"kind={checkpoint_login.kind.value}")
+chk("compatibility _login_ios delegates to native login",
+    "def _login_ios(self, mode: str) -> bool:" in ae
+    and "return self.login()" in ae.split(
+        "def _login_ios(self, mode: str) -> bool:", 1)[1].split(
+        "def _force_app_id", 1)[0])
 
 # ═══════════════════════════════════════════════════════════════
 print()

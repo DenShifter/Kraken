@@ -294,257 +294,96 @@ def events(limit: int = 100):
 
 @app.post("/api/accounts")
 def add_account(body: AccountIn):
-    """
-    Добавление одного аккаунта.
-
-    Для платформы ios строка приведения к правилам Apple: из «Куки»
-    достаётся только Bearer IGT:2, веб-куки отрезаются, пароль и TOTP
-    не сохраняются. Аккаунт без iOS-сессии создаётся со статусом
-    «Нужна iOS-сессия» и в залив не попадёт.
-    """
-    from . import parser as accparser
+    """Добавить аккаунт через общий разборщик KODA/сессий и UPSERT."""
     from . import ios_session as iossess
+    from . import parser as accparser
 
-    # имя по умолчанию — логин; дубли имён допускаем только если
-    # различаются списки (это решает upsert_account ниже)
-    name = (body.name or "").strip() or (body.username or "").strip()
-    if not name:
+    username = (body.username or "").strip().lstrip("@")
+    if not username:
         raise HTTPException(400, "нужен username")
+    password = str(body.password or "").strip()
+    cookies = str(body.cookies or "").strip()
+    totp = str(body.totp_secret or "").strip()
+    if cookies:
+        raw_line = (f"{username}:{password}:{totp}::{cookies}"
+                    if password and totp else
+                    f"{username}:{password}::{cookies}" if password else
+                    f"{username}::{cookies}")
+    elif password:
+        # Чистый KODA/Base64 или IGT-токен — это session dump, не пароль.
+        is_dump = bool(iossess.extract_token(password)
+                       or iossess.decode_dump(password).get("token")
+                       or accparser.looks_like_base64(password))
+        raw_line = (f"{username}::{password}" if is_dump
+                    else f"{username}:{password}:{totp}" if totp
+                    else f"{username}:{password}")
+    elif totp:
+        raw_line = f"{username}::{totp}"
+    else:
+        raw_line = username
 
-    platform = (body.platform or "ios").strip().lower()
-    if platform not in ("ios", "android"):
-        platform = "ios"
-
-    password = body.password
-    cookies = body.cookies
-    totp = body.totp_secret
-    auth_mode = body.auth_mode
-    ios_token = ios_model = ios_version = ""
-    status = status_detail = ""
-    uuids = ""
-
-    dev_json = ua_json = app_json = meta_json = ""
-    if platform == "ios":
-        # Строку приведения (`username:password::base64`) и чистый Base64
-        # принимаем в любое из полей: требовать подстроку «IGT:2» в пароле
-        # нельзя — у дампа она лежит внутри `session.authorization`.
-        raw = cookies or (body.password or "")
-        # полный разбор дампа: токен + device + ua_profile + app + session
-        dump = iossess.decode_dump(raw)
-        token = dump.get("token") or iossess.extract_token(raw)
-        if token:
-            ios_token = token
-            # веб-куки не сохраняем вообще — ни одной
-            cookies = ""
-            password = ""
-            totp = ""
-            auth_mode = "cookies"      # «только сессия», без пароля
-            dev_full = iossess.device_from_dump(dump) if dump else {}
-            dev = iossess.device_from_token(token)
-            ios_model = dev_full.get("model") or dev.get("model", "")
-            ios_version = (dev_full.get("ios_version")
-                           or dev.get("ios_version", ""))
-            from . import device as devmod
-            got = iossess.uuids_from_token(token)
-            for key in iossess.UUID_KEYS:
-                if dev_full.get(key) and not got.get(key):
-                    got[key] = dev_full[key]
-            # Блока device в дампе может не быть вовсе (старая база,
-            # обрезанная сессия). Тогда пустые device-id давали 403 —
-            # дописываем детерминированные UUID от ds_user_id.
-            _dec = iossess.decode_token(token) or {}
-            _ds = str(_dec.get("ds_user_id") or "")
-            if _ds:
-                got, _ = devmod.ensure_deterministic(devmod.dump(got), _ds)
-            if got:
-                uuids = devmod.dump(got)
-            dev_json = json.dumps(dev_full, ensure_ascii=False)
-            ua_json = json.dumps(iossess.ua_from_dump(dump) or {},
-                                 ensure_ascii=False)
-            app_json = json.dumps(iossess.app_from_dump(dump) or {},
-                                  ensure_ascii=False)
-            meta_json = json.dumps(iossess.session_from_dump(dump) or {},
-                                   ensure_ascii=False)
-        else:
-            # Аккаунт создаём, но помечаем: без iOS-сессии он не работает
-            cookies = ""
-            password = ""
-            totp = ""
-            auth_mode = "cookies"
-            _ok, why = iossess.status_for_ios(raw)
-            status = "login_required"
-            status_detail = why or ("Нужна iOS-сессия "
-                                    "(Base64 / Bearer IGT:2)")
-
-    fields = dict(
-        password=password, proxy_id=body.proxy_id, engine=body.engine,
-        hashtags=body.hashtags, rotate_proxy=body.rotate_proxy,
-        enabled=body.enabled, cookies=cookies, totp_secret=totp,
-        auth_mode=auth_mode, batch_size=body.batch_size,
-        note=body.note, platform=platform, ios_token=ios_token,
-        ios_model=ios_model, ios_version=ios_version, status=status,
-        status_detail=status_detail, uuids=uuids,
-        ios_device_json=dev_json, ios_ua_json=ua_json,
-        ios_app_json=app_json, ios_meta_json=meta_json)
-    try:
-        aid, created = store.upsert_account(
-            list_id=body.list_id, username=body.username,
-            name=name, **fields)
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(
-            400, "Аккаунт с таким логином уже есть в этом списке") from exc
-    # Повторный импорт того же логина (created=False) или новая iOS-сессия:
-    # старый кэш сессии на диске надо убрать ДО первого обращения к аккаунту,
-    # иначе движок прочитает прежний session.json вместо нового токена.
-    if (not created) or ios_token:
-        _purge_sessions_for(str(body.username or "").strip())
-    return {"id": aid, "platform": platform, "created": created,
-            "ios_session": bool(ios_token),
-            "ios_model": ios_model, "status_detail": status_detail}
+    result = _save_imported_account(
+        raw_line, list_id=body.list_id, platform=body.platform,
+        engine=body.engine, batch_size=body.batch_size, note=body.note,
+        default_proxy_id=body.proxy_id)
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error") or "не удалось сохранить аккаунт")
+    aid = int(result["id"])
+    patch = {"hashtags": body.hashtags,
+             "rotate_proxy": body.rotate_proxy,
+             "enabled": int(bool(body.enabled))}
+    if result["platform"] != "ios":
+        patch["auth_mode"] = body.auth_mode
+        if body.totp_secret:
+            # A separate cookie field plus a TOTP secret has no lossless
+            # representation in the legacy colon-delimited import line.
+            patch["totp_secret"] = body.totp_secret.strip()
+    if display_name := (body.name or "").strip():
+        if display_name != username:
+            patch["name"] = display_name
+    store.update_account(aid, **patch)
+    return {"id": aid, "platform": result["platform"],
+            "created": result["created"],
+            "ios_session": result["ios_session"],
+            "ios_model": result["ios_model"],
+            "status": result["status"],
+            "status_detail": result["status_detail"]}
 
 
 @app.post("/api/accounts/bulk")
 def bulk_accounts(body: BulkAccounts):
-    """
-    Массовое добавление. Понимает и «login|pass|proxy|2fa|cookies»,
-    и маркетплейсные выгрузки: login:pass::Bearer IGT:2:..., login:pass:totp:cookies.
-    Если в строке есть рабочая сессия (sessionid + ds_user_id) — аккаунт
-    ставится в режим «только куки» и пароль не отправляется вообще.
-    """
-    from . import parser as accparser
-    added, skipped, by_source = 0, [], {}
-    total = 0
-    refreshed = 0
-    for i, raw in enumerate(body.text.strip().splitlines(), 1):
+    """Массовый импорт через ту же нормализацию и UPSERT, что и одиночный."""
+    added = refreshed = total = 0
+    skipped: list[str] = []
+    errors: list[str] = []
+    by_source: dict[str, int] = {}
+    for i, raw in enumerate((body.text or "").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         total += 1
-
-        parsed = accparser.normalize(line)
-        login = (parsed.get("username") or "").strip()
-        if not login:
-            hint = (parsed.get("error")
-                    or ("похоже на Base64, но внутри нет sessionid"
-                        if accparser.looks_like_base64(line)
-                        else "не понял логин"))
-            skipped.append(f"строка {i}: {hint}")
+        result = _save_imported_account(
+            line, list_id=body.list_id, platform=body.platform,
+            engine=body.engine, batch_size=body.batch_size,
+            note=body.note, default_proxy_id=None)
+        if not result.get("ok"):
+            message = f"строка {i}: {result.get('error') or 'ошибка импорта'}"
+            skipped.append(message)
+            errors.append(message)
             continue
-        password = parsed.get("password", "")
-        totp_secret = parsed.get("totp_secret", "")
-        cookies_raw = parsed.get("cookies", "")
-        if not password and not parsed.get("sessionid"):
-            skipped.append(f"строка {i}: нужен пароль или рабочая сессия")
-            continue
-
-        # прокси из строки: ищем отдельно, чтобы не спутать с куками.
-        # Ссылка смены IP (@https://...) хранится у прокси и у аккаунта —
-        # воркер дёрнет её через сам прокси перед входом.
-        proxy_dsn = _proxy_from_line(line)
-        rotate_url = _rotate_from_line(line)
-        proxy_id = None
-        if proxy_dsn:
-            dsn = proxies.normalize_dsn(proxy_dsn)
-            existing = next((p for p in store.proxies() if p["dsn"] == dsn), None)
-            if existing:
-                proxy_id = existing["id"]
-                if rotate_url and not existing.get("rotate_url"):
-                    store.update_proxy(proxy_id, rotate_url=rotate_url)
-            else:
-                proxy_id = store.add_proxy(f"{login}-proxy", dsn,
-                                           rotate_url=rotate_url)
-
-        # ── ПРАВИЛА ПЛАТФОРМЫ ──
-        # ios: оставляем ТОЛЬКО Bearer IGT:2. Приклеенные веб-куки
-        # (sessionid=..., csrftoken=...) и пароль отбрасываются — иначе
-        # аккаунт уйдёт в веб-вход, что для Apple API запрещено.
-        platform = accparser.platform_for(parsed, body.platform)
-        parsed["raw"] = line
-        parsed["cookies"] = cookies_raw
-        shaped = accparser.split_platform_session(parsed, platform)
-
-        if platform == "ios":
-            ios_token = shaped.get("ios_token") or ""
-            if not ios_token:
-                # аккаунт заводим, но статусом показываем, чего не хватает:
-                # он не должен молча попасть в работу
-                status = "login_required"
-                status_detail = shaped.get("status_detail") or (
-                    "Нужна iOS-сессия (Base64 / Bearer IGT:2)")
-            else:
-                status = ""
-                status_detail = ""
-            import json as _json
-            from . import device as devmod
-            from . import ios_session as iossess
-            got_uuids = shaped.get("uuids_from_token") or {}
-            _dec = iossess.decode_token(ios_token) or {}
-            _ds = str(_dec.get("ds_user_id") or "")
-            if _ds:
-                got_uuids, _ = devmod.ensure_deterministic(
-                    devmod.dump(got_uuids), _ds)
-            ok_ios, why = iossess.status_for_ios(line)
-            status = "" if ok_ios else "login_required"
-            status_detail = "" if ok_ios else why
-            # UPSERT: повторный импорт той же строки — это «освежить
-            # сессию», а не ошибка. Раньше здесь был add_account, и вторая
-            # строка падала на UNIQUE index 'idx_acc_list_name' (500).
-            _aid, _created = store.upsert_account(
-                list_id=body.list_id, username=login,
-                name=login, password="", proxy_id=proxy_id,
-                engine=body.engine, cookies="", totp_secret="",
-                auth_mode="cookies", batch_size=body.batch_size,
-                note=body.note,
-                platform="ios", ios_token=ios_token,
-                ios_model=shaped.get("ios_model", ""),
-                ios_version=shaped.get("ios_version", ""),
-                status=status, status_detail=status_detail,
-                uuids=devmod.dump(got_uuids) if got_uuids else "",
-                ios_device_json=_json.dumps(shaped.get("ios_device") or {},
-                                            ensure_ascii=False),
-                ios_ua_json=_json.dumps(shaped.get("ios_ua") or {},
-                                        ensure_ascii=False),
-                ios_app_json=_json.dumps(shaped.get("ios_app") or {},
-                                         ensure_ascii=False),
-                ios_meta_json=_json.dumps(
-                    shaped.get("ios_session_meta") or {}, ensure_ascii=False))
-            if _created:
-                added += 1
-            else:
-                refreshed += 1
-            # повторный импорт = «освежить сессию»: старый кэш на диске
-            # надо убрать, иначе движок прочитает прежний session.json
-            if (not _created) or ios_token:
-                _purge_sessions_for(login)
-            src = shaped.get("source", "iOS-сессия")
-            by_source[src] = by_source.get(src, 0) + 1
-            if not ios_token:
-                skipped.append(
-                    f"{login}: добавлен без iOS-сессии — "
-                    f"нужна Base64 / Bearer IGT:2")
-            continue
-
-        auth_mode = accparser.auth_mode_for(parsed)
-        _aid, _created = store.upsert_account(
-            list_id=body.list_id, username=login,
-            name=login, password=password,
-            proxy_id=proxy_id, engine=body.engine,
-            cookies=cookies_raw, totp_secret=totp_secret,
-            auth_mode=auth_mode, batch_size=body.batch_size,
-            note=body.note, platform="android")
-        if _created:
+        if result.get("created"):
             added += 1
         else:
             refreshed += 1
-        if (not _created) or cookies_raw:
-            _purge_sessions_for(login)
-        src = parsed.get("source", "login:pass")
-        by_source[src] = by_source.get(src, 0) + 1
+        source = str(result.get("source") or "импорт")
+        by_source[source] = by_source.get(source, 0) + 1
+        if result.get("platform") == "ios" and not result.get("ios_session"):
+            skipped.append(
+                f"{result['username']}: добавлен без iOS-сессии — "
+                "нужна Base64 / Bearer IGT:2")
 
-    # errors — то же, что skipped: интерфейс списков читал skipped,
-    # форма «Аккаунты» читает errors. Отдаём оба, ничего не теряем.
     return {"added": added, "refreshed": refreshed, "total": total,
-            "skipped": skipped, "errors": skipped, "sources": by_source}
+            "skipped": skipped, "errors": errors, "sources": by_source}
 
 
 # Хост — доменное имя, поддомен или IPv4. Провайдеры вроде niceproxy.io
@@ -556,7 +395,7 @@ _PORT = r"\d{2,5}"
 
 _RE_ROTATE = re.compile(r"@(https?://[^\s|;\"'`]+)")
 _RE_URL_PROXY = re.compile(
-    rf"(?:socks5h|socks5|socks4a|socks4|https|http)://[^\s|;\"'`]+")
+    r"(?:socks5h|socks5|socks4a|socks4|https|http)://[^\s|;\"'`]+")
 _RE_BARE = re.compile(rf"\b{_HOST_OR_IP}:{_PORT}\b")
 
 
@@ -672,6 +511,197 @@ def _rotate_from_line(line: str) -> str:
     """Достаёт ссылку смены IP: @https://... или отдельное поле."""
     m = _RE_ROTATE.search(line or "")
     return m.group(1) if m else ""
+
+
+def _save_imported_account(raw_line: str, *, list_id: int, platform: str,
+                           engine: str, batch_size: int, note: str,
+                           default_proxy_id: int | None = None) -> dict:
+    """Единая точка импорта/UPSERT для всех account-import endpoints.
+
+    iOS-сессия считается валидной ровно по `status_for_ios`: KODA может
+    держать ds_user_id только во вложенном session/token, поэтому пароль
+    и верхнеуровневый sessionid не являются обязательными. Все известные
+    блоки дампа (включая нестандартные) сохраняются в account JSON-полях.
+    """
+    from . import device as devmod
+    from . import ios_session as iossess
+    from . import parser as accparser
+
+    line = str(raw_line or "").strip()
+    if not line:
+        return {"ok": False, "error": "пустая строка"}
+    parsed = accparser.normalize(line)
+    parsed["raw"] = line
+    login = str(parsed.get("username") or "").strip().lstrip("@")
+    if not login:
+        hint = (parsed.get("error") or
+                ("похоже на Base64, но внутри нет sessionid"
+                 if accparser.looks_like_base64(line) else "не понял логин"))
+        return {"ok": False, "error": hint}
+
+    requested_platform = str(platform or "ios").strip().lower()
+    if requested_platform not in ("ios", "android"):
+        requested_platform = "ios"
+    platform = accparser.platform_for(parsed, requested_platform)
+    shaped = accparser.split_platform_session(parsed, platform)
+    proxy_id = default_proxy_id
+    proxy_dsn = _proxy_from_line(line)
+    rotate_url = _rotate_from_line(line)
+    if proxy_dsn:
+        dsn = proxies.normalize_dsn(proxy_dsn)
+        if dsn:
+            existing_proxy = next(
+                (p for p in store.proxies() if p.get("dsn") == dsn), None)
+            if existing_proxy:
+                proxy_id = int(existing_proxy["id"])
+                if rotate_url and not existing_proxy.get("rotate_url"):
+                    store.update_proxy(proxy_id, rotate_url=rotate_url)
+            else:
+                proxy_id = store.add_proxy(
+                    f"{login}-proxy", dsn, rotate_url=rotate_url)
+    elif rotate_url and proxy_id:
+        existing_proxy = next(
+            (p for p in store.proxies()
+             if int(p.get("id") or 0) == int(proxy_id)), None)
+        if existing_proxy and not existing_proxy.get("rotate_url"):
+            store.update_proxy(int(proxy_id), rotate_url=rotate_url)
+
+    status = "new"
+    status_detail = ""
+    session_ok = False
+    ios_token = ""
+    ios_model = ios_version = ""
+    uuids_json = ""
+    device_json = ua_json = app_json = meta_json = ""
+    ds_user_id = str(parsed.get("ds_user_id") or "")
+
+    if platform == "ios":
+        dump = iossess.decode_dump(line)
+        ios_token = (str(shaped.get("ios_token") or dump.get("token")
+                     or iossess.extract_token(line)).strip())
+        session_ok, why = iossess.status_for_ios(line)
+        session_ok = bool(session_ok and ios_token)
+        status = "new" if session_ok else "login_required"
+        status_detail = "" if session_ok else (
+            why or "Нужна iOS-сессия (Base64 / Bearer IGT:2)")
+
+        # Сохраняем оригинальные поля каждого стандартного блока и
+        # дополняем только отсутствующие канонические значения. Так
+        # новые/неизвестные поля KODA не теряются при следующем запуске.
+        dev_block = dict(dump.get("device") or {})
+        for key, value in (iossess.device_from_dump(dump) or {}).items():
+            if value and not dev_block.get(key):
+                dev_block[key] = value
+        ua_block = dict(dump.get("ua_profile") or {})
+        for key, value in (iossess.ua_from_dump(dump) or {}).items():
+            if value and not ua_block.get(key):
+                ua_block[key] = value
+        app_block = dict(dump.get("app") or {})
+        for key, value in (iossess.app_from_dump(dump) or {}).items():
+            if value and not app_block.get(key):
+                app_block[key] = value
+        session_block = dict(dump.get("session") or {})
+        for key, value in (iossess.session_from_dump(dump) or {}).items():
+            if value and not session_block.get(key):
+                session_block[key] = value
+        if ios_token and not session_block.get("authorization"):
+            session_block["authorization"] = ios_token
+        ds_user_id = str(
+            session_block.get("ds_user_id")
+            or (iossess.decode_token(ios_token) or {}).get("ds_user_id")
+            or ds_user_id)
+
+        # Остальные блоки и корневые/cookie данные также переживают
+        # цикл БД → NativeIosClient. dump_from_account распакует их.
+        extra_blocks = {
+            key: value for key, value in dump.items()
+            if key not in {"session", "device", "ua_profile", "app",
+                           "token", "cookies", "_root"}
+        }
+        if extra_blocks:
+            session_block["_dump_blocks"] = extra_blocks
+        if isinstance(dump.get("_root"), dict) and dump["_root"]:
+            session_block["_dump_root"] = dump["_root"]
+        if dump.get("cookies"):
+            session_block["_dump_cookies"] = dump["cookies"]
+
+        model_data = (iossess.device_from_dump(dump) if dump else {})
+        token_device = iossess.device_from_token(ios_token) if ios_token else {}
+        ios_model = str(model_data.get("model") or token_device.get("model") or "")
+        ios_version = str(model_data.get("ios_version")
+                          or token_device.get("ios_version") or "")
+        uuids = iossess.uuids_from_token(line) or {}
+        for key in iossess.UUID_KEYS:
+            value = dev_block.get(key)
+            if value and not uuids.get(key):
+                uuids[key] = str(value).strip()
+        if ds_user_id and not uuids.get("ds_user_id"):
+            uuids["ds_user_id"] = ds_user_id
+        uuids = iossess.normalize_uuids(uuids)
+        if ds_user_id:
+            uuids, _ = devmod.ensure_deterministic(devmod.dump(uuids),
+                                                   ds_user_id)
+        uuids_json = devmod.dump(uuids) if uuids else ""
+        device_json = json.dumps(dev_block, ensure_ascii=False)
+        ua_json = json.dumps(ua_block, ensure_ascii=False)
+        app_json = json.dumps(app_block, ensure_ascii=False)
+        meta_json = json.dumps(session_block, ensure_ascii=False)
+        fields = dict(
+            password="", proxy_id=proxy_id, engine=engine,
+            batch_size=batch_size, note=note, platform="ios",
+            cookies="", totp_secret="", auth_mode="cookies",
+            ios_token=ios_token, ios_model=ios_model,
+            ios_version=ios_version, status=status,
+            status_detail=status_detail, uuids=uuids_json,
+            ios_device_json=device_json, ios_ua_json=ua_json,
+            ios_app_json=app_json, ios_meta_json=meta_json,
+            _session_ok=session_ok,
+        )
+    else:
+        password = str(parsed.get("password") or "")
+        cookies = str(parsed.get("cookies") or "")
+        totp_secret = str(parsed.get("totp_secret") or "")
+        session_ok = bool(password or accparser.needs_password(parsed)
+                          or cookies)
+        status = "new" if session_ok else "login_required"
+        status_detail = "" if session_ok else "нужен пароль или сессия"
+        fields = dict(
+            password=password, proxy_id=proxy_id, engine=engine,
+            batch_size=batch_size, note=note, platform="android",
+            cookies=cookies, totp_secret=totp_secret,
+            auth_mode=accparser.auth_mode_for(parsed),
+            status=status, status_detail=status_detail,
+            _session_ok=session_ok,
+        )
+
+    try:
+        aid, created = store.upsert_account(
+            list_id=int(list_id or 0), username=login,
+            name=login, **fields)
+    except sqlite3.IntegrityError as exc:
+        return {"ok": False, "error": str(exc)[:160], "username": login}
+
+    if ds_user_id:
+        store.update_account(aid, ig_user_id=ds_user_id)
+    if platform == "ios":
+        # Первый импорт может быть без id, поэтому UUID сохраняются
+        # сразу; ensure_account_uuids ещё раз проверяет и дополняет старые
+        # записи, не перезаписывая найденные значения.
+        try:
+            saved = store.account(aid) or {}
+            iossess.ensure_account_uuids(saved, store)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("UUID импортированного аккаунта %s не сохранены: %s",
+                        login, exc)
+    if (not created) or ios_token or fields.get("cookies"):
+        _purge_sessions_for(login)
+    return {"ok": True, "id": aid, "username": login,
+            "platform": platform, "created": bool(created),
+            "refreshed": not bool(created),
+            "ios_session": bool(ios_token and session_ok),
+            "ios_model": ios_model, "status": status,
+            "status_detail": status_detail,
+            "source": parsed.get("source", "login:pass")}
 
 
 @app.put("/api/accounts/{aid}")
@@ -1121,13 +1151,24 @@ def _config_readiness(cfg: dict) -> dict:
         accounts = [a for a in accounts if a["id"] in wanted] or accounts
     # живой для залива: чекпоинт сюда НЕ входит — пока вход не подтверждён
     # с телефона, публиковать нельзя. Но и «мёртвым» аккаунт не считается.
-    live = [a for a in accounts if a.get("enabled") and
-            a.get("status") not in ("error", "challenge", "checkpoint",
-                                    "login_required")]
+    from . import ios_session as iossess
+    live = []
+    for account in accounts:
+        if (not account.get("enabled") or
+                account.get("status") in ("error", "challenge", "checkpoint",
+                                           "login_required")):
+            continue
+        platform = str(account.get("platform") or "ios").lower()
+        if platform == "ios" and not iossess.extract_token(
+                str(account.get("ios_token") or "")):
+            # iOS-движок никогда не переключается на пароль/веб-куки.
+            # Сессия обязана быть именно в accounts.ios_token.
+            continue
+        live.append(account)
     if not alist_id:
         problems.append("не выбран список аккаунтов")
     elif not live:
-        problems.append("в списке нет живых аккаунтов")
+        problems.append("в списке нет живых аккаунтов с пригодной сессией")
 
     proxies_count = 0
     if source == "proxy9":
@@ -1357,13 +1398,18 @@ def _task_runner(tid: int, cfg: dict, account_ids: list[int],
         while waited < 60 * 60 * 6:
             time.sleep(2)
             waited += 2
-            pend = [j for j in store.jobs(limit=500)
-                    if int(j.get("task_id") or 0) == int(tid)
-                    and j.get("status") in ("pending", "running")]
+            # Не загружаем список jobs с лимитом 500: большая пачка могла
+            # оставить «хвост» невидимым и закрыть задачу раньше публикаций.
+            # Счётчик берём напрямую из SQLite — это O(1) и не зависит от
+            # размера остальных задач.
+            active_jobs = store.conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE task_id=?"
+                " AND status IN ('pending','running')", (int(tid),)
+            ).fetchone()[0]
             st = store.task(tid) or {}
             if st.get("status") == "stopping":
                 break
-            if not pend:
+            if not int(active_jobs or 0):
                 break
         st = store.task(tid) or {}
         final = "stopped" if st.get("status") in ("stopping", "stopped") else "done"
@@ -1880,125 +1926,47 @@ def account_list_dupes_delete(lid: int, body: dict | None = None):
 
 @app.post("/api/account-lists/{lid}/bulk")
 def account_list_bulk(lid: int, body: dict | None = None):
-    """Массовое добавление аккаунтов ИМЕННО в этот список."""
-    from . import parser as accparser
+    """Массовое добавление в список через общий импортёр/UPSERT."""
     data = body or {}
-    text = (data.get("text") or "").strip()
+    text = str(data.get("text") or "").strip()
     if not store.account_list(lid):
         raise HTTPException(404, "список не найден")
     if not text:
         raise HTTPException(400, "пусто")
 
-    added, skipped, by_source = 0, [], {}
-    total = 0
-    # сколько существующих записей обновлено. Переменная объявлена ДО
-    # цикла: филиал «andro» её не трогает, а ответ читает — без этого
-    # весь импорт падал с NameError уже ПОСЛЕ сохранения аккаунтов.
-    refreshed = 0
+    added = refreshed = total = 0
+    skipped: list[str] = []
+    errors: list[str] = []
+    by_source: dict[str, int] = {}
     for i, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         total += 1
-        parsed = accparser.normalize(line)
-        login = (parsed.get("username") or "").strip()
-        if not login:
-            hint = (parsed.get("error")
-                    or ("похоже на Base64, но внутри нет sessionid"
-                        if accparser.looks_like_base64(line)
-                        else "не понял логин"))
-            skipped.append(f"строка {i}: {hint}")
+        result = _save_imported_account(
+            line, list_id=lid, platform=str(data.get("platform") or "ios"),
+            engine=str(data.get("engine") or "api"),
+            batch_size=int(data.get("batch_size") or 0),
+            note=str(data.get("note") or ""),
+            default_proxy_id=data.get("proxy_id"))
+        if not result.get("ok"):
+            message = f"строка {i}: {result.get('error') or 'ошибка импорта'}"
+            skipped.append(message)
+            errors.append(message)
             continue
-        if not parsed.get("password") and not parsed.get("sessionid"):
-            skipped.append(f"строка {i}: нужен пароль или рабочая сессия")
-            continue
-        # Дубли внутри ЭТОГО списка не добавляем — иначе они размножатся
-        # при каждом импорте. Дубли из других списков и уже заливавшиеся
-        # добавляем намеренно: их потом находит проверка «Проверить на дубли»
-        # и подсвечивает бейджами. Так пользователь сам решает, что удалять.
-        # Дубль в этом списке больше НЕ ошибка: повторный импорт той же
-        # строки должен обновить сессию существующей записи (UPSERT).
-        # Раньше здесь стоял continue, и «освежить» аккаунт было нельзя —
-        # приходилось удалять и заводить заново.
-        # ── ПРАВИЛА ПЛАТФОРМЫ ──
-        # ios: сохраняем ТОЛЬКО Bearer IGT:2. Приклеенные веб-куки
-        # (sessionid, csrftoken, mid, rur...) и пароль отбрасываются —
-        # иначе аккаунт уйдёт в веб-вход, что для Apple API запрещено.
-        platform = accparser.platform_for(parsed, data.get("platform") or "ios")
-        parsed["raw"] = line
-        shaped = accparser.split_platform_session(parsed, platform)
-
-        if platform == "ios":
-            import json as _json
-            from . import device as devmod
-            from . import ios_session as iossess
-            tok = shaped.get("ios_token") or ""
-            got_uuids = shaped.get("uuids_from_token") or {}
-            _dec = iossess.decode_token(tok) or {}
-            _ds = str(_dec.get("ds_user_id") or "")
-            if _ds:
-                got_uuids, _ = devmod.ensure_deterministic(
-                    devmod.dump(got_uuids), _ds)
-            ok_ios, why = iossess.status_for_ios(line)
-            status = "" if ok_ios else "login_required"
-            status_detail = "" if ok_ios else why
-            fields = dict(
-                password="", cookies="", totp_secret="", auth_mode="cookies",
-                note=data.get("note") or "",
-                platform="ios", ios_token=tok,
-                ios_model=shaped.get("ios_model", ""),
-                ios_version=shaped.get("ios_version", ""),
-                status=status, status_detail=status_detail,
-                uuids=devmod.dump(got_uuids) if got_uuids else "",
-                # полный дамп: устройство, UA-профиль, приложение, мета
-                ios_device_json=_json.dumps(shaped.get("ios_device") or {},
-                                            ensure_ascii=False),
-                ios_ua_json=_json.dumps(shaped.get("ios_ua") or {},
-                                        ensure_ascii=False),
-                ios_app_json=_json.dumps(shaped.get("ios_app") or {},
-                                         ensure_ascii=False),
-                ios_meta_json=_json.dumps(shaped.get("ios_session_meta") or {},
-                                          ensure_ascii=False),
-            )
-            # UPSERT: повторный импорт освежает сессию, а не падает с
-            # UNIQUE constraint failed: index 'idx_acc_list_name'
-            try:
-                aid, created = store.upsert_account(
-                    list_id=lid, username=login, name=login, **fields)
-            except sqlite3.IntegrityError as exc:
-                skipped.append(f"{login}: конфликт списка ({exc})")
-                continue
-            if not created:
-                refreshed += 1
-            if not tok:
-                skipped.append(
-                    f"{login}: добавлен без iOS-сессии — нужна "
-                    f"Base64 / Bearer IGT:2")
-            if (not created) or tok:
-                _purge_sessions_for(login)
+        if result.get("created"):
+            added += 1
         else:
-            aid = store.add_account(
-                name=login, username=login, password=parsed.get("password", ""),
-                list_id=lid,
-                cookies=parsed.get("cookies", ""),
-                totp_secret=parsed.get("totp_secret", ""),
-                auth_mode=accparser.auth_mode_for(parsed),
-                note=data.get("note") or "",
-                platform="android",
-            )
-            if parsed.get("cookies"):
-                _purge_sessions_for(login)
-        # ds_user_id из сессии — чтобы работала проверка на дубли
-        if parsed.get("ds_user_id"):
-            store.update_account(aid, ig_user_id=parsed["ds_user_id"])
-        added += 1
-        src = parsed.get("source", "login:pass")
-        by_source[src] = by_source.get(src, 0) + 1
+            refreshed += 1
+        source = str(result.get("source") or "импорт")
+        by_source[source] = by_source.get(source, 0) + 1
+        if result.get("platform") == "ios" and not result.get("ios_session"):
+            skipped.append(
+                f"{result['username']}: добавлен без iOS-сессии — "
+                "нужна Base64 / Bearer IGT:2")
 
-    # errors — то же, что skipped: интерфейс списков читал skipped,
-    # форма «Аккаунты» читает errors. Отдаём оба, ничего не теряем.
-    return {"added": added, "total": total, "skipped": skipped,
-            "errors": skipped, "sources": by_source}
+    return {"added": added, "refreshed": refreshed, "total": total,
+            "skipped": skipped, "errors": errors, "sources": by_source}
 
 
 # ================= СПИСКИ ПРОКСИ =================
@@ -2278,59 +2246,105 @@ def checker_stop():
 
 @app.post("/api/checker/import-live")
 def checker_import_live(body: dict | None = None):
-    """
-    Переносит живые аккаунты в базу для залива.
+    """Импортировать живые строки чекера через общий UPSERT."""
+    import base64
 
-    Куки уже распарсены и (если вход был по паролю) обновлены свежей
-    сессией — аккаунт сразу готов к заливу без повторного логина.
-    """
     job = _checker_state.get("job")
     if job is None:
         raise HTTPException(400, "нет результатов проверки")
-
     live = [r for r in job.rows if r.status == "live"]
     if not live:
-        return {"added": 0, "skipped": [], "reason": "живых нет"}
+        return {"added": 0, "refreshed": 0, "skipped": [], "errors": [],
+                "reason": "живых нет"}
 
-    added, skipped = 0, []
-    for r in live:
-        name = (r.username or r.login or "").strip()
-        if not name:
+    added = refreshed = 0
+    skipped: list[str] = []
+    errors: list[str] = []
+    for row in live:
+        login = str(row.username or row.login or "").strip().lstrip("@")
+        if not login:
             skipped.append("строка без логина")
             continue
-        if store.account_by_name(name):
-            skipped.append(f"{name}: уже в базе")
-            continue
+        # На iOS передаём все сохранённые блоки вместе со свежим token.
+        # Для обычного чекера восстанавливаем сырой формат с обновлёнными
+        # cookies, а не импортируем устаревшее значение из исходной строки.
+        if row.ios_token:
+            def _json_dict(value):
+                try:
+                    parsed = json.loads(value or "{}")
+                    return parsed if isinstance(parsed, dict) else {}
+                except Exception:  # noqa: BLE001
+                    return {}
+            session = _json_dict(row.ios_meta_json)
+            session["authorization"] = row.ios_token
+            if row.ds_user_id:
+                session.setdefault("ds_user_id", row.ds_user_id)
+            dump = {"session": session,
+                    "device": _json_dict(row.ios_device_json),
+                    "ua_profile": _json_dict(row.ios_ua_json),
+                    "app": _json_dict(row.ios_app_json)}
+            if row.uuids:
+                dump["uuids"] = _json_dict(row.uuids)
+            encoded = base64.b64encode(json.dumps(
+                dump, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")).decode("ascii")
+            raw_line = f"{login}::{encoded}"
+            selected_platform = "ios"
+        else:
+            password = str(row.password or "")
+            cookies = str(row.cookies or "")
+            raw_line = (f"{login}:{password}::{cookies}" if cookies
+                        else f"{login}:{password}" if password else login)
+            selected_platform = "android"
+        # CheckerRow.proxy is intentionally masked for display, so prefer
+        # the original input line to recover proxy credentials and a rotate
+        # URL. `_save_imported_account` will normalize/create the proxy.
+        source_proxy = _proxy_from_line(row.raw or "")
+        source_rotate = _rotate_from_line(row.raw or "")
+        if source_proxy:
+            raw_line += f"|{source_proxy}"
+        elif row.proxy:
+            raw_line += f"|{row.proxy}"
+        if source_rotate:
+            raw_line += f" @{source_rotate}"
+
         try:
-            aid = store.add_account(
-                name=name, username=name, password=r.password,
-                engine="api",
-                cookies=r.cookies, totp_secret=r.totp,
-                auth_mode="cookies" if r.cookies else "auto",
-            )
-            store.update_account(aid, followers=r.followers, status="ok",
-                                 status_detail="проверен чекером")
-            # статистику, собранную чекером, сразу кладём в базу —
-            # чтобы после импорта не гонять аккаунт повторно
+            result = _save_imported_account(
+                raw_line, list_id=int((body or {}).get("list_id") or 0),
+                platform=selected_platform, engine="api", batch_size=0,
+                note="", default_proxy_id=None)
+            if not result.get("ok"):
+                message = f"{login}: {result.get('error') or 'ошибка импорта'}"
+                errors.append(message)
+                continue
+            aid = int(result["id"])
+            if result.get("created"):
+                added += 1
+            else:
+                refreshed += 1
+            store.update_account(aid, followers=int(row.followers or 0),
+                                 status="ok", status_detail="проверен чекером")
             try:
-                if aid:
-                    store.save_account_stats(aid, {
-                        "followers": r.followers,
-                        "following": r.following,
-                        "media_count": r.media_count,
-                        "total_likes": r.reels_likes,
-                        "total_views": r.reels_views,
-                        "total_comments": 0,
-                        "posts_24h": 0,
-                    })
+                store.save_account_stats(aid, {
+                    "followers": row.followers,
+                    "following": row.following,
+                    "media_count": row.media_count,
+                    "total_likes": row.reels_likes,
+                    "total_views": row.reels_views,
+                    "total_comments": 0,
+                    "posts_24h": 0,
+                })
             except Exception as exc:  # noqa: BLE001
                 store.log(aid, "warn", f"статистика чекера не легла: {exc}")
-            added += 1
+            if result.get("platform") == "ios" and not result.get("ios_session"):
+                skipped.append(f"{login}: добавлен без iOS-сессии")
         except Exception as exc:  # noqa: BLE001
-            skipped.append(f"{name}: {str(exc)[:80]}")
+            errors.append(f"{login}: {str(exc)[:120]}")
 
-    store.log(None, "info", f"чекер: в базу добавлено {added} живых")
-    return {"added": added, "skipped": skipped, "total_live": len(live)}
+    store.log(None, "info", f"чекер: в базу добавлено {added}, обновлено {refreshed}")
+    return {"added": added, "refreshed": refreshed,
+            "skipped": skipped, "errors": errors,
+            "total_live": len(live)}
 
 
 @app.get("/api/checker/export/{kind}")
@@ -2688,20 +2702,29 @@ def _public_account(a: dict) -> dict:
     out["platform"] = platform
     token = iossess.extract_token(
         str(a.get("ios_token") or a.get("cookies") or ""))
+    description = iossess.describe_account(a)
     out["has_ios_session"] = bool(token)
     out["ios_session_len"] = len(token)
-    model = str(a.get("ios_model") or "")
-    if not model and token:
-        model = (iossess.device_from_token(token) or {}).get("model", "")
+    device = description.get("device") or {}
+    model = str(device.get("model") or a.get("ios_model") or "")
     out["ios_model"] = model
-    out["ios_model_label"] = (iossess.APPLE_CODES.get(model, model)
-                              if model else "")
-    ver = str(a.get("ios_version") or "")
-    if not ver and token:
-        ver = (iossess.device_from_token(token) or {}).get("ios_version", "")
-    out["ios_version"] = ver
-    # сам токен убираем из ответа
-    out["ios_token"] = ""
+    out["ios_model_label"] = (description.get("model_label")
+                              or (iossess.APPLE_CODES.get(model, model)
+                                  if model else ""))
+    out["ios_version"] = str(device.get("ios_version")
+                             or a.get("ios_version") or "")
+    out["ios_uuid_count"] = int(description.get("uuid_count") or 0)
+    out["ios_ua_version"] = str(description.get("ua_version") or "")
+    out["ios_build_number"] = str(description.get("build_number") or "")
+    out["ios_app_id"] = str(description.get("app_id") or "")
+    # Секреты и устойчивые device identifiers не нужны интерфейсу.
+    # `ios_meta_json` содержит authorization/sessionid/csrf, а полный
+    # device JSON и uuids связывают запись с конкретным устройством.
+    # До общего describe_account они случайно уходили наружу через
+    # `out = dict(a)` даже при замаскированном ios_token.
+    for secret_key in ("ios_token", "ios_meta_json", "ios_device_json",
+                       "ios_ua_json", "ios_app_json", "uuids"):
+        out.pop(secret_key, None)
     if a.get("cookies"):
         try:
             from .cookies import parse, summary
@@ -4777,8 +4800,10 @@ def stats_filtered(account_list_id: int = 0, preset_id: int = 0):
         # которые по нему уже заливали
         logins = {h["account_login"] for h in store._all(
             "SELECT DISTINCT account_login FROM published_history"
-            " WHERE preset_id = ?", (preset_id,))}
-        rows = [r for r in rows if r.get("username") in logins]
+            " WHERE preset_id = ? AND COALESCE(is_post,1)=1", (preset_id,))}
+        low_logins = {str(login or "").lower() for login in logins}
+        rows = [r for r in rows
+                if str(r.get("username") or "").lower() in low_logins]
     return {"rows": rows}
 
 

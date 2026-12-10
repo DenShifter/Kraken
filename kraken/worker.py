@@ -3364,7 +3364,8 @@ class Runner:
         try:
             rows = self.store._all(
                 "SELECT COUNT(*) AS n FROM published_history"
-                " WHERE preset_id = ? AND account_login = ?",
+                " WHERE preset_id = ? AND LOWER(account_login) = LOWER(?)"
+                " AND COALESCE(is_post,1)=1",
                 (pid, acc.get("username") or acc.get("name") or ""))
             done = int((rows[0] or {}).get("n") or 0) if rows else 0
             if done >= plan and not acc.get("exhausted"):

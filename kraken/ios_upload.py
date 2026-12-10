@@ -1094,27 +1094,109 @@ def upload_video_native(cl, upload_id: str, video_bytes: bytes,
 
 
 def publish_reel(cl, upload_id: str, caption: str, video_meta: dict,
-                 session_uuids: dict | None = None) -> dict:
+                 session_uuids: dict | None = None, show_in_grid=None,
+                 tz_name: str = "") -> dict:
     """Шаг 3 — публикация: `POST /api/v1/media/configure_to_clips/?video=1`."""
     u = session_uuids
     if u is None:
         u = dict(getattr(cl, "uuids", {}) or {})
-    return cl.configure_clips(upload_id, caption, video_meta, u)
+    return cl.configure_clips(upload_id, caption, video_meta, u,
+                              show_in_grid=show_in_grid, tz_name=tz_name)
 
 
-def upload_reel(cl, *, upload_id: str, video_bytes: bytes,
-                cover_bytes: bytes, caption: str, video_meta: dict,
-                transcode_wait=TRANSCODE_WAIT) -> dict:
+def make_upload_id() -> str:
+    """Единый `upload_id` на все шаги залива — строкой миллисекунд."""
+    return str(int(time.time() * 1000))
+
+
+def extract_cover_frame(video_bytes: bytes) -> bytes:
     """
-    Полная нативная цепочка Reels из трёх запросов.
+    Первый кадр ролика в JPEG — если своей обложки нет.
 
-    Возвращает тело ответа `configure_to_clips` (в нём `media_id`/`code`
-    опубликованного ролика). Между выгрузкой видео и публикацией — пауза
-    транскодинга: приложение приходит к configure через 3–6 с, иначе
-    сервер отвечает «видео ещё не готово».
+    Обложка для Reels обязательна: без неё `configure_to_clips`
+    отклоняет клип. Кадр берём через ffmpeg (тот же путь, что и
+    `_ensure_thumb` в движке).
     """
-    upload_cover(cl, upload_id, cover_bytes, video_meta)
-    upload_video_native(cl, upload_id, video_bytes, video_meta)
+    if not video_bytes:
+        return b""
+    import shutil
+    import tempfile
+    from . import media as _media
+    tmp = Path(tempfile.mkdtemp(prefix="kr_cover_"))
+    try:
+        src = tmp / "src.mp4"
+        src.write_bytes(video_bytes)
+        dst = tmp / "cover.jpg"
+        path, _how = _media.frame_for_upload(src, dst, 0.0)
+        data = Path(path).read_bytes()
+        return data if data else b""
+    except Exception as exc:  # noqa: BLE001
+        log.debug("обложка из кадра не собралась: %s", exc)
+        return b""
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# Признаки «видео ещё транскодируется» — такие ответы не роняют задачу,
+# а заставляют подождать и повторить configure.
+_TRANSCODE_MARKERS = (
+    "transcode not finished",
+    "transcode_not_finished",
+    "media_needs_reupload",
+    "please wait a few minutes",
+    "video not finished",
+    "not finished processing",
+    "processing",
+)
+
+
+def _is_transcode_pending(exc: Exception) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if any(marker in text for marker in _TRANSCODE_MARKERS):
+        return True
+    response = getattr(exc, "response", None)
+    status = int(getattr(response, "status_code", 0) or 0)
+    body = str(getattr(response, "text", "") or "").lower()
+    if status == 202:
+        return True
+    if status == 400 and any(marker in body for marker in _TRANSCODE_MARKERS):
+        return True
+    return False
+
+
+def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
+                  cover_bytes: bytes = b"", upload_id: str = "",
+                  waterfall_id: str = "", session_uuids: dict | None = None,
+                  transcode_wait=TRANSCODE_WAIT,
+                  configure_attempts: int = 5,
+                  show_in_grid=None, tz_name: str = "") -> dict:
+    """
+    Полный нативный конвейер Reels.
+
+    Порядок:
+      1. `upload_id` = строка миллисекунд, `waterfall_id` = uuid4;
+      2. обложка: своя, либо первый кадр через ffmpeg;
+      3. ролик: `GET` + `POST /rupload_igvideo/{upload_id}`;
+      4. пауза транскодинга 3–6 с;
+      5. `configure_to_clips` — до 5 попыток с паузой 4–8 с, пока
+         Instagram отвечает «транскодирование не завершено».
+
+    JSON-ручка `/upload_settings/` не вызывается: нативная цепочка
+    инициализирует только бинарные rupload-ручки.
+    """
+    uid = str(upload_id or "").strip() or make_upload_id()
+    wf = str(waterfall_id or "").strip() or str(uuid.uuid4())
+    meta = dict(video_meta or {})
+    cover = cover_bytes or b""
+    if not cover:
+        cover = extract_cover_frame(video_bytes)
+
+    # Обложка — сразу на бинарный адрес. Настроек загрузки нативный
+    # клиент не вызывает: веб-`/upload_settings/` с JSON давал
+    # 403 login_required (живой лог v2.1.6).
+    upload_cover(cl, uid, cover, meta)
+    upload_video_native(cl, uid, video_bytes, meta, wf)
+
     try:
         low = float(transcode_wait[0])
         high = float(transcode_wait[1])
@@ -1122,4 +1204,41 @@ def upload_reel(cl, *, upload_id: str, video_bytes: bytes,
         low, high = TRANSCODE_WAIT
     if high > 0:
         time.sleep(random.uniform(low, high))
-    return publish_reel(cl, upload_id, caption, video_meta)
+
+    attempts = max(1, int(configure_attempts or 5))
+    last: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return publish_reel(cl, uid, caption, meta, session_uuids,
+                                show_in_grid=show_in_grid, tz_name=tz_name)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if not _is_transcode_pending(exc) or attempt >= attempts:
+                raise
+            delay = random.uniform(4.0, 8.0)
+            log.info("транскодинг не завершён — жду %.1fс (попытка %d/%d)",
+                     delay, attempt, attempts)
+            time.sleep(delay)
+    if last is not None:
+        raise last
+    raise RuntimeError("configure_to_clips не выполнен")
+
+
+
+
+
+def upload_reel(cl, *, upload_id: str, video_bytes: bytes,
+                cover_bytes: bytes, caption: str, video_meta: dict,
+                transcode_wait=TRANSCODE_WAIT, show_in_grid=None,
+                tz_name: str = "") -> dict:
+    """
+    Полная нативная цепочка Reels (обложка → ролик → публикация).
+
+    Возвращает тело ответа `configure_to_clips` (в нём `media_id`/`code`
+    опубликованного ролика). Между выгрузкой видео и публикацией — пауза
+    транскодинга, затем до 5 попыток configure с паузой 4–8 с.
+    """
+    return publish_reels(cl, video_bytes=video_bytes, caption=caption,
+                         video_meta=video_meta, cover_bytes=cover_bytes,
+                         upload_id=upload_id, transcode_wait=transcode_wait,
+                         show_in_grid=show_in_grid, tz_name=tz_name)

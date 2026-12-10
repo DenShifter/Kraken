@@ -47,7 +47,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 log = logging.getLogger("kraken.tls")
 
@@ -745,7 +745,8 @@ class IosSession:
     """
 
     def __init__(self, profile: str = "", proxy: str = "",
-                 verify: bool = False, http_version: int = DEFAULT_HTTP_VERSION):
+                 verify: bool = False, http_version: int = DEFAULT_HTTP_VERSION,
+                 on_state_update=None):
         if not curl_cffi_available():
             raise TransportUnavailable(
                 "curl_cffi не установлен — работать без отпечатка Safari "
@@ -813,6 +814,11 @@ class IosSession:
                       "android_params_blocked": 0}
         self._proxy = ""
         self._proxies: dict[str, str] = {}
+        # Колбэк сохранения состояния в БД: вызывается, когда Instagram
+        # прислала свежие `ig-set-*`. Так новый токен и метаданные не
+        # теряются между запусками и не переизобретаются при каждом
+        # пересоздании клиента.
+        self._on_state_update = on_state_update
         if not proxy:
             raise TransportUnavailable("прямой выход запрещён: proxy не задан")
         self.set_proxy(proxy)
@@ -878,50 +884,65 @@ class IosSession:
         self._verify = value
         try:
             self._session.verify = value
+            options = self._curl_options_for_verify(value)
+            self._curl_options = options
+            # curl_cffi applies curl_options after verify_list; stale
+            # SSL_VERIFYPEER=0 would otherwise override a new verify=True.
+            self._session.curl_options.clear()
+            self._session.curl_options.update(options)
         except Exception:  # noqa: BLE001
             pass
+
+    def _curl_options_for_verify(self, verify):
+        """Keep explicit libcurl TLS flags aligned with Session.verify."""
+        co = __import__("curl_cffi").CurlOpt
+        options = dict(self._curl_options)
+        verify_options = (co.SSL_VERIFYPEER, co.SSL_VERIFYHOST,
+                          co.PROXY_SSL_VERIFYPEER, co.PROXY_SSL_VERIFYHOST)
+        if verify:
+            for option in verify_options:
+                options.pop(option, None)
+        else:
+            options.update({option: 0 for option in verify_options})
+        return options
 
     def _recreate_transport(self) -> None:
         """Recreate curl after a transient handshake failure, preserving state."""
         from curl_cffi.requests import Session
-        old = self._session
-        headers = dict(getattr(old, "headers", {}) or {})
-        cookies = old.cookies
-        try:
-            old.close()
-        except Exception:
-            pass
-        self._session = Session(
-            impersonate=self.profile,
-            http_version=self._http_version,
-            curl_options=dict(self._curl_options),
-            trust_env=False,
-            default_headers=False,
-            discard_cookies=False,
-        )
-        self._session.verify = self._verify
-        self._session.headers.update(headers)
-        try:
-            self._session.cookies.update(cookies)
-        except Exception:
-            pass
-        self._session.proxies = dict(self._proxies)
-        self._lock_h2()
-        co = __import__("curl_cffi").CurlOpt
-        if self._verify:
-            self._curl_options.pop(co.SSL_VERIFYPEER, None)
-            self._curl_options.pop(co.SSL_VERIFYHOST, None)
-            self._curl_options.pop(co.PROXY_SSL_VERIFYPEER, None)
-            self._curl_options.pop(co.PROXY_SSL_VERIFYHOST, None)
-        else:
-            self._curl_options.update({
-                co.SSL_VERIFYPEER: 0, co.SSL_VERIFYHOST: 0,
-                co.PROXY_SSL_VERIFYPEER: 0, co.PROXY_SSL_VERIFYHOST: 0,
-            })
-        try:
-            self._session.curl_options.update(self._curl_options)
-        except Exception:  # noqa: BLE001
-            pass
+        # A client may issue feed/check requests concurrently. Do not close
+        # a handle while another request is using the same Session.
+        with self._lock:
+            old = self._session
+            headers = dict(getattr(old, "headers", {}) or {})
+            cookies = getattr(old, "cookies", None)
+            options = self._curl_options_for_verify(self._verify)
+            self._curl_options = options
+
+            # Build the replacement before closing the old session. If the
+            # installed curl_cffi cannot recreate it, the existing transport
+            # is still available for a later attempt.
+            replacement = Session(
+                impersonate=self.profile,
+                http_version=self._http_version,
+                curl_options=dict(options),
+                trust_env=False,
+                default_headers=False,
+                discard_cookies=False,
+            )
+            replacement.verify = self._verify
+            replacement.headers.update(headers)
+            try:
+                replacement.cookies.update(cookies)
+            except Exception:  # noqa: BLE001
+                pass
+            replacement.proxies = dict(self._proxies)
+
+            self._session = replacement
+            self._lock_h2()
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     @property
     def adapters(self):
@@ -1042,9 +1063,8 @@ class IosSession:
         headers = merged
 
         # Capture the final wire-level schema after all iOS cleanup and
-        # request-specific headers have been applied. This covers both GET
-        # and POST rupload calls as well as upload_settings and configure.
-        # Request schema logging is intentionally disabled after validation.
+        # request-specific headers have been applied. Request schema logging
+        # is intentionally disabled after validation.
 
         started = time.time()
         raw = None
@@ -1110,7 +1130,13 @@ class IosSession:
                         url.split("?")[0][:90])
         self._remember(method, url, resp.status_code, "ok", "",
                        resp.http_version)
-        sync_session_headers(self, resp)
+        changes = sync_session_headers(self, resp)
+        if changes and callable(self._on_state_update):
+            try:
+                self._on_state_update(dict(changes))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("TLS: колбэк сохранения состояния не сработал: %s",
+                          exc)
         if stream:
             try:
                 resp.raw = raw
@@ -1154,6 +1180,45 @@ class NativeHttpError(RuntimeError):
                          f"{response.text[:300]}")
 
 
+# Редирект Instagram, разобранный по категории. `IosResponse.__init__`
+# кидает `RedirectResponseError` раньше, чем `_redirect_error()` успевал
+# его увидеть, — из-за этого сессия истекла молча, без причины. Теперь
+# `NativeIosClient.request()` перехватывает его и отдаёт наружу эту
+# ошибку с готовой категорией: login → SESSION, challenge/checkpoint/
+# consent → CHALLENGE, suspended → AUTH.
+_REDIRECT_CATEGORY_MARKERS = {
+    "login": "login_required",
+    "challenge": "checkpoint_required",
+    "checkpoint": "checkpoint_required",
+    "consent": "checkpoint_required",
+    "suspended": "suspended",
+    "unsupportedbrowser": "unsupported_browser",
+}
+
+
+class NativeRedirectError(RuntimeError):
+    """Редирект Instagram, который надо разобрать как ошибку приложения."""
+
+    def __init__(self, category: str, location: str = "",
+                 status_code: int = 0, final_url: str = ""):
+        self.category = category
+        self.location = location
+        self.status_code = status_code
+        self.final_url = final_url
+        text = {
+            "login": "login_required: Instagram перенаправил на "
+                     f"{location or '/accounts/login/'} — сессия истекла",
+            "challenge": "checkpoint_required: Instagram запросил "
+                         f"проверку ({location})",
+            "checkpoint": "checkpoint_required: Instagram запросил "
+                          f"проверку ({location})",
+            "consent": "checkpoint_required: требуется согласие "
+                       f"({location})",
+            "suspended": f"аккаунт заблокирован (suspended): {location}",
+        }.get(category, f"redirect {category}: {location}")
+        super().__init__(text)
+
+
 def _redirect_error(response):
     location = str(response.headers.get("Location", "") or "")
     path = urlparse(location).path.lower()
@@ -1190,16 +1255,171 @@ class NativeIosClient:
         self.account = dict(account or {})
         self.session_file.parent.mkdir(parents=True, exist_ok=True)
         self.state = self._load_state()
+        # Гидратация из колонок аккаунта (БД): дамп — источник железа,
+        # User-Agent и заголовков состояния. Файл сессии главнее, только
+        # если он про ТОТ ЖЕ ds_user_id; иначе устаревшие ig-u-*/claim
+        # сбрасываются, чтобы не подставить чужую сессию.
+        self._hydrate_from_account()
         device = dict(self.state.get("device_settings") or {})
         self.uuids = dict(device)
         self.uuids.update(dict(self.state.get("uuids") or {}))
         self.state.setdefault("uuids", dict(self.uuids))
+        self.user_id = str(self.state.get("user_id")
+                           or self.state.get("ds_user_id")
+                           or self.uuids.get("ds_user_id") or "")
         self.headers = CaseInsensitiveDict()
         self._build_headers()
-        self.private = IosSession(proxy=proxy)
+        self.private = IosSession(proxy=proxy,
+                                 on_state_update=self._on_state_update)
         self.private.headers.update(self.headers)
-        self.user_id = str(self.state.get("user_id") or
-                           self.uuids.get("ds_user_id") or "")
+        # Вход идёт через NativeIosClient; `_login_ios` — только совместимый
+        # алиас этого же пути. Здесь гидрируем лишь разрешённые native
+        # cookies из KODA-дампа (mid/ig_did/datr/rur), никогда web
+        # sessionid/csrftoken. ds_user_id нужен первой проверке токена.
+        try:
+            from . import ios_session as _ios_session
+            account_dump = _ios_session.dump_from_account(self.account)
+            safe_cookies = _ios_session.native_cookies(account_dump, None)
+            saved_cookies = _ios_session.native_cookies(
+                {}, {"cookies": self.state.get("cookies") or {}})
+            safe_cookies.update(saved_cookies)  # verified same-account cache wins
+            for name, value in safe_cookies.items():
+                self.private.cookies.set(name, value)
+            # Do not expose legacy sessionid/csrftoken even through the
+            # requests-compatible session_cookies() accessor.
+            self.state["cookies"] = dict(safe_cookies)
+            if self.user_id:
+                self.private.cookies.set("ds_user_id", self.user_id)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("native cookies из дампа не загружены: %s", exc)
+
+    def _hydrate_from_account(self) -> None:
+        """
+        Состояние клиента из сохранённого дампа аккаунта.
+
+        Раньше `NativeIosClient(session_file, account=acc)` читал ТОЛЬКО
+        `session.json`, а `ios_device_json`/`ios_ua_json`/`ios_app_json`/
+        `ios_meta_json` игнорировал: User-Agent и версия Instagram
+        брались из шаблона, `X-IG-Device-ID` уходил пустым. Теперь дамп
+        аккаунта гидратирует состояние до первой сборки заголовков.
+        """
+        try:
+            from . import ios_session as ios
+        except Exception:  # noqa: BLE001
+            return
+        dump = ios.dump_from_account(self.account)
+        state_patch = ios.state_headers_from_dump(self.account) or {}
+
+        # Нормализуем имена заголовков из session.json, который мог быть
+        # сохранён `_save_state` (x-mid/x-ig-www-claim/ig-u-rur), в те же
+        # канонические ключи, что и `state_headers_from_dump`.
+        for source, target in (
+                ("x-mid", "mid"), ("x-ig-www-claim", "www_claim"),
+                ("ig-u-ds-user-id", "ds_user_id"),
+                ("ig-u-rur", "rur"), ("ig-u-shbid", "shbid"),
+                ("ig-u-shbts", "shbts"),
+                ("ig-u-ig-direct-region-hint", "direct_region_hint")):
+            if self.state.get(source) and not self.state.get(target):
+                self.state[target] = self.state[source]
+
+        # Файл сессии старше импортированного дампа ТОЛЬКО если удалось
+        # подтвердить тот же ds_user_id. Поддерживаем старые файлы без
+        # отдельного user_id: он может быть вложен в сохранённый IGT.
+        auth_state = (self.state.get("authorization")
+                      or self.state.get("authorization_data") or "")
+        if isinstance(auth_state, dict):
+            file_ds_from_auth = str(auth_state.get("ds_user_id") or "").strip()
+            auth_state = (auth_state.get("authorization")
+                          or auth_state.get("Authorization") or "")
+        else:
+            file_ds_from_auth = ""
+        file_token = ios.extract_token(str(auth_state or ""))
+        if file_token and not file_ds_from_auth:
+            file_ds_from_auth = str(
+                (ios.decode_token(file_token) or {}).get("ds_user_id") or "").strip()
+        file_ds = str(self.state.get("user_id")
+                      or self.state.get("ds_user_id")
+                      or self.state.get("ig-u-ds-user-id")
+                      or file_ds_from_auth or "").strip()
+        dump_ds = str(state_patch.get("ds_user_id") or "").strip()
+        same_account = bool(file_ds and dump_ds and file_ds == dump_ds)
+        if not same_account:
+            # Unknown identity is not proof of sameness. Drop cached auth,
+            # response state, device/UA/app identity, and locale so a reused
+            # session path cannot leak another account's fingerprint.
+            for key in ("authorization", "authorization_data", "user_id",
+                        "ds_user_id", "sessionid", "www_claim",
+                        "x-ig-www-claim", "mid", "x-mid", "rur",
+                        "ig-u-rur", "shbid", "ig-u-shbid", "shbts",
+                        "ig-u-shbts", "direct_region_hint",
+                        "ig-u-ig-direct-region-hint", "ig-u-ds-user-id",
+                        "timezone_offset", "cookies",
+                        "uuids", "device_settings", "user_agent", "ua",
+                        "ua_profile", "model", "ios_version", "os_build",
+                        "app_id", "ua_version", "build_number",
+                        "bloks_version", "x-ig-app-id",
+                        "x-bloks-version-id", "locale", "locale_source"):
+                self.state.pop(key, None)
+            for key in list(self.state):
+                if str(key).lower().startswith(("response_ig-set-",
+                                                "response_x-ig-set-")):
+                    self.state.pop(key, None)
+        for key, value in state_patch.items():
+            if not value:
+                continue
+            if same_account:
+                if not self.state.get(key):
+                    self.state[key] = value
+            else:
+                self.state[key] = value
+        if dump_ds and not same_account:
+            self.state["user_id"] = dump_ds
+
+        # uuids: дамп → сохранённый словарь → токен
+        merged = {}
+        for source in (ios.device_from_dump(dump) if dump else {},
+                       ios.normalize_uuids(self.account.get("uuids") or {}),
+                       ios.uuids_from_token(dump.get("token") or "")
+                       if dump.get("token") else {}):
+            for key, value in (source or {}).items():
+                if value and not merged.get(key):
+                    merged[key] = str(value)
+        if merged:
+            self.state["uuids"] = merged
+
+        # User-Agent: готовая строка из дампа, иначе собранная по полям
+        ua = ios.ua_from_dump(dump) if dump else {}
+        if ua.get("ua"):
+            self.state["user_agent"] = ua["ua"]
+        elif ua.get("device_model"):
+            self.state["ua_profile"] = ua
+            try:
+                from .ios_upload import ua_from_stored
+                built = ua_from_stored(dict(self.account), ua)
+                if built:
+                    self.state["user_agent"] = built
+            except Exception:  # noqa: BLE001
+                pass
+        # приложение: app_id и bloks — из дампа
+        app = ios.app_from_dump(dump) if dump else {}
+        if app.get("app_id"):
+            self.state["app_id"] = app["app_id"]
+        if app.get("bloks_version"):
+            self.state["bloks_version"] = app["bloks_version"]
+        if app.get("ua_version"):
+            self.state["ua_version"] = app["ua_version"]
+        if app.get("build_number"):
+            self.state["build_number"] = app["build_number"]
+        # модель/версия iOS — в state, чтобы _build_headers их видел
+        dev = ios.device_from_dump(dump) if dump else {}
+        if dev.get("model"):
+            self.state["model"] = dev["model"]
+        if dev.get("ios_version"):
+            self.state["ios_version"] = dev["ios_version"]
+        if dev.get("locale"):
+            self.state.setdefault("locale", dev["locale"])
+        if ua.get("locale"):
+            self.state.setdefault("locale", ua["locale"])
 
     def _load_state(self):
         try:
@@ -1244,6 +1464,15 @@ class NativeIosClient:
             if not self.uuids.get(key) and derived.get(key):
                 self.uuids[key] = derived[key]
                 added[key] = derived[key]
+        # pigeon_session_id в device.derive нет — выводим отдельно, тоже
+        # детерминированно: случайный id в заголовке читался как «другое
+        # устройство» при каждом перезапуске.
+        if not self.uuids.get("pigeon_session") \
+                and not self.uuids.get("pigeon_session_id"):
+            pigeon = str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                    f"kraken:pigeon:{ds}")).upper()
+            self.uuids["pigeon_session"] = pigeon
+            added["pigeon_session"] = pigeon
         if added:
             self.state["uuids"] = dict(self.uuids)
         return added
@@ -1289,7 +1518,7 @@ class NativeIosClient:
         else:
             token = str(auth or "")
         token = token or self.account.get("ios_token") or ""
-        self.headers.update({
+        updates = {
             "Accept": "*/*",
             "Accept-Language": loc_headers["Accept-Language"],
             "Accept-Encoding": DEFAULT_ACCEPT_ENCODING, "User-Agent": ua,
@@ -1316,13 +1545,20 @@ class NativeIosClient:
             # `pigeon_session_id`: без фолбэка в заголовок уходил новый
             # случайный id — сервер видел «другое устройство».
             "X-Pigeon-Session-Id": (u.get("pigeon_session")
-                                    or u.get("pigeon_session_id")
-                                    or str(uuid.uuid4())),
+                                    or u.get("pigeon_session_id") or ""),
             "X-Tigon-Is-Retry": "False", "X-Zero-Balance": "INIT",
-            "X-Zero-Eh": "", "X-Zero-State": "unknown",
+            "X-Zero-State": "unknown",
             "Zero-HTTP-Network-Interface": "wifi", "Priority": "u=3",
             "Connection": "keep-alive",
-        })
+        }
+        # Пустых заголовков быть не должно: `x-ig-device-id=` или
+        # `x-ig-www-claim=` с пустым значением Instagram читает как
+        # «новое устройство / новый клиент» и отвечает login_required.
+        # Лучше не отправить поле вовсе, чем отправить пустым.
+        for _key in list(updates):
+            if not str(updates[_key]).strip():
+                del updates[_key]
+        self.headers.update(updates)
         for key in ("ig-u-ds-user-id", "ig-u-ig-direct-region-hint",
                     "ig-u-shbid", "ig-u-shbts", "ig-u-rur"):
             if s.get(key):
@@ -1347,15 +1583,29 @@ class NativeIosClient:
         if dump_state:
             self.state.update({k: v for k, v in dump_state.items()
                                if v and not self.state.get(k)})
-            if dump_state.get("mid"):
-                self.headers["X-MID"] = dump_state["mid"]
-            if dump_state.get("www_claim"):
-                self.headers["X-IG-WWW-Claim"] = dump_state["www_claim"]
-            if dump_state.get("ds_user_id"):
-                self.headers["ig-u-ds-user-id"] = dump_state["ds_user_id"]
-                self.uuids.setdefault("ds_user_id", dump_state["ds_user_id"])
-            if dump_state.get("rur"):
-                self.headers["ig-u-rur"] = dump_state["rur"]
+            # Same-ds_user_id session_file state is freshest; account dump
+            # fills missing values, never overwrites that live state.
+            mid = s.get("mid") or dump_state.get("mid")
+            claim = s.get("www_claim") or dump_state.get("www_claim")
+            ds_user_id = s.get("ds_user_id") or dump_state.get("ds_user_id")
+            rur = s.get("rur") or dump_state.get("rur")
+            if mid:
+                self.headers["X-MID"] = mid
+            if claim:
+                self.headers["X-IG-WWW-Claim"] = claim
+            if ds_user_id:
+                self.headers["ig-u-ds-user-id"] = ds_user_id
+                self.uuids.setdefault("ds_user_id", ds_user_id)
+            if rur:
+                self.headers["ig-u-rur"] = rur
+            for src, dest, header in (
+                    ("shbid", "ig-u-shbid", "shbid"),
+                    ("shbts", "ig-u-shbts", "shbts"),
+                    ("direct_region_hint", "ig-u-ig-direct-region-hint",
+                     "direct_region_hint")):
+                value = s.get(src) or dump_state.get(src)
+                if value:
+                    self.headers[dest] = value
             if dump_state.get("app_id"):
                 self.headers["X-IG-App-ID"] = dump_state["app_id"]
             # Локаль из дампа сюда НЕ переносим: она зашита страной
@@ -1368,11 +1618,41 @@ class NativeIosClient:
         # вычисленной локалью. Расхождение (en_US в заголовках и id-ID в
         # этом поле) хуже, чем отсутствие поля: Instagram читает язык из
         # заголовка как настройку устройства.
+        # Accept-Language: свежий session_file того же ds_user_id, затем
+        # account dump, затем вычисленный по локали. У чужого session_file
+        # accept_language выше уже сброшен. Жёсткого `id-ID, en-US` больше
+        # нет: он не совпадал с en_US в UA и читался антифродом как чужой.
+        # Сохраняем именно значение, реально записанное в дампе. Не
+        # синтезируем Accept-Language из одного только токена: helper
+        # возвращает свой iPhone-default (q=1), который подменяет
+        # geo_locale-формат даже для обычных аккаунтов без KODA locale.
+        dump_lang = str(_dump_state0.get("accept_language") or "").strip()
+        if not dump_lang:
+            try:
+                from . import ios_session as _ios_lang
+                _dump_lang = _ios_lang.dump_from_account(self.account)
+                for _block_name in ("ua_profile", "session", "app",
+                                    "_root"):
+                    _block = _dump_lang.get(_block_name)
+                    if not isinstance(_block, dict):
+                        continue
+                    candidate = str(_block.get("accept_language") or "").strip()
+                    if candidate:
+                        dump_lang = candidate
+                        break
+                if not dump_lang:
+                    dump_lang = str(_dump_lang.get("accept_language")
+                                    or "").strip()
+            except Exception:  # noqa: BLE001
+                dump_lang = ""
         saved_lang = str(s.get("accept_language") or "").strip()
-        if saved_lang and _language_matches(saved_lang, locale):
-            self.headers["Accept-Language"] = saved_lang
-        else:
-            self.headers["Accept-Language"] = loc_headers["Accept-Language"]
+        chosen_lang = ""
+        for candidate in (saved_lang, dump_lang):
+            if candidate and _language_matches(candidate, locale):
+                chosen_lang = candidate
+                break
+        self.headers["Accept-Language"] = (chosen_lang
+                                           or loc_headers["Accept-Language"])
 
         if token and not token.lower().startswith("bearer "):
             token = "Bearer " + token
@@ -1382,10 +1662,23 @@ class NativeIosClient:
         if token and not self.headers.get("Authorization"):
             self.headers["Authorization"] = token
 
-        # Возвращаем то, что было выставлено до пересборки.
+        # Возвращаем то, что было выставлено до пересборки (например,
+        # свежий `ig-set-*` от сервера), но не оставляем старый device
+        # header, если вызывающий код уже обновил UUID этого же устройства.
+        device_values = {
+            "X-IG-Device-ID": u.get("device_id") or u.get("guid") or "",
+            "X-IG-Family-Device-ID": (u.get("family_device_id")
+                                      or u.get("family_device") or ""),
+            "X-Pigeon-Session-Id": (u.get("pigeon_session")
+                                    or u.get("pigeon_session_id") or ""),
+        }
         for name, value in kept.items():
-            if value:
-                self.headers[name] = value
+            if not value:
+                continue
+            source = device_values.get(name)
+            if source and str(source) != str(value):
+                continue
+            self.headers[name] = value
 
     # ── совместимость с legacy-клиентом ──────────────────────────────
     # Код движка и тесты обращаются к клиенту как к instagrapi:
@@ -1439,6 +1732,12 @@ class NativeIosClient:
         self.state["authorization"] = self.headers.get("Authorization", "")
         self.state["user_agent"] = self.headers.get("User-Agent", "")
         self.state["uuids"] = dict(self.uuids)
+        try:
+            from . import ios_session as _ios_session
+            self.state["cookies"] = _ios_session.native_cookies(
+                {}, {"cookies": self.private.cookies.get_dict()})
+        except Exception:  # noqa: BLE001
+            pass
         # Заголовки состояния — в файл сессии: после перезапуска они должны
         # вернуться без повторного разбора дампа (X-MID, X-IG-WWW-Claim,
         # ig-u-ds-user-id, ig-u-rur, X-Bloks-Version-Id).
@@ -1452,19 +1751,102 @@ class NativeIosClient:
                                   separators=(",", ":")), encoding="utf-8")
         os.replace(tmp, self.session_file)
 
+    # Заголовки ответа Instagram → поля аккаунта в базе.
+    _STATE_TO_META = (
+        ("X-IG-WWW-Claim", "www_claim"),
+        ("X-MID", "mid"),
+        ("ig-u-rur", "rur"),
+        ("ig-u-shbid", "shbid"),
+        ("ig-u-shbts", "shbts"),
+        ("ig-u-ig-direct-region-hint", "direct_region_hint"),
+    )
+
+    def _on_state_update(self, patch: dict) -> None:
+        """
+        Сохраняет свежие `ig-set-*` в SQLite (accounts.ios_token,
+        accounts.ios_meta_json).
+
+        Зачем: без этого новый `Authorization`/`X-IG-WWW-Claim` жили только
+        в `session.json` внутри папки сессии и терялись при её очистке
+        («Сбросить кэш сессии») или при переимпорте.
+        """
+        if not patch:
+            return
+        aid = int(self.account.get("id") or 0)
+        if not aid:
+            return
+        try:
+            from .store import Store
+            store = getattr(Store, "_ACTIVE", None)
+        except Exception:  # noqa: BLE001
+            store = None
+        if store is None:
+            return
+        fields: dict = {}
+        auth = str(patch.get("Authorization") or "").strip()
+        if auth:
+            fields["ios_token"] = auth
+        meta = {}
+        for header, key in self._STATE_TO_META:
+            value = str(patch.get(header) or "").strip()
+            if value:
+                meta[key] = value
+        native_cookie_patch = patch.get("native_cookies")
+        if meta or isinstance(native_cookie_patch, dict):
+            try:
+                raw = self.account.get("ios_meta_json") or ""
+                old = json.loads(raw) if raw else {}
+                if not isinstance(old, dict):
+                    old = {}
+            except Exception:  # noqa: BLE001
+                old = {}
+            old.update(meta)
+            if isinstance(native_cookie_patch, dict):
+                try:
+                    from . import ios_session as _ios_session
+                    old["_dump_cookies"] = _ios_session.native_cookies(
+                        {}, {"cookies": native_cookie_patch})
+                except Exception:  # noqa: BLE001
+                    old["_dump_cookies"] = {}
+            fields["ios_meta_json"] = json.dumps(old, ensure_ascii=False)
+        if not fields:
+            return
+        try:
+            store.update_account(aid, **fields)
+            self.account.update(fields)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("состояние аккаунта %s не сохранено: %s", aid, exc)
+
     def _sync(self, response):
         changes = sync_session_headers(self, response)
         for key, value in changes.items():
-            if key.lower() == "authorization":
-                self.headers["Authorization"] = value
-            else:
+            # Keep the request-level headers in step with IosSession.headers.
+            # NativeIosClient.request() passes this copy explicitly on the
+            # next call, so updating only `private.headers` would resend the
+            # stale X-MID / www-claim / ig-u-rur from this object.
+            self.headers[key] = value
+            if key.lower() != "authorization":
                 self.state[key.lower()] = value
         all_headers = dict(response.headers or {})
         for key, value in all_headers.items():
             if str(key).lower().startswith(("ig-set-", "x-ig-set-")):
                 self.state["response_" + str(key).lower()] = str(value)
-        if changes or any(str(k).lower().startswith(("ig-set-", "x-ig-set-"))
-                          for k in all_headers):
+        cookies_changed = False
+        try:
+            from . import ios_session as _ios_session
+            native_cookie_state = _ios_session.native_cookies(
+                {}, {"cookies": self.private.cookies.get_dict()})
+            saved_cookie_state = _ios_session.native_cookies(
+                {}, {"cookies": self.state.get("cookies") or {}})
+            if native_cookie_state != saved_cookie_state:
+                self.state["cookies"] = native_cookie_state
+                cookies_changed = True
+                self._on_state_update({"native_cookies": native_cookie_state})
+        except Exception as exc:  # noqa: BLE001
+            log.debug("native cookies не синхронизированы: %s", exc)
+        if (changes or cookies_changed
+                or any(str(k).lower().startswith(("ig-set-", "x-ig-set-"))
+                       for k in all_headers)):
             self._save_state()
 
     def request(self, method, path, **kwargs):
@@ -1488,13 +1870,44 @@ class NativeIosClient:
                         if str(k).lower() == "authorization"]:
                 headers.pop(key, None)
             headers["Authorization"] = auth
+        # Пустые значения не отправляем: пустой `x-ig-device-id=` — это
+        # «новое устройство», а не «нет заголовка».
+        for key in [k for k, v in headers.items()
+                    if v is None or not str(v).strip()]:
+            headers.pop(key, None)
         kwargs.pop("allow_redirects", None)
         try:
             response = self.private.request(
                 method, self.BASE_URL + path, headers=headers,
                 allow_redirects=False, **kwargs)
+        except RedirectResponseError as exc:
+            # IosResponse кидает это САМ, до возврата наружу, поэтому
+            # `_redirect_error()` ниже для редиректов недостижим. Разбираем
+            # категорию здесь и отдаём наружу ошибку с готовой причиной.
+            self.private._remember(method, self.BASE_URL + path,
+                                   int(exc.status_code), exc.category,
+                                   exc.location, 0)
+            log.error("Native API redirect (%s): %s", exc.category,
+                      exc.location)
+            raise NativeRedirectError(exc.category, exc.location,
+                                      int(exc.status_code)) from exc
         except Exception:
             raise
+        if int(getattr(response, "status_code", 0) or 0) == 400:
+            # HTTP 400 — полный response.text[:500] идёт в kraken.log и
+            # шаг задания, даже если это HTML или redirect-like payload.
+            # Обрабатываем до `_html_error`/`_redirect_error`: они иначе
+            # могли бы поднять исключение раньше диагностической записи.
+            body = str(response.text or "")
+            log.error("Native API HTTP 400 %s %s → %s", method, path,
+                      body[:500])
+            try:
+                step = getattr(self, "_kraken_step", None)
+                if callable(step):
+                    step(f"HTTP 400 {method} {path}: {body[:500]}",
+                         "http", "warn")
+            except Exception:  # noqa: BLE001
+                pass
         redirect_error = _redirect_error(response)
         if redirect_error:
             kind = "checkpoint" if "чекпоинт" in redirect_error else "session_error"
@@ -1507,6 +1920,17 @@ class NativeIosClient:
         if self.headers.get("Authorization", "").lower().startswith("bearer"):
             self.private.cookies.pop("ds_user_id", None)
         self._sync(response)
+        # 202 у configure_to_clips означает, что обработка медиа ещё не
+        # завершена. Передаём его как response-bearing exception, чтобы
+        # ios_upload.publish_reels мог применить bounded transcode retry;
+        # в остальных native endpoints 202 остаётся обычным успешным ответом.
+        if (response.status_code == 202
+                and method.upper() == "POST"
+                and "configure_to_clips" in str(path)):
+            self.private._remember(method, path, response.status_code,
+                                   "transcode_pending", response.text[:200],
+                                   response.http_version)
+            raise NativeHttpError(response)
         if response.status_code >= 400:
             self.private._remember(method, path, response.status_code,
                                    "http_error", response.text[:200],
@@ -1647,8 +2071,12 @@ class NativeIosClient:
         uid = str(self.user_id or self.uuids.get("ds_user_id") or "").strip()
         if uid and not str(payload.get("_uid") or "").strip():
             payload["_uid"] = uid
-        body = "signed_body=SIGNATURE." + quote_plus(json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":")))
+        # Именно urlencode, а не голый json.dumps и не ручной «+»:
+        # `#`, `&`, `+` и `%` в описании/био обязаны быть закодированы,
+        # иначе Instagram разбирает form-urlencoded иначе и отвечает
+        # 400/403. `SIGNATURE.` — префикс подписи, он безопасен.
+        body = urlencode({"signed_body": "SIGNATURE." + json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"))})
         req_headers = {}
         # Bearer IGT:2 — единственный источник авторизации; веб-куки
         # sessionid в Cookie не отправляются (их снимает IosSession).
@@ -1774,18 +2202,59 @@ class NativeIosClient:
         return self.request("POST", url, data=video_bytes,
                             headers=post_headers).json()
 
-    def configure_clips(self, upload_id, caption, video_meta, session_uuids=None):
+
+
+    @staticmethod
+    def _timezone_offset(tz_name: str = "", fallback=None):
+        """Часовой пояс по tz_name из дампа (zoneinfo), иначе fallback."""
+        name = str(tz_name or "").strip()
+        if name:
+            try:
+                from zoneinfo import ZoneInfo
+                import datetime as _dt
+                now = _dt.datetime.now(ZoneInfo(name))
+                return int(now.utcoffset().total_seconds())
+            except Exception:  # noqa: BLE001
+                pass
+        if fallback is not None and str(fallback).strip():
+            try:
+                return int(float(fallback))
+            except (TypeError, ValueError):
+                return 0
+        return 0
+
+    def configure_clips(self, upload_id, caption, video_meta, session_uuids=None,
+                        show_in_grid=None, tz_name=""):
         m = dict(video_meta or {})
         u = dict(session_uuids or self.uuids)
         ms = int(m.get("duration_ms") or 0)
+        # poster_frame_index: на коротких роликах (1–2 с) кадров меньше
+        # 70, и жёстко зашитый индекс давал «кадр за пределами ролика».
+        try:
+            fps = float(m.get("fps") or 30)
+        except (TypeError, ValueError):
+            fps = 30.0
+        dur = float(m.get("duration_sec") or (ms / 1000 if ms else 0) or 0)
+        poster = min(30, max(0, int(dur * fps) - 1)) if dur > 0 else 0
+        if show_in_grid is None:
+            share = "1"
+        else:
+            share = "1" if show_in_grid else "0"
         payload = {"_uid": str(self.user_id or u.get("ds_user_id") or ""),
+                   # В терминах Instagram `_uuid` = X-IG-Device-ID
+                   # (=device_id/guid), `device_id` в теле = phone_id.
+                   # Именно в таком виде тело принимает приложение:
+                   # `_uuid` и `X-IG-Device-ID` обязаны совпадать.
                    "_uuid": str(u.get("device_id") or u.get("guid") or ""),
                    "device_id": str(u.get("phone_id") or u.get("device_id")
                                     or u.get("guid") or ""),
-                   "filter_type": "0", "timezone_offset": str(self.state.get("timezone_offset", 0)),
+                   "filter_type": "0",
+                   "timezone_offset": str(self._timezone_offset(
+                       tz_name, self.state.get("timezone_offset", 0))),
                    "location": "{}", "source_type": "4", "caption": caption or "",
-                   "usertags": '{"in":[]}', "clips_share_preview_to_feed": "1",
-                   "upload_id": str(upload_id), "length": float(m.get("duration_sec") or ms / 1000),
+                   "usertags": '{"in":[]}',
+                   "clips_share_preview_to_feed": share,
+                   "upload_id": str(upload_id), "length": dur,
                    "clips_segments_metadata": {"num_segments": 1, "clips_segments": [{
                        "index": 0, "face_effect_id": None, "speed": 100, "source_type": 4,
                        "duration_ms": ms, "audio_type": "original", "from_draft": 0,
@@ -1800,8 +2269,102 @@ class NativeIosClient:
                    "include_e2ee_mentioned_user_list": "1", "hide_from_profile_grid": "false",
                    "original_width": int(m.get("width") or 0), "original_height": int(m.get("height") or 0),
                    "extra": {"source_width": int(m.get("width") or 0), "source_height": int(m.get("height") or 0)},
-                   "audio_muted": False, "poster_frame_index": 70}
+                   "audio_muted": False, "poster_frame_index": poster}
+        # Последний рубеж: в iOS-теле не должно быть Android-полей.
+        try:
+            from .ios_upload import scrub_payload
+            payload = scrub_payload(payload)
+        except Exception:  # noqa: BLE001
+            pass
         return self._form("/api/v1/media/configure_to_clips/?video=1", payload)
+
+    def configure_photo(self, upload_id, caption, photo_meta=None, location=None):
+        """Одиночный фото-пост: `POST /api/v1/media/configure/`."""
+        m = dict(photo_meta or {})
+        payload = {
+            "upload_id": str(upload_id),
+            "caption": caption or "",
+            "device_id": str(self.uuids.get("phone_id")
+                             or self.uuids.get("device_id") or ""),
+            "timezone_offset": str(self._timezone_offset(
+                m.get("tz_name", ""), self.state.get("timezone_offset", 0))),
+            "source_type": "4",
+            "allow_full_aspect_ratio": "true",
+        }
+        if location:
+            payload["location"] = json.dumps(location, ensure_ascii=False)
+        try:
+            from .ios_upload import scrub_payload
+            payload = scrub_payload(payload)
+        except Exception:  # noqa: BLE001
+            pass
+        return self._form("/api/v1/media/configure/?photo=1", payload)
+
+    def configure_sidecar(self, children_meta, caption, location=None):
+        """Фото-карусель: `POST /api/v1/media/configure_sidecar/`."""
+        children = []
+        for item in list(children_meta or []):
+            children.append({
+                "upload_id": str(item.get("upload_id") or ""),
+                "caption": item.get("caption") or "",
+                "device_id": str(self.uuids.get("phone_id")
+                                 or self.uuids.get("device_id") or ""),
+                "timezone_offset": str(self._timezone_offset(
+                    item.get("tz_name", ""),
+                    self.state.get("timezone_offset", 0))),
+                "source_type": "4",
+                "allow_full_aspect_ratio": "true",
+            })
+        payload = {"caption": caption or "", "client_sidecar_id": str(uuid.uuid4()),
+                   "children_metadata": children}
+        if location:
+            payload["location"] = json.dumps(location, ensure_ascii=False)
+        try:
+            from .ios_upload import scrub_payload
+            payload = scrub_payload(payload)
+        except Exception:  # noqa: BLE001
+            pass
+        return self._form("/api/v1/media/configure_sidecar/", payload)
+
+    def configure_story(self, upload_id, is_video, media_meta=None,
+                        link_url="", link_text=""):
+        """Сторис: `POST /api/v1/media/configure_to_story/`."""
+        m = dict(media_meta or {})
+        payload = {
+            "upload_id": str(upload_id),
+            "device_id": str(self.uuids.get("phone_id")
+                             or self.uuids.get("device_id") or ""),
+            "timezone_offset": str(self._timezone_offset(
+                m.get("tz_name", ""), self.state.get("timezone_offset", 0))),
+            "caption": "",
+            "source_type": "4",
+        }
+        if is_video:
+            ms = int(m.get("duration_ms") or 0)
+            payload["clips_segments_metadata"] = {
+                "num_segments": 1, "clips_segments": [{
+                    "index": 0, "speed": 100, "source_type": 4,
+                    "duration_ms": ms, "audio_type": "original",
+                    "media_type": "video", "original_media_type": 2}]}
+            try:
+                fps = float(m.get("fps") or 30)
+            except (TypeError, ValueError):
+                fps = 30.0
+            dur = float(m.get("duration_sec") or (ms / 1000 if ms else 0) or 0)
+            payload["poster_frame_index"] = (min(30, max(0, int(dur * fps) - 1))
+                                            if dur > 0 else 0)
+        else:
+            payload["media_type"] = "1"
+        if link_url:
+            payload["story_cta"] = json.dumps(
+                [{"links": [{"link_url": link_url, "link_text": link_text}]}],
+                ensure_ascii=False)
+        try:
+            from .ios_upload import scrub_payload
+            payload = scrub_payload(payload)
+        except Exception:  # noqa: BLE001
+            pass
+        return self._form("/api/v1/media/configure_to_story/", payload)
 
     def account_edit(self, **fields):
         u = dict(self.uuids)

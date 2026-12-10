@@ -296,7 +296,7 @@ def main() -> int:
         check(f"{name} → {want.value}", got == want, f"получено {got.value}")
 
     # Пустой 400 от current_user — ошибка формата запроса, не истёкшая
-    # сессия. Проверяем тот же контракт, который использует _login_ios.
+    # сессия. Проверяем общий контракт классификации для native login().
     bad400 = classify_exception(Exception("HTTP 400 Bad Request"))
     check("пустой 400 не считается истёкшей сессией",
           bad400.kind == ErrorKind.UNKNOWN and "Сессия истекла" not in bad400.short,
@@ -411,11 +411,11 @@ def main() -> int:
         elapsed = time.time() - t0
         conf = spy2.find("configure_to_clips")
         rup = spy2.find("rupload_igvideo")
-        # v2.1.6: в ЭТОМ наборе cl2 — настоящий instagrapi Client, и его
-        # собственный clip_upload по-прежнему шлёт настройки на
-        # /upload_settings/ (это библиотека, не наш код). Наш путь —
-        # NativeIosClient.init_upload_settings → /rupload_igvideo/, его
-        # проверяет tests/test_v216.py.
+        # В ЭТОМ наборе cl2 — настоящий instagrapi Client, и его собственный
+        # clip_upload может слать настройки на /upload_settings/ (это код
+        # библиотеки, не наш transport). Наш нативный путь этого эндпоинта
+        # не вызывает: publish_reels идёт через бинарный rupload и configure;
+        # отсутствие старой JSON-ручки проверяет tests/test_v216.py.
         # instagrapi кладёт базовые заголовки в СЕССИЮ (cl.private.headers),
         # а per-request отдаёт только доп. поля. Собираем оба источника —
         # так видно то, что реально уйдёт в сеть.

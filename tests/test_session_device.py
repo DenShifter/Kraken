@@ -14,7 +14,6 @@ import base64
 import json
 import sys
 import threading
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -211,12 +210,12 @@ lock = threading.Lock()
 
 def run_thread(engine, key, barrier):
     """
-    Собирает клиента так же, как _login_ios(), и снимает его заголовки.
+    Собирает NativeIosClient и снимает его заголовки.
 
-    Важно: одно лишь `_build()` создаёт «пустого» нативного клиента — ни
-    UA, ни железа из дампа в нём ещё нет. Их применяет iOS-маска
-    (`prepare_ios_client`) — ровно она вызывается перед входом. Без неё
-    тест мерил бы шаблон iPhone17,2 и «падал» на самом себе.
+    Текущий `ApiEngine.login()` использует собственную гидратацию
+    NativeIosClient; здесь дополнительно проверяется helper-маска
+    (`prepare_ios_client`) для совместимых вызовов. Без явного вызова helper
+    тест проверил бы только заголовки, собранные из колонок аккаунта.
     """
     barrier.wait(timeout=10)
     cl = engine._build(for_login=True)
@@ -304,7 +303,6 @@ if c1 and c2:
           "поток 2: версия IG в клиенте", str(c2["app_version"]))
 
     # uuids из device, 1-в-1
-    from kraken import device as devmod
     u1 = json.loads(acc1.get("ios_device_json") or "{}")
     check(c1["phone_id"] == u1.get("phone_id"),
           "поток 1: phone_id из дампа не перегенерирован",

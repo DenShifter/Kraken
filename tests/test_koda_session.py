@@ -148,8 +148,8 @@ except Exception as exc:  # noqa: BLE001
 if built:
     check(True, "клиент собран без ошибок")
 
-# _build создаёт «пустого» нативного клиента: UA и железо из дампа
-# применяет iOS-маска — её и вызываем, как это делает _login_ios.
+# _build создаёт нативного клиента с гидратированным дампом; ниже
+# отдельно проверяем prepare_ios_client на этом же объекте как helper.
 if built:
     try:
         from kraken import ios_upload

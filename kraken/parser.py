@@ -500,7 +500,8 @@ def platform_for(parsed: dict, forced: str = "") -> str:
       1. явный выбор пользователя (переключатель в интерфейсе);
       2. наличие iOS-сессии в строке (Bearer IGT:2 / Base64 с токеном) —
          такой аккаунт по определению iOS;
-      3. иначе ios: он безопаснее по умолчанию (нативный API).
+      3. иначе Android для login:password/web-cookie строк. Массовый импорт
+         отдельно передаёт выбранную платформу (по умолчанию iOS).
     """
     forced = (forced or "").strip().lower()
     if forced in ("ios", "android"):

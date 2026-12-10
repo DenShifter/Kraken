@@ -6,7 +6,7 @@ import random
 import sqlite3
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -368,7 +368,11 @@ CREATE TABLE IF NOT EXISTS published_history (
     -- SHA-256 ГОТОВОГО файла после FFmpeg, а не исходника.
     -- По нему ловим повторный залив одной и той же уникализированной копии.
     ready_sha256  TEXT DEFAULT '',
-    ready_phash   TEXT DEFAULT ''
+    ready_phash   TEXT DEFAULT '',
+    -- 1 = фактическая публикация; 0 = служебная строка дедупа
+    -- (хеши отдельных слайдов/файла без media_code). Служебные записи
+    -- участвуют в поиске дублей, но не считаются постами в статистике.
+    is_post       INTEGER DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_pub_login ON published_history (account_login);
 
@@ -790,7 +794,8 @@ class Store:
                                   # по той же картинке расходится лишь
                                   # 0.87→1.0 — зазор 0.58 против 0.02.
                                   "ready_sig": "TEXT DEFAULT ''",
-                                  "preset_id": "INTEGER DEFAULT 0"},
+                                  "preset_id": "INTEGER DEFAULT 0",
+                                  "is_post": "INTEGER DEFAULT 1"},
             "accounts": {"engine": "TEXT DEFAULT 'api'",
                          "cookies": "TEXT DEFAULT ''",
                          # Платформа аккаунта: ios | android.
@@ -1052,6 +1057,108 @@ class Store:
                 if col not in have:
                     self.conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        # Старые версии хранили ready-хеши слайдов в той же таблице,
+        # что и факт публикации. Задаём им явную служебную метку, иначе
+        # карусель из N кадров отображается как N+1 опубликованных постов.
+        try:
+            self.conn.execute(
+                "UPDATE published_history SET is_post=0, preset_id=0"
+                " WHERE COALESCE(is_post,1) != 0 AND ("
+                " COALESCE(media_code,'') LIKE '%#%' OR"
+                " (COALESCE(media_code,'') = '' AND ("
+                "  COALESCE(ready_sha256,'') != '' OR"
+                "  COALESCE(ready_phash,'') != '' OR"
+                "  COALESCE(ready_sig,'') != '')))")
+            # Earlier releases inserted one row for ready hashes and a
+            # second row for add_published() under the same nonempty media
+            # code. Mark the empty fingerprint-only row as helper, then keep
+            # the latest remaining row as the post and merge its fingerprints.
+            self.conn.execute("""
+                UPDATE published_history SET is_post=0, preset_id=0
+                WHERE COALESCE(is_post,1)=1
+                  AND COALESCE(media_code,'')!=''
+                  AND media_code NOT LIKE '%#%'
+                  AND EXISTS (
+                    SELECT 1 FROM published_history h
+                    WHERE LOWER(h.account_login)=
+                          LOWER(published_history.account_login)
+                      AND h.media_code=published_history.media_code
+                      AND h.id!=published_history.id
+                      AND (COALESCE(h.ready_sha256,'')!=''
+                           OR COALESCE(h.ready_sig,'')!=''
+                           OR COALESCE(h.ready_phash,'')!='')
+                      AND COALESCE(published_history.ready_sha256,'')=''
+                      AND COALESCE(published_history.ready_sig,'')=''
+                      AND COALESCE(published_history.ready_phash,'')='')
+            """)
+            self.conn.execute("""
+                UPDATE published_history AS p SET
+                    ds_user_id = CASE WHEN COALESCE(p.ds_user_id,'') = ''
+                        THEN COALESCE((SELECT h.ds_user_id
+                            FROM published_history h
+                            WHERE LOWER(h.account_login)=LOWER(p.account_login)
+                              AND h.media_code=p.media_code
+                              AND COALESCE(h.is_post,1)=1
+                              AND COALESCE(h.ds_user_id,'')!=''
+                            ORDER BY h.id DESC LIMIT 1), '')
+                        ELSE p.ds_user_id END,
+                    preset_id = CASE WHEN COALESCE(p.preset_id,0) = 0
+                        THEN COALESCE((SELECT h.preset_id
+                            FROM published_history h
+                            WHERE LOWER(h.account_login)=LOWER(p.account_login)
+                              AND h.media_code=p.media_code
+                              AND COALESCE(h.is_post,1)=1
+                              AND COALESCE(h.preset_id,0)!=0
+                            ORDER BY h.id DESC LIMIT 1), 0)
+                        ELSE p.preset_id END,
+                    ready_sha256 = CASE WHEN COALESCE(p.ready_sha256,'') = ''
+                        THEN COALESCE((SELECT h.ready_sha256
+                            FROM published_history h
+                            WHERE LOWER(h.account_login)=LOWER(p.account_login)
+                              AND h.media_code=p.media_code
+                              AND COALESCE(h.is_post,1)=1
+                              AND COALESCE(h.ready_sha256,'')!=''
+                            ORDER BY h.id DESC LIMIT 1), '')
+                        ELSE p.ready_sha256 END,
+                    ready_phash = CASE WHEN COALESCE(p.ready_phash,'') = ''
+                        THEN COALESCE((SELECT h.ready_phash
+                            FROM published_history h
+                            WHERE LOWER(h.account_login)=LOWER(p.account_login)
+                              AND h.media_code=p.media_code
+                              AND COALESCE(h.is_post,1)=1
+                              AND COALESCE(h.ready_phash,'')!=''
+                            ORDER BY h.id DESC LIMIT 1), '')
+                        ELSE p.ready_phash END,
+                    ready_sig = CASE WHEN COALESCE(p.ready_sig,'') = ''
+                        THEN COALESCE((SELECT h.ready_sig
+                            FROM published_history h
+                            WHERE LOWER(h.account_login)=LOWER(p.account_login)
+                              AND h.media_code=p.media_code
+                              AND COALESCE(h.ready_sig,'')!=''
+                            ORDER BY h.id DESC LIMIT 1), '')
+                        ELSE p.ready_sig END
+                WHERE p.id IN (
+                    SELECT MAX(h.id) FROM published_history h
+                    WHERE COALESCE(h.is_post,1)=1
+                      AND COALESCE(h.media_code,'')!=''
+                      AND h.media_code NOT LIKE '%#%'
+                    GROUP BY LOWER(h.account_login), h.media_code)
+            """)
+            self.conn.execute("""
+                UPDATE published_history SET is_post=0, preset_id=0
+                WHERE COALESCE(is_post,1)=1
+                  AND COALESCE(media_code,'')!=''
+                  AND media_code NOT LIKE '%#%'
+                  AND id NOT IN (
+                    SELECT MAX(id) FROM published_history
+                    WHERE COALESCE(is_post,1)=1
+                      AND COALESCE(media_code,'')!=''
+                      AND media_code NOT LIKE '%#%'
+                    GROUP BY LOWER(account_login), media_code)
+            """)
+            self.conn.commit()
+        except sqlite3.Error as exc:
+            log.debug("миграция published_history.is_post: %s", exc)
         # --- привязать старые данные к «Основным» спискам ---
         # В базе могли остаться аккаунты/прокси из версии без списков.
         # Им нужен list_id, иначе они исчезнут из интерфейса.
@@ -1964,7 +2071,8 @@ class Store:
         try:
             rows = self.conn.execute(
                 "SELECT LOWER(account_login) AS l, COUNT(*) AS n "
-                "FROM published_history GROUP BY LOWER(account_login)"
+                "FROM published_history WHERE COALESCE(is_post,1)=1 "
+                "GROUP BY LOWER(account_login)"
             ).fetchall()
             for r in rows:
                 if r["l"]:
@@ -1975,12 +2083,33 @@ class Store:
 
     def add_published(self, account_login: str, ds_user_id: str = "",
                       media_code: str = "", preset_id: int = 0) -> None:
-        """Запоминает факт публикации — защита от повторного залива."""
+        """Запомнить факт публикации, не разорвав строку с ready-хешами.
+
+        Worker сначала пишет ready_sha256/ready_phash, а затем общий факт
+        публикации. Для известного media_code запись дедупа превращается
+        в строку поста, сохраняя отпечатки. Служебные hash-only строки
+        (включая слайды карусели и пустой media_code) остаются is_post=0
+        и не завышают счётчик опубликованных публикаций.
+        """
+        login = account_login or ""
+        code = media_code or ""
+        row = (self._one(
+            "SELECT id FROM published_history"
+            " WHERE LOWER(account_login)=LOWER(?) AND media_code=?"
+            " ORDER BY COALESCE(is_post,1) DESC, id DESC LIMIT 1",
+            (login, code)) if code else None)
+        if row:
+            self._exec(
+                "UPDATE published_history SET account_login=?, ds_user_id=?,"
+                " preset_id=?, created_at=?, is_post=1 WHERE id=?",
+                (login, ds_user_id or "", int(preset_id or 0), time.time(),
+                 int(row["id"])))
+            return
         self._exec(
             "INSERT INTO published_history (account_login, ds_user_id,"
-            " media_code, preset_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            (account_login or "", ds_user_id or "", media_code or "",
-             int(preset_id or 0), time.time()))
+            " media_code, preset_id, created_at, is_post)"
+            " VALUES (?, ?, ?, ?, ?, 1)",
+            (login, ds_user_id or "", code, int(preset_id or 0), time.time()))
 
     def published_logins(self) -> set[str]:
         """Все логины, которые уже когда-либо заливались."""
@@ -1997,7 +2126,8 @@ class Store:
     def published_for(self, account_login: str) -> int:
         """Сколько постов залито с этого логина."""
         return int(self.conn.execute(
-            "SELECT COUNT(*) FROM published_history WHERE account_login = ?",
+            "SELECT COUNT(*) FROM published_history"
+            " WHERE LOWER(account_login)=LOWER(?) AND COALESCE(is_post,1)=1",
             (account_login,)).fetchone()[0])
 
     # ================= списки аккаунтов =================
@@ -2125,7 +2255,7 @@ class Store:
         ios: аккаунт работает только через Base64 / Bearer IGT:2.
         Веб-куки отрезаются ДО записи, вход по паролю и вызов
         login_by_sessionid запрещены (см. parser.split_platform_session
-        и api_engine._login_ios).
+        и ApiEngine.login; _login_ios оставлен только как совместимый алиас).
 
         android: обычный путь — куки, пароль, сессия.
         """
@@ -2223,11 +2353,39 @@ class Store:
         Смена list_id здесь не выполняется: если запись нашлась в этом
         списке, её list_id уже верный.
         """
+        session_ok_value = fields.pop("_session_ok", None)
+        if session_ok_value is None:
+            # UPSERT должен сам уметь восстановить статус аккаунта по
+            # валидному native токену; вызывающий импортёр не обязан знать
+            # внутренний флаг `_session_ok`. Проверка без сети.
+            session_ok = False
+            token = str(fields.get("ios_token") or "").strip()
+            if token:
+                try:
+                    from . import ios_session as _ios_session
+                    session_ok = bool(_ios_session.status_for_ios(token)[0])
+                except Exception:  # noqa: BLE001
+                    session_ok = False
+        else:
+            session_ok = bool(session_ok_value)
+        # Валидная сессия перекрывает «Сессия истекла»: аккаунт снова
+        # пригоден, и пауза/деталь статуса должны уйти. Делается одинаково
+        # для нового аккаунта и повторного UPSERT.
+        if session_ok:
+            fields["status"] = "new"
+            fields["status_detail"] = ""
+            fields["enabled"] = 1
+            fields["cooldown_until"] = 0
         existing = self.account_in_list(list_id, username)
         if existing:
             patch = {k: v for k, v in fields.items() if v not in (None, "")}
+            # Пустые значения не затирают старое, но для статуса valid
+            # session нужно явно очистить status_detail. Сохраняем именно
+            # эту пустую строку (см. update patch ниже).
             if not (patch.get("note") or "").strip():
                 patch.pop("note", None)
+            if session_ok:
+                patch["status_detail"] = ""
             if patch:
                 self.update_account(int(existing["id"]), **patch)
             return int(existing["id"]), False
@@ -2235,6 +2393,10 @@ class Store:
         # аккаунта в интерфейсе). Массовый импорт его не передаёт —
         # подставляем логин, иначе TypeError и 500 на весь импорт.
         fields.pop("title", None)
+        # cooldown_until is an UPDATE-only field; newly inserted rows get
+        # the schema default (0). It was temporarily added above for the
+        # valid-session reset and must not leak into add_account kwargs.
+        fields.pop("cooldown_until", None)
         if not (fields.get("name") or "").strip():
             fields["name"] = username
         aid = self.add_account(list_id=int(list_id or 0), username=username,
@@ -2616,6 +2778,43 @@ class Store:
             " WHERE j.account_id = ? AND j.status = 'pending'"
             " ORDER BY c.id, j.scheduled_at, j.id", (account_id,))
 
+    def _settings_timezone(self):
+        """Вернуть `settings[timezone]`; неверное/пустое значение → UTC."""
+        name = str(self.setting("timezone", "UTC") or "UTC").strip()
+        try:
+            from zoneinfo import ZoneInfo
+            return ZoneInfo(name)
+        except Exception:  # noqa: BLE001
+            return timezone.utc
+
+    def _day_bounds(self, now: float | None = None) -> tuple[float, float]:
+        """Границы местных суток и следующих суток как Unix timestamps.
+
+        Следующую границу считаем календарно в `ZoneInfo`, а не как
+        `start + 86400`: при переходе DST сутки имеют 23 или 25 часов.
+        Неверная timezone (включая отсутствующую) безопасно означает UTC.
+        """
+        now = time.time() if now is None else float(now)
+        zone = self._settings_timezone()
+        try:
+            local_now = datetime.fromtimestamp(now, zone)
+            midnight = datetime.combine(local_now.date(), dt_time.min,
+                                        tzinfo=zone)
+            next_midnight = datetime.combine(
+                local_now.date() + timedelta(days=1), dt_time.min,
+                tzinfo=zone)
+            return midnight.timestamp(), next_midnight.timestamp()
+        except Exception:  # noqa: BLE001
+            utc_now = datetime.fromtimestamp(now, timezone.utc)
+            midnight = utc_now.replace(hour=0, minute=0, second=0,
+                                       microsecond=0)
+            next_midnight = midnight + timedelta(days=1)
+            return midnight.timestamp(), next_midnight.timestamp()
+
+    def _day_start_ts(self, now: float | None = None) -> float:
+        """Начало местных суток для дневного лимита (настройка `timezone`)."""
+        return self._day_bounds(now)[0]
+
     def next_job(self, exclude_accounts: set[int] | None = None) -> dict | None:
         """
         Следующее задание, пропуская аккаунты, которые уже в работе.
@@ -2643,53 +2842,70 @@ class Store:
         except (TypeError, ValueError):
             daily_limit = 2
 
-        # Defer eligible queued jobs before selection. Updating scheduled_at
-        # here keeps a cooldown or daily cap from monopolizing the head of
-        # the queue while other accounts remain runnable.
-        day_start = now - (now % 86400)
-        cooldown_rows = self._all(
-            "SELECT a.id, MAX(j.published_at) AS last_at,"
-            " (SELECT COUNT(*) FROM jobs d WHERE d.account_id=a.id"
-            "   AND d.status='published' AND d.published_at>=?) AS today"
-            " FROM accounts a JOIN jobs j ON j.account_id=a.id"
-            " WHERE a.enabled=1 GROUP BY a.id", (day_start,))
-        for row in cooldown_rows:
-            aid = int(row["id"])
-            last_at = float(row.get("last_at") or 0)
-            if int(row.get("today") or 0) >= daily_limit:
-                # The system uses local scheduling windows; align this cap to
-                # the next UTC day boundary, a conservative retry timestamp.
-                until = day_start + 86400
-            elif last_at > 0:
-                # Stable per publication: randomize a stored deadline once by
-                # moving only currently-due jobs, avoiding jitter on each tick.
-                rng = random.Random(f"{aid}:{last_at:.6f}")
-                delay = rng.randint(cd_min, cd_max)
-                until = last_at + delay
+        day_start, next_day_start = self._day_bounds(now)
+        # Подсчёт дневного лимита в локальной календарной дате из
+        # settings[timezone]. Force-now намеренно исключён: кнопка
+        # «запустить сейчас» должна выбирать job независимо от расписания.
+        today_rows = self._all(
+            "SELECT account_id, COUNT(*) AS n FROM jobs"
+            " WHERE status='published' AND published_at>=?"
+            " GROUP BY account_id", (day_start,))
+        today_by_account = {int(r["account_id"]): int(r["n"] or 0)
+                            for r in today_rows}
+
+        # Кулдаун применяется к публикации из ДРУГОГО task_id. Посты
+        # внутри одной пачки не тормозят друг друга: второй job той же
+        # задачи не должен уезжать на 2–4 часа после первого.
+        published_rows = self._all(
+            "SELECT account_id, COALESCE(task_id,0) AS task_id,"
+            " MAX(COALESCE(published_at,0)) AS last_at FROM jobs"
+            " WHERE status='published' GROUP BY account_id, COALESCE(task_id,0)")
+        published_by_account: dict[int, dict[int, float]] = {}
+        for row in published_rows:
+            aid = int(row["account_id"])
+            published_by_account.setdefault(aid, {})[
+                int(row["task_id"] or 0)] = float(row["last_at"] or 0)
+
+        pending_rows = self._all(
+            "SELECT id, account_id, COALESCE(task_id,0) AS task_id,"
+            " COALESCE(scheduled_at,0) AS scheduled_at FROM jobs"
+            " WHERE status='pending' AND COALESCE(force_now,0)=0")
+        for row in pending_rows:
+            aid = int(row["account_id"])
+            task_id = int(row["task_id"] or 0)
+            scheduled_at = float(row["scheduled_at"] or 0)
+            if today_by_account.get(aid, 0) >= daily_limit:
+                # Календарная граница — не 86400 секунд: сутки на DST
+                # могут быть короче/длиннее. Не переписываем уже более
+                # позднее расписание и не трогаем force_now.
+                until = next_day_start
             else:
-                continue
-            self._exec(
-                "UPDATE jobs SET scheduled_at=MAX(COALESCE(scheduled_at,0),?),"
-                " force_now=0 WHERE account_id=? AND status='pending'",
-                (until, aid))
+                previous = [
+                    (other_task, last_at)
+                    for other_task, last_at in
+                    published_by_account.get(aid, {}).items()
+                    if other_task != task_id and last_at > 0
+                ]
+                if not previous:
+                    continue
+                other_task, last_at = max(previous, key=lambda item: item[1])
+                rng = random.Random(
+                    f"{aid}:{task_id}:{other_task}:{last_at:.6f}")
+                until = last_at + rng.randint(cd_min, cd_max)
+            if until > scheduled_at:
+                self._exec(
+                    "UPDATE jobs SET scheduled_at=? WHERE id=?"
+                    " AND status='pending' AND COALESCE(force_now,0)=0",
+                    (until, int(row["id"])))
 
-        # Enforce task quota per calendar day for all jobs, including jobs
-        # already scheduled in the future. A task held by the quota must not
-        # keep force_now set and jump the queue.
-        limited = self._all(
-            "SELECT a.id FROM accounts a WHERE a.enabled=1 AND"
-            " (SELECT COUNT(*) FROM jobs d WHERE d.account_id=a.id"
-            "  AND d.status='published' AND d.published_at>=?)>=?",
-            (day_start, daily_limit))
-        for row in limited:
-            self._exec(
-                "UPDATE jobs SET scheduled_at=MAX(COALESCE(scheduled_at,0),?),"
-                " force_now=0 WHERE account_id=? AND status='pending'",
-                (day_start + 86400, int(row["id"])))
-
+        # LEFT JOIN tasks: у ручной пачки задачи может не быть вовсе.
+        # Раньше INNER JOIN молча не давал взять такое задание — пачка
+        # висела «вечно запланированной», пока задача не появится.
         sql = ("SELECT j.* FROM jobs j JOIN accounts a ON a.id = j.account_id"
-               " JOIN tasks t ON t.id = j.task_id"
-               " WHERE j.status = 'pending' AND t.status IN ('running', 'scheduled')"
+               " LEFT JOIN tasks t ON t.id = j.task_id"
+               " WHERE j.status = 'pending'"
+               " AND (COALESCE(j.task_id, 0) = 0"
+               "      OR t.status IN ('running', 'scheduled'))"
                " AND (j.scheduled_at <= ? OR COALESCE(j.force_now, 0) = 1)"
                " AND a.enabled = 1 AND a.cooldown_until <= ?")
         params: list = [time.time(), time.time()]
@@ -2752,17 +2968,19 @@ class Store:
         """Сохраняет NCC-подпись картинки рядом с SHA-256 и pHash."""
         if not sig:
             return
-        row = self._one(
+        row = (self._one(
             "SELECT id FROM published_history"
             " WHERE LOWER(account_login) = LOWER(?) AND media_code = ?"
-            " ORDER BY id DESC LIMIT 1", (account_login, media_code))
+            " ORDER BY COALESCE(is_post,1) DESC, id DESC LIMIT 1",
+            (account_login, media_code)) if media_code else None)
         if row:
             self._exec("UPDATE published_history SET ready_sig = ?"
                        " WHERE id = ?", (sig, row["id"]))
             return
         self._exec(
             "INSERT INTO published_history (account_login, media_code,"
-            " preset_id, created_at, ready_sig) VALUES (?,?,?,?,?)",
+            " preset_id, created_at, ready_sig, is_post)"
+            " VALUES (?,?,?,?,?,0)",
             (account_login, media_code, 0, time.time(), sig))
 
     def ready_sig_duplicate(self, account_login: str, sig: str,
@@ -2867,17 +3085,19 @@ class Store:
         """Сохраняет перцептивный хеш рядом с SHA-256."""
         if not phash:
             return
-        row = self._one(
+        row = (self._one(
             "SELECT id FROM published_history"
             " WHERE LOWER(account_login) = LOWER(?) AND media_code = ?"
-            " ORDER BY id DESC LIMIT 1", (account_login, media_code))
+            " ORDER BY COALESCE(is_post,1) DESC, id DESC LIMIT 1",
+            (account_login, media_code)) if media_code else None)
         if row:
             self._exec("UPDATE published_history SET ready_phash = ?"
                        " WHERE id = ?", (phash, row["id"]))
             return
         self._exec(
             "INSERT INTO published_history (account_login, media_code,"
-            " preset_id, created_at, ready_phash) VALUES (?,?,?,?,?)",
+            " preset_id, created_at, ready_phash, is_post)"
+            " VALUES (?,?,?,?,?,0)",
             (account_login, media_code, 0, time.time(), phash))
 
     def remember_ready_hash(self, account_login: str, sha256: str,
@@ -2885,18 +3105,22 @@ class Store:
         """Запомнить хэш залитого файла. Обновляет строку опубликованного поста."""
         if not sha256:
             return
-        row = self._one(
+        row = (self._one(
             "SELECT id FROM published_history"
             " WHERE LOWER(account_login) = LOWER(?) AND media_code = ?"
-            " ORDER BY id DESC LIMIT 1", (account_login, media_code))
+            " ORDER BY COALESCE(is_post,1) DESC, id DESC LIMIT 1",
+            (account_login, media_code)) if media_code else None)
         if row:
             self._exec("UPDATE published_history SET ready_sha256 = ?"
                        " WHERE id = ?", (sha256, row["id"]))
             return
+        # Before add_published confirms the post, this row is only a dedupe
+        # fingerprint. It must not count toward per-preset post quotas.
         self._exec(
             "INSERT INTO published_history (account_login, media_code,"
-            " preset_id, created_at, ready_sha256) VALUES (?,?,?,?,?)",
-            (account_login, media_code, preset_id, time.time(), sha256))
+            " preset_id, created_at, ready_sha256, is_post)"
+            " VALUES (?, ?, 0, ?, ?, 0)",
+            (account_login, media_code, time.time(), sha256))
 
     def published_since(self, aid: int, ts: float) -> int:
         row = self._one(
@@ -3140,22 +3364,25 @@ class Store:
         params: list = []
         sql = ["SELECT p.id, p.name,",
                " (SELECT COUNT(*) FROM published_history h",
-               "   WHERE h.preset_id = p.id) AS posted"]
+               "   WHERE h.preset_id = p.id AND COALESCE(h.is_post,1)=1) AS posted"]
         if account_list_id:
             sql += [", (SELECT COUNT(*) FROM published_history h",
-                    "   JOIN accounts a ON a.username = h.account_login",
-                    "   WHERE h.preset_id = p.id AND a.list_id = ?) AS posted_list"]
+                    "   JOIN accounts a ON LOWER(a.username) = LOWER(h.account_login)",
+                    "   WHERE h.preset_id = p.id AND COALESCE(h.is_post,1)=1"
+                    "     AND a.list_id = ?) AS posted_list"]
             params.append(account_list_id)
         sql += [", COALESCE((SELECT SUM(m.views) FROM media_stats m",
                 "   WHERE m.id IN (SELECT MAX(id) FROM media_stats",
                 "     GROUP BY media_pk)",
                 "     AND m.media_code IN (SELECT media_code FROM",
-                "       published_history WHERE preset_id = p.id)), 0) AS views",
+                "       published_history WHERE preset_id = p.id"
+                "         AND COALESCE(is_post,1)=1)), 0) AS views",
                 ", COALESCE((SELECT SUM(m.likes) FROM media_stats m",
                 "   WHERE m.id IN (SELECT MAX(id) FROM media_stats",
                 "     GROUP BY media_pk)",
                 "     AND m.media_code IN (SELECT media_code FROM",
-                "       published_history WHERE preset_id = p.id)), 0) AS likes",
+                "       published_history WHERE preset_id = p.id"
+                "         AND COALESCE(is_post,1)=1)), 0) AS likes",
                 " FROM presets p WHERE 1=1"]
         if preset_id:
             sql.append(" AND p.id = ?")
@@ -3202,6 +3429,11 @@ class Store:
         Берём большее из двух: если задание опубликовано, но история ещё
         не записана, число не должно «прыгать назад».
         """
+        # LOWER() с обеих сторон: в published_history account_login
+        # пишется как ввёл пользователь («Zoe_Bennett»), а username в
+        # accounts приходит из сессии в другом регистре («zoe_bennett»).
+        # Без нормализации счётчик показывал 0, и бейдж «исчерпан» не
+        # появлялся даже после десятков постов.
         return self._all(
             "SELECT a.id, a.name, a.username, a.exhausted,"
             " COALESCE((SELECT COUNT(*) FROM jobs j"
@@ -3209,14 +3441,16 @@ class Store:
             "             AND j.status IN ('published','done')), 0)"
             "   AS published_jobs,"
             " COALESCE((SELECT COUNT(*) FROM published_history ph"
-            "           WHERE ph.account_login = a.username), 0)"
+            "           WHERE LOWER(ph.account_login) = LOWER(a.username)"
+            "             AND COALESCE(ph.is_post,1)=1), 0)"
             "   AS published_history,"
             " MAX("
             "   COALESCE((SELECT COUNT(*) FROM jobs j2"
             "             WHERE j2.account_id = a.id"
             "               AND j2.status IN ('published','done')), 0),"
             "   COALESCE((SELECT COUNT(*) FROM published_history ph2"
-            "             WHERE ph2.account_login = a.username), 0)"
+            "             WHERE LOWER(ph2.account_login) = LOWER(a.username)"
+            "               AND COALESCE(ph2.is_post,1)=1), 0)"
             " ) AS posted_total"
             " FROM accounts a")
 

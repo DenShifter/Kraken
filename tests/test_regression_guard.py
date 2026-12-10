@@ -89,11 +89,16 @@ def main() -> int:  # noqa: C901
           "проверяется ниже функционально")
 
     # ---------- 4. checkpoint_required ----------
-    check("чекпоинт распознаётся как CHALLENGE",
-          "_is_checkpoint" in api_eng and "ErrorKind.CHALLENGE" in api_eng)
+    from kraken.engines.base import ErrorKind, classify_exception  # noqa: E402
+    login_source = api_eng.split("def login(self) -> bool:", 1)[1].split(
+        "    @staticmethod", 1)[0]
+    checkpoint = classify_exception(Exception("checkpoint_required"))
+    check("Native login classifies checkpoint as CHALLENGE",
+          "raise classify_exception(exc) from exc" in login_source
+          and checkpoint.kind == ErrorKind.CHALLENGE)
     check("сессия НЕ помечается протухшей при чекпоинте",
-          "сессия НЕ протухла" in api_eng or
-          "НЕ протух" in api_eng.replace("НЕ протухшей", "НЕ протух"))
+          checkpoint.kind != ErrorKind.SESSION,
+          f"kind={checkpoint.kind.value}")
     check("статус «Чекпоинт» в интерфейсе",
           "Чекпоинт" in html or "чекпоинт" in html.lower())
 
