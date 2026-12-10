@@ -80,14 +80,14 @@ def _token(ds_user_id: str, session_marker: str = "smoke-session") -> str:
 
 class StateResponse(FakeResponse):
     headers = {
-        "ig-set-authorization": _token("5522113344", "fresh-response"),
-        "x-ig-set-www-claim": "hmac.FRESH-RESPONSE",
-        "ig-set-x-mid": "MID-FRESH-RESPONSE",
-        "ig-set-ig-u-ds-user-id": "5522113344",
-        "ig-set-ig-u-rur": "RVA,RESPONSE",
+        "x-ig-set-authorization": _token("5522113344", "fresh-response"),
+        "ig-set-www-claim": "hmac.FRESH-RESPONSE",
+        "x-ig-set-x-mid": "MID-FRESH-RESPONSE",
+        "x-ig-set-ig-u-ds-user-id": "5522113344",
+        "x-ig-set-ig-u-rur": "RVA,RESPONSE",
         "ig-set-ig-u-shbid": "SHBID-RESPONSE",
-        "ig-set-ig-u-shbts": "SHBTS-RESPONSE",
-        "ig-set-ig-u-ig-direct-region-hint": "DEU-RESPONSE",
+        "x-ig-set-ig-u-shbts": "SHBTS-RESPONSE",
+        "x-ig-set-ig-u-ig-direct-region-hint": "DEU-RESPONSE",
     }
     url = "https://i.instagram.com/api/v1/smoke/state/"
 
@@ -322,6 +322,8 @@ def _check_native_client(account: dict) -> None:
         user_agent = _header(headers, "User-Agent")
         assert user_agent.startswith("Instagram "), headers
         assert "iPhone12,1" in user_agent, user_agent
+        assert user_agent.split(" ", 2)[1] == "456.0.0.36.62", user_agent
+        assert _header(headers, "X-Bloks-Version-Id") == "BLOKS-SMOKE-1", headers
         assert _header(headers, "Accept-Language") == "en-US;q=1, en;q=0.9", headers
         assert _header(headers, "X-IG-App-ID") == "124024574287414", headers
         assert _header(headers, "X-IG-Capabilities") == "3brTv10=", headers
@@ -342,8 +344,11 @@ def _check_native_client(account: dict) -> None:
         assert _header(headers, "ig-u-rur") == "RVA,FILE", headers
         cookie_jar = client.private.cookies.get_dict()
         assert cookie_jar.get("ig_did") == "IGDID-SMOKE", cookie_jar
-        assert cookie_jar.get("mid") == "COOKIE-MID-SMOKE", cookie_jar
-        assert "sessionid" not in cookie_jar and "csrftoken" not in cookie_jar, cookie_jar
+        assert cookie_jar.get("mid") == "MID-SMOKE-1", cookie_jar
+        assert cookie_jar.get("sessionid") == \
+            "5522113344%3Asmoke-session", cookie_jar
+        assert cookie_jar.get("csrftoken") == "CSRF-SMOKE", cookie_jar
+        assert cookie_jar.get("rur") == "RVA,1", cookie_jar
         assert cookie_jar.get("ds_user_id") == "5522113344", cookie_jar
         for key, value in headers.items():
             assert value is not None and str(value).strip(), (key, value)
@@ -422,6 +427,22 @@ def _check_native_client(account: dict) -> None:
         assert _header(next_headers, "ig-u-shbts") == "SHBTS-RESPONSE", next_headers
         assert _header(next_headers, "ig-u-ig-direct-region-hint") == \
             "DEU-RESPONSE", next_headers
+
+        rupload_state = client._rupload_headers()
+        for name, value in (
+                ("ig-u-ds-user-id", "5522113344"),
+                ("ig-u-rur", "RVA,RESPONSE"),
+                ("ig-u-shbid", "SHBID-RESPONSE"),
+                ("ig-u-shbts", "SHBTS-RESPONSE"),
+                ("X-IG-WWW-Claim", "hmac.FRESH-RESPONSE"),
+                ("X-Bloks-Version-Id", "BLOKS-SMOKE-1")):
+            assert _header(rupload_state, name) == value, (name, rupload_state)
+        diag_line = client._diag_line(
+            "POST", "/rupload_igvideo/diag.mp4", rupload_state, BadResponse())
+        assert "has_cookie_sessionid=True" in diag_line, diag_line
+        assert "has_www_claim=True" in diag_line, diag_line
+        assert "ig-u-rur=RVA,RESPONSE" in diag_line, diag_line
+        assert "hmac.FRESH-RESPONSE" not in diag_line, diag_line
 
         steps: list[str] = []
         client._kraken_step = lambda message, stage, level: steps.append(message)
@@ -508,8 +529,50 @@ def _check_native_client(account: dict) -> None:
             assert "STALE-BLOKS" != _header(minimal_headers, "X-Bloks-Version-Id")
             assert not _header(minimal_headers, "Accept-Language").startswith("ru-RU")
             assert minimal.uuids.get("device_id") != "DEVICE-FOREIGN", minimal.uuids
+            minimal.private.cookies.clear()
+            missing_state_diag = minimal._diag_line(
+                "POST", "/rupload_igvideo/no-state.mp4", {}, BadResponse())
+            assert "has_cookie_sessionid=False" in missing_state_diag, missing_state_diag
+            assert "has_www_claim=False" in missing_state_diag, missing_state_diag
         finally:
             minimal.private.close()
+
+        # An incomplete dump with Bloks but no app version must select the
+        # stable default pair, not mix the orphaned Bloks ID with a fallback UA.
+        fallback_token = _token("5544221100")
+        fallback_account = {
+            "username": "fallback-fingerprint", "platform": "ios",
+            "ios_token": fallback_token,
+            "ios_device_json": json.dumps({"device_id": "FALLBACK-DEVICE"}),
+            "ios_ua_json": json.dumps({
+                "device_model": "iPhone12,1", "os_version": "16.4.1",
+                "locale": "en_US"}),
+            "ios_app_json": json.dumps({
+                "app_id": tls.NativeIosClient.APP_ID,
+                "bloks_version": "BLOKS-WITHOUT-VERSION"}),
+            "ios_meta_json": "{}", "uuids": "{}",
+        }
+        fallback = tls.NativeIosClient(
+            _TMP_ROOT / "session" / "fallback-fingerprint.json",
+            account=fallback_account,
+            proxy="socks5://user:pass@127.0.0.1:1080")
+        try:
+            from kraken import ios_upload
+            ios_upload.prepare_ios_client(
+                fallback, fallback_token, account=fallback_account)
+            fallback_headers = dict(fallback.headers)
+            assert _header(fallback_headers, "User-Agent").split(" ", 2)[1] == \
+                tls.DEFAULT_IOS_APP_VERSION, fallback_headers
+            assert not _header(fallback_headers, "X-Bloks-Version-Id"), \
+                fallback_headers
+            assert fallback.state.get("bloks_version") is None, fallback.state
+            fallback._build_headers()
+            rebuilt_fallback = dict(fallback.headers)
+            assert not _header(rebuilt_fallback, "X-Bloks-Version-Id"), \
+                rebuilt_fallback
+            assert fallback.state.get("bloks_version") is None, fallback.state
+        finally:
+            fallback.private.close()
     finally:
         client.private.close()
 
@@ -720,8 +783,13 @@ def _check_rupload_headers(account: dict) -> None:
                    if "/rupload_igvideo/" in call["url"]]
     photo_calls = [call for call in recorder.calls
                    if "/rupload_igphoto/" in call["url"]]
-    assert [call["method"] for call in video_calls] == ["GET", "POST"], video_calls
-    assert [call["method"] for call in photo_calls] == ["GET", "POST"], photo_calls
+    assert [call["method"] for call in video_calls] == ["POST"], video_calls
+    assert [call["method"] for call in photo_calls] == ["POST"], photo_calls
+    assert video_calls[0]["url"].rsplit("/", 1)[-1] == _header(
+        video_calls[0]["kwargs"].get("headers", {}), "X-Entity-Name")
+    assert video_calls[0]["url"].endswith("/RU-HEADER-TEST-1.mp4")
+    assert photo_calls[0]["url"].rsplit("/", 1)[-1] == _header(
+        photo_calls[0]["kwargs"].get("headers", {}), "X-Entity-Name")
 
     common = {"media_type", "upload_id", "upload_media_width",
               "upload_media_height", "xsharing_user_ids", "image_compression"}
@@ -740,13 +808,79 @@ def _check_rupload_headers(account: dict) -> None:
             compression = json.loads(params["image_compression"])
             assert compression.get("lib_name") == "ios", compression
             headers = call["kwargs"].get("headers", {})
+            expected_bytes = (b"video-bytes" if label == "video"
+                              else b"jpeg-bytes")
+            assert call["method"] == "POST", call
+            assert call["kwargs"].get("data") == expected_bytes, call
+            assert _header(headers, "Offset") == "0", headers
+            assert _header(headers, "X-Entity-Length") == str(len(expected_bytes)), headers
             assert _header(headers, "X-IG-Capabilities") == "3brTv10=", headers
             assert _header(headers, "X-IG-Connection-Type") == "WIFI", headers
             assert _header(headers, "X-FB-HTTP-Engine") == "Liger", headers
             assert _header(headers, "X-IG-App-Locale") == "en_US", headers
             assert _header(headers, "X-IG-Timezone-Offset") == "3600", headers
+            assert _header(headers, "X-Bloks-Version-Id") == "BLOKS-SMOKE-1", headers
+            for name, value in (
+                    ("ig-u-ds-user-id", "5522113344"),
+                    ("ig-u-rur", "RVA,1"),
+                    ("ig-u-shbid", "123456789"),
+                    ("ig-u-shbts", "1700000000"),
+                    ("X-IG-WWW-Claim", "hmac.SMOKE-CLAIM")):
+                assert _header(headers, name) == value, (name, headers)
             if label == "video":
                 assert params.get("upload_media_duration_ms") == "8250", params
+
+    class ResumeResponse:
+        def __init__(self, offset=None):
+            self.headers = {"Offset": str(offset)} if offset is not None else {}
+
+        def json(self):
+            return {"status": "ok"}
+
+    # A fresh upload is one full POST. Only a transport break permits a GET,
+    # followed by the remaining bytes at the server-reported offset.
+    resume_calls = []
+
+    def resume_request(method, path, **kwargs):
+        resume_calls.append((method, path, kwargs))
+        if method == "POST" and sum(row[0] == "POST" for row in resume_calls) == 1:
+            raise ConnectionError("connection reset by peer")
+        if method == "GET":
+            return ResumeResponse(offset=4)
+        return ResumeResponse()
+
+    client.request = resume_request
+    full_video = b"0123456789"
+    resumed = client.upload_video(
+        "RU-HEADER-TEST-1.mp4", full_video, "RU-HEADER-TEST-1",
+        "waterfall-test", meta)
+    assert resumed == {"status": "ok"}, resumed
+    assert [row[0] for row in resume_calls] == ["POST", "GET", "POST"], resume_calls
+    first_post, probe, resumed_post = resume_calls
+    assert first_post[2]["data"] == full_video
+    assert _header(first_post[2]["headers"], "Offset") == "0"
+    assert "Content-Length" not in probe[2]["headers"]
+    assert resumed_post[2]["data"] == full_video[4:]
+    assert _header(resumed_post[2]["headers"], "Offset") == "4"
+    assert _header(resumed_post[2]["headers"], "Segment-Start-Offset") == "4"
+    assert _header(resumed_post[2]["headers"], "X-Entity-Length") == str(len(full_video))
+
+    # Application HTTP errors are not network interruptions and must not
+    # start a resume probe.
+    error_calls = []
+
+    def rejected_request(method, path, **kwargs):
+        error_calls.append(method)
+        raise RuntimeError("HTTP 403 login_required")
+
+    client.request = rejected_request
+    try:
+        client.upload_photo("COV-HTTP-ERROR", b"jpeg", "RU-HEADER-TEST-1", meta)
+    except RuntimeError as exc:
+        assert "403" in str(exc), exc
+    else:
+        raise AssertionError("HTTP error was swallowed")
+    assert error_calls == ["POST"], error_calls
 
 
 def _check_reels_cover_and_202_retry(account: dict) -> None:

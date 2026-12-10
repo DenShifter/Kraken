@@ -10,9 +10,8 @@ CONNECT tunnel failed) не превращается в ошибку аккау�
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/home/user/kraken")
-
-ROOT = Path("/home/user/kraken")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 OK, FAIL = [], []
 
 
@@ -110,9 +109,12 @@ print("=" * 74)
 ae = src("kraken/engines/api_engine.py")
 login_source = ae.split("def login(self) -> bool:", 1)[1].split(
     "    @staticmethod", 1)[0]
+classifier_source = ae.split("def _validated_current_user", 1)[1].split(
+    "def _set_current_user", 1)[0]
 
 chk("Native login delegates errors to the shared classifier",
-    "raise classify_exception(exc) from exc" in login_source)
+    "_validated_current_user(cl)" in login_source
+    and "raise classify_exception(exc) from exc" in classifier_source)
 proxy_login = classify_exception(Exception(
     "curl: (7) CONNECT tunnel failed, response 407"))
 chk("Native login keeps 407 as PROXY, not an expired session",

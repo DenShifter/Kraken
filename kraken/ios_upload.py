@@ -29,6 +29,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import time
 import uuid
 from pathlib import Path
@@ -49,6 +50,12 @@ ANDROID_FIELDS = ("android_version", "android_release", "dpi", "resolution",
 # Нативное приложение приходит сюда через 3–6 секунд после окончания
 # выгрузки: видео нужно время на сборку манифеста.
 TRANSCODE_WAIT = (3.0, 6.0)
+
+
+def _app_version_from_user_agent(value: object) -> str:
+    match = re.match(r"^Instagram\s+(\d+(?:\.\d+)+)\s+\(",
+                     str(value or "").strip())
+    return match.group(1) if match else ""
 
 
 def ios_configure_device(cl, token: str = "") -> dict:
@@ -533,6 +540,39 @@ def _apply_user_agent(cl, ua: str) -> None:
             pass
 
 
+def _apply_bloks_version(cl, value: str) -> None:
+    """Keep X-Bloks-Version-Id in the same live header copies as the UA."""
+    value = str(value or "").strip()
+    for sess_name in ("private", "public", "graphql"):
+        headers = getattr(getattr(cl, sess_name, None), "headers", None)
+        if headers is None:
+            continue
+        try:
+            if value:
+                headers["X-Bloks-Version-Id"] = value
+            else:
+                headers.pop("X-Bloks-Version-Id", None)
+        except Exception:  # noqa: BLE001
+            pass
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        try:
+            if value:
+                own["X-Bloks-Version-Id"] = value
+            else:
+                own.pop("X-Bloks-Version-Id", None)
+        except Exception:  # noqa: BLE001
+            pass
+    state = getattr(cl, "state", None)
+    if isinstance(state, dict):
+        if value:
+            state["bloks_version"] = value
+            state.pop("x-bloks-version-id", None)
+        else:
+            state.pop("bloks_version", None)
+            state.pop("x-bloks-version-id", None)
+
+
 def prepare_ios_client(cl, token: str, account: dict | None = None,
                        app_id: str = "") -> dict:
     """
@@ -578,8 +618,8 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
     # Локаль из KODA — настройка этого устройства и приоритетнее GeoIP.
     # Страну прокси используем только если в дампе locale отсутствует;
     # заголовки и User-Agent всегда согласуются с выбранным значением.
+    from . import tls as _tls
     try:
-        from . import tls as _tls
         country = _tls._proxy_country(account)
     except Exception:  # noqa: BLE001
         country = ""
@@ -613,23 +653,61 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
 
     ua = ua_from_stored(account, stored)
     if not ua:
+        ua = str(ios.ua_from_dump(dump).get("ua") or "").strip()
+    ua_version = _app_version_from_user_agent(ua)
+    if not app_ver and ua_version:
+        app_ver = ua_version
+    use_default_pair = not bool(app_ver)
+    if use_default_pair:
+        # No version exists in KODA, the token, or its full UA: use Kraken's
+        # existing native iOS app profile. The Bloks ID is not verified for
+        # that build, so any orphaned value is deliberately not carried over.
+        app_ver = _tls.DEFAULT_IOS_APP_VERSION
+        build = _tls.DEFAULT_IOS_VERSION_CODE
+    elif ua and ua_version and ua_version != app_ver:
+        # Preserve the device details from the KODA UA while aligning its app
+        # version to the authoritative app/version fields in the same dump.
+        ua = re.sub(r"^(Instagram\s+)\S+(?=\s+\()",
+                    lambda match: match.group(1) + app_ver, ua, count=1)
+    elif ua and not ua_version:
+        ua = ""
+
+    if not ua:
         device_for_ua = {
             "model": model or "iPhone14,5",
             "android_release": ios_ver or "17.5.1",
             "app_version": app_ver,
             "resolution": stored.get("resolution") or "1170x2532",
-            "version_code": build,
+            "version_code": (build or (_tls.DEFAULT_IOS_VERSION_CODE
+                                        if use_default_pair else "")),
         }
         try:
             ua = ios_user_agent(device_for_ua, locale=locale)
         except Exception as exc:  # noqa: BLE001
-            log.debug("iOS: UA из дампа не собрался (%s) — беру текущий", exc)
-            ua = ""
-    if not ua:
-        ua = str(getattr(cl, "user_agent", "") or "")
+            log.debug("iOS: UA из дампа не собрался (%s)", exc)
+            # Keep the selected app version even if KODA device fields are
+            # incomplete; never fall back to a different app version.
+            ua = re.sub(r"^(Instagram\s+)\S+",
+                        lambda match: match.group(1) + app_ver,
+                        _tls.DEFAULT_IOS_USER_AGENT, count=1)
     # UA из дампа может нести старую локаль (id_ID) — приводим её к той,
     # что уйдёт в заголовках. Иначе User-Agent и Accept-Language разъезжаются.
     ua = apply_to_user_agent(ua, locale)
+
+    state = getattr(cl, "state", None)
+    state = state if isinstance(state, dict) else {}
+    state_bloks = str(state.get("bloks_version")
+                      or state.get("x-bloks-version-id") or "").strip()
+    if use_default_pair:
+        bloks_version = _tls.DEFAULT_IOS_BLOKS_VERSION_ID
+    else:
+        bloks_version = str(stored.get("bloks_version") or state_bloks).strip()
+        if (not stored.get("bloks_version")
+                and bloks_version == _tls.DEFAULT_IOS_BLOKS_VERSION_ID
+                and app_ver != _tls.DEFAULT_IOS_APP_VERSION):
+            bloks_version = ""
+        if not bloks_version and app_ver == _tls.DEFAULT_IOS_APP_VERSION:
+            bloks_version = _tls.DEFAULT_IOS_BLOKS_VERSION_ID
 
     settings: dict[str, str] = {}
     if model:
@@ -660,26 +738,14 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
     _drop_android_headers(cl)
     _patch_ios_base_headers()
 
-    # ── ЗАГОЛОВКИ СОСТОЯНИЯ ИЗ ДАМПА ──────────────────────────────────
-    # X-Bloks-Version-Id обязателен на POST: без него Instagram отвечает
-    # login_required уже на configure. Берём из блока app дампа
-    # (device_from_stored умеет bloks_version), кладём и в заголовки, и в
-    # state клиента — иначе после пересборки клиента значение теряется.
-    try:
-        bloks = str(stored.get("bloks_version") or "").strip()
-        if bloks:
-            headers = getattr(cl, "headers", None)
-            if isinstance(headers, dict):
-                headers["X-Bloks-Version-Id"] = bloks
-            # у legacy-клиента заголовки живут в сессии private
-            sess_headers = getattr(getattr(cl, "private", None), "headers", None)
-            if isinstance(sess_headers, dict):
-                sess_headers["X-Bloks-Version-Id"] = bloks
-            state = getattr(cl, "state", None)
-            if isinstance(state, dict):
-                state["bloks_version"] = bloks
-    except Exception as exc:  # noqa: BLE001
-        log.debug("iOS: X-Bloks-Version-Id не выставлен: %s", exc)
+    # App version comes from the same KODA/token fingerprint as the UA.
+    # Bloks is only retained when the dump/session supplies it; no fallback
+    # identifier is fabricated for an app version with no verified iOS ID.
+    if isinstance(state, dict):
+        state["ua_version"] = app_ver
+        if build:
+            state["build_number"] = build
+    _apply_bloks_version(cl, bloks_version)
     try:
         cl._kraken_ios_uuids = dict(uuids)
     except Exception:  # noqa: BLE001
@@ -702,6 +768,7 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
     # `_build_headers` пересчитывает UA/локаль/app_id из state — возвращаем
     # те значения, которые вычислены здесь (они главнее).
     _apply_user_agent(cl, ua)
+    _apply_bloks_version(cl, bloks_version)
     _apply_locale_headers(cl, loc_headers)
     _set_app_id(cl, aid)
     _apply_device_headers(cl, uuids)
@@ -1070,10 +1137,9 @@ def assert_payload(payload: dict, token: str = "") -> dict:
 # с `content-type=application/json`, `x-entity-type=application/json` и
 # ПУСТЫМ `x-instagram-rupload-params`. В API Instagram такой
 # инициализации нет — адрес принимает только бинарные байты медиа.
-# Цепочка публикации делает:
-#   1. GET + POST /rupload_igvideo/{upload_id}          — ролик (MP4);
-#   2. GET + POST /rupload_igphoto/{upload_id}_0_{rand} — обложка (JPEG);
-#   3. POST /api/v1/media/configure_to_clips/?video=1  — публикация.
+# Цепочка публикации делает два бинарных POST (видео, затем обложка) и
+# POST configure. GET к rupload разрешён только как resume fallback после
+# сетевого обрыва; новую загрузку начинаем сразу с полного тела и Offset=0.
 
 
 def cover_entity_name(upload_id: str, rand: str = "") -> str:
@@ -1089,7 +1155,7 @@ def cover_entity_name(upload_id: str, rand: str = "") -> str:
 
 def upload_cover(cl, upload_id: str, image_bytes: bytes,
                  video_meta: dict | None = None) -> dict:
-    """Шаг 2 — обложка Reels: `GET` + `POST /rupload_igphoto/{upload_id}_0_{rand}`."""
+    """Шаг 2 — обложка Reels: бинарный POST `/rupload_igphoto/{entity}`."""
     name = cover_entity_name(upload_id)
     return cl.upload_photo(name, image_bytes, upload_id, video_meta)
 
@@ -1098,11 +1164,10 @@ def upload_video_native(cl, upload_id: str, video_bytes: bytes,
                         video_meta: dict,
                         waterfall_id: str = "") -> dict:
     """
-    Шаг 1 — сам ролик: pre-flight `GET` + `POST /rupload_igvideo/{upload_id}`.
+    Шаг 1 — бинарный `POST /rupload_igvideo/{upload_id}.mp4`.
 
-    Тело — сырые байты `.mp4`, `Content-Type: application/octet-stream`,
-    `X-Entity-Type: video/mp4`. JSON-инициализации здесь нет и быть не
-    может: её появление и давало 403 login_required.
+    URL и `X-Entity-Name` получают одно и то же имя посимвольно. Тело —
+    полные сырые байты `.mp4`; resume GET возможен только после обрыва.
     """
     entity = f"{upload_id}.mp4"
     wf = str(waterfall_id or "").strip()
@@ -1194,14 +1259,13 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
 
     Порядок:
       1. `upload_id` = строка миллисекунд, `waterfall_id` = uuid4;
-      2. ролик: `GET` + `POST /rupload_igvideo/{upload_id}`;
-      3. обложка с тем же `upload_id`: `GET` + `POST /rupload_igphoto/...`;
-      4. пауза транскодинга 3–6 с;
-      5. `configure_to_clips` — до 5 попыток с паузой 4–8 с, пока
-         Instagram отвечает «транскодирование не завершено».
+      2. полный бинарный POST видео с Offset=0;
+      3. бинарный POST обложки с тем же `upload_id`;
+      4. GET возможен только как resume fallback после сетевого обрыва;
+      5. пауза транскодинга 3–6 с, затем configure с ограниченными ретраями.
 
-    JSON-ручка `/upload_settings/` не вызывается: нативная цепочка
-    инициализирует только бинарные rupload-ручки.
+    JSON-ручка `/upload_settings/` не вызывается; новая загрузка не делает
+    preflight GET и сразу отправляет бинарные данные.
     """
     uid = str(upload_id or "").strip() or make_upload_id()
     wf = str(waterfall_id or "").strip() or str(uuid.uuid4())

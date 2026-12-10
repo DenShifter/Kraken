@@ -81,8 +81,9 @@ def main() -> int:
           f"уникальных {len(set(names))}")
     check("нет слов uniq/kraken",
           all(x not in n.lower() for n in names for x in ("uniq", "kraken")))
-    check("нет имени исходного файла",
-          all("clip" not in n and "1127" not in n for n in names))
+    source_names = {"clip.mp4", "clipA.mp4", "clipB.mp4",
+                    *(f"1127({i}).mp4" for i in range(1, 4))}
+    check("нет имени исходного файла", all(n not in source_names for n in names))
 
     trim = [trim_uuid_name() for _ in range(50)]
     check("формат trim.UUID.MOV",

@@ -1,5 +1,5 @@
 """
-v2.1.7: нативная загрузка Reels в три этапа (rupload video/cover с pre-flight),
+v2.1.7: нативная загрузка Reels (rupload video/cover без preflight GET),
 Authorization на каждом POST, устройство и User-Agent строго из дампа.
 
 Живой HTTP-лог v2.1.6 дал четыре точные причины `403 login_required` на
@@ -307,7 +307,7 @@ if bio:
         hdr(bio[0], "Content-Type"))
 
 # ═══════════════════════════════════════════════════════════════
-head("3. НАТИВНАЯ ЦЕПОЧКА REELS: 3 ЭТАПА, PRE-FLIGHT GET + POST")
+head("3. НАТИВНАЯ ЦЕПОЧКА REELS: POST ВИДЕО + POST ОБЛОЖКИ + CONFIGURE")
 # ═══════════════════════════════════════════════════════════════
 
 cl3 = make_client()
@@ -328,12 +328,12 @@ chk("upload_reel: ответ configure возвращён", isinstance(res, dict
 
 urls = [c["url"] for c in rec3.calls]
 methods = [c["method"] for c in rec3.calls]
-chk("цепочка: видео GET/POST → обложка GET/POST → configure",
-    methods == ["GET", "POST", "GET", "POST", "POST"]
-    and all("rupload_igvideo/" in u for u in urls[:2])
-    and all("rupload_igphoto/" in u for u in urls[2:4])
-    and "configure_to_clips" in urls[4],
-    str([f"{m} {u.split('i.instagram.com')[-1][:30]}"
+chk("цепочка: видео POST → обложка POST → configure",
+    methods == ["POST", "POST", "POST"]
+    and "rupload_igvideo/" in urls[0]
+    and "rupload_igphoto/" in urls[1]
+    and "configure_to_clips" in urls[2],
+    str([f"{m} {u.split('i.instagram.com')[-1][:40]}"
          for m, u in zip(methods, urls)]))
 chk("цепочка: JSON-инициализации загрузки НЕТ",
     not any("upload_settings" in u for u in urls), str(urls)[:90])
@@ -344,12 +344,15 @@ chk("цепочка: ни одного JSON-тела на rupload",
 
 # ── шаг 1: обложка ────────────────────────────────────────────────
 cov = rec3.find("/rupload_igphoto/")
-chk("обложка: pre-flight GET → POST", len(cov) == 2
-    and [x["method"] for x in cov] == ["GET", "POST"],
+chk("обложка: новая загрузка — один POST без preflight GET",
+    len(cov) == 1 and [x["method"] for x in cov] == ["POST"],
     str([x["method"] for x in cov]))
 if cov:
-    c = next((x for x in cov if x["method"] == "POST"), cov[-1])
+    c = cov[0]
     name = c["url"].rsplit("/", 1)[-1]
+    chk("обложка: URL совпадает с X-Entity-Name",
+        name == hdr(c, "X-Entity-Name"),
+        f"{name} != {hdr(c, 'X-Entity-Name')}")
     chk("обложка: имя {upload_id}_0_{rand}",
         name.startswith(upload_id + "_0_") and len(name) > len(upload_id) + 3,
         name)
@@ -370,23 +373,25 @@ if cov:
 
 # ── шаг 2: видео ─────────────────────────────────────────────────
 vid = rec3.find("/rupload_igvideo/")
-chk("видео: ровно два вызова (GET + POST)", len(vid) == 2,
+chk("видео: новая загрузка — один POST без preflight GET", len(vid) == 1,
     str([c["method"] for c in vid]))
-if len(vid) == 2:
-    get_c, post_c = vid[0], vid[1]
-    chk("видео: порядок GET → POST",
-        get_c["method"] == "GET" and post_c["method"] == "POST",
-        str([c["method"] for c in vid]))
-    for c in (get_c, post_c):
-        check_post(c, f"видео {c['method']}")
-        chk(f"видео {c['method']}: X-Entity-Type video/mp4",
-            hdr(c, "X-Entity-Type") == "video/mp4", hdr(c, "X-Entity-Type"))
-        p = json.loads(hdr(c, "X-Instagram-Rupload-Params") or "{}")
-        chk(f"видео {c['method']}: params с duration/xsharing/extract",
-            p.get("media_type") == "2"
-            and p.get("upload_media_duration_ms") == "12500"
-            and p.get("xsharing_user_ids") == "[]"
-            and p.get("extract_audio_chunk") == "0", str(p)[:90])
+if vid:
+    post_c = vid[0]
+    chk("видео: метод POST", post_c["method"] == "POST", post_c["method"])
+    video_entity_name = hdr(post_c, "X-Entity-Name")
+    chk("видео: URL посимвольно совпадает с X-Entity-Name",
+        post_c["url"].rsplit("/", 1)[-1] == video_entity_name
+        and video_entity_name.endswith(".mp4"),
+        f"{post_c['url']} ; {video_entity_name}")
+    check_post(post_c, "видео POST")
+    chk("видео POST: X-Entity-Type video/mp4",
+        hdr(post_c, "X-Entity-Type") == "video/mp4", hdr(post_c, "X-Entity-Type"))
+    p = json.loads(hdr(post_c, "X-Instagram-Rupload-Params") or "{}")
+    chk("видео POST: params с duration/xsharing/extract",
+        p.get("media_type") == "2"
+        and p.get("upload_media_duration_ms") == "12500"
+        and p.get("xsharing_user_ids") == "[]"
+        and p.get("extract_audio_chunk") == "0", str(p)[:90])
     chk("видео POST: тело — бинарный mp4, НЕ JSON",
         post_c["kw"].get("data") == video_bytes,
         str(type(post_c["kw"].get("data"))))
@@ -473,8 +478,8 @@ chk("нет веб-адреса /upload_settings/",
     '"/upload_settings/' not in src_tls)
 chk("нет JSON-типа сущности на rupload",
     'X-Entity-Type": "application/json"' not in src_tls)
-chk("видео уходит на /rupload_igvideo/{upload_id}",
-    'url = f"/rupload_igvideo/{upload_id}"' in src_tls)
+chk("видео URL строится из caller-supplied entity_name (включая .mp4)",
+    'url = f"/rupload_igvideo/{entity_name}"' in src_tls)
 chk("обложка уходит на /rupload_igphoto/{entity_name}",
     'f"/rupload_igphoto/{entity_name}"' in src_tls)
 chk("в цепочке три шага", all(

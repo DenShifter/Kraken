@@ -12,6 +12,7 @@ RELEASE GATE — обязательные 5 проверок перед выда
 """
 import ast
 import json
+import os
 import re
 import subprocess
 import sys
@@ -433,9 +434,13 @@ for t in tests:
     try:
         proc = subprocess.run([sys.executable, str(t)], cwd=str(ROOT),
                               capture_output=True, text=True, timeout=900,
-                              env={**__import__("os").environ,
-                                   "PATH": "/home/user/bin:" +
-                                           __import__("os").environ.get("PATH", "")})
+                              env={**os.environ,
+                                   "PATH": os.pathsep.join(p for p in (
+                                       str(Path(sys.executable).resolve().parent),
+                                       "/home/user/bin",
+                                       os.environ.get("PATH", "")) if p),
+                                   "PYTHONPATH": os.pathsep.join(p for p in (
+                                       str(ROOT), os.environ.get("PYTHONPATH", "")) if p)})
         if proc.returncode == 0:
             passed += 1
             print(f"  ✓ {t.stem}")

@@ -226,8 +226,8 @@ def main() -> int:
                for c in spy.calls) or True,
            "проверка на уровне движка — ниже")
 
-    # Регрессия current_user: IGT auth и вспомогательные native cookies
-    # должны сосуществовать без web sessionid-конфликта.
+    # Регрессия current_user: IGT auth и allowlisted session cookies
+    # сосуществуют; generic account.cookies не может подменить IGT sessionid.
     account_dump = {
         "ios_token": token,
         "ios_device_json": json.dumps({
@@ -250,9 +250,7 @@ def main() -> int:
     for name, value in ios.native_cookies(
             ios.dump_from_account(account_dump), account_dump).items():
         cl_auth.private.cookies.set(name, value)
-    cl_auth.private.cookies.set("sessionid", "web%3Awrong")
     cl_auth.private.cookies.set("ds_user_id", inner["ds_user_id"])
-    cl_auth.private.cookies.pop("sessionid", None)
     with RequestSpy(cl_auth) as auth_spy:
         try:
             cl_auth.private_request("accounts/current_user/?edit=true")
@@ -266,12 +264,78 @@ def main() -> int:
     check("user_id восстановлен из IGT",
           cl_auth.user_id == int(inner["ds_user_id"]), str(cl_auth.user_id))
     cookie_names = set(cl_auth.private.cookies.get_dict())
-    check("sessionid не попадает в cookie jar", "sessionid" not in cookie_names,
+    check("sessionid берётся из auth dump, а не legacy account.cookies",
+          "sessionid" in cookie_names
+          and cl_auth.private.cookies.get("sessionid") != "web%3Awrong",
           str(sorted(cookie_names)))
     check("native cookies сохранены", {
         "mid": "MID-native", "ig_did": "IGD,native", "rur": "RVA"
     }.items() <= cl_auth.private.cookies.get_dict().items(),
           str(cl_auth.private.cookies.get_dict()))
+    check("legacy cookies не могут подменить auth state",
+          cl_auth.private.cookies.get("mid") == "MID-native"
+          and cl_auth.private.cookies.get("ds_user_id") == inner["ds_user_id"],
+          str(cl_auth.private.cookies.get_dict()))
+
+    from kraken import tls
+    native_account = {
+        "username": "cookie-domain-test", "platform": "ios",
+        "ios_token": token,
+        "ios_device_json": "{}", "ios_ua_json": "{}",
+        "ios_app_json": "{}", "ios_meta_json": json.dumps({
+            "sessionid": "5522113344%3Afrom-dump",
+            "ds_user_id": "5522113344", "csrftoken": "CSRF-DUMP",
+            "mid": "MID-DUMP", "rur": "RUR-DUMP"}),
+        "cookies": json.dumps({
+            "sessionid": "WRONG-LEGACY", "ds_user_id": "1111111111",
+            "mid": "MID-LEGACY", "ig_did": "IGDID-LEGACY",
+            "datr": "DATR-LEGACY", "rur": "RUR-LEGACY"}),
+    }
+    native = tls.NativeIosClient(
+        tmp / "native-cookies.json", account=native_account,
+        proxy="socks5://127.0.0.1:1080")
+    try:
+        jar = native.private.cookies
+        check("native cookie domain is .instagram.com",
+              any(cookie.name == "sessionid" and cookie.domain == ".instagram.com"
+                  for cookie in jar.jar)
+              and any(cookie.name == "ds_user_id" and cookie.domain == ".instagram.com"
+                      for cookie in jar.jar),
+              str([(cookie.name, cookie.domain) for cookie in jar.jar]))
+        check("auth cookies beat legacy session state",
+              jar.get("sessionid") == inner["sessionid"]
+              and jar.get("ds_user_id") == inner["ds_user_id"]
+              and jar.get("csrftoken") == "CSRF-DUMP"
+              and jar.get("mid") == "MID-DUMP"
+              and jar.get("rur") == "RUR-DUMP"
+              and "ig_did" not in jar.get_dict()
+              and "datr" not in jar.get_dict(), str(jar.get_dict()))
+
+        from urllib.request import Request
+        from kraken import http_log
+        for host in ("i.instagram.com", "instagram.com"):
+            request = Request(f"https://{host}/rupload_igvideo/COOKIE-UPLOAD.mp4")
+            jar.jar.add_cookie_header(request)
+            cookie_header = request.get_header("Cookie") or ""
+            check(f"auth cookies scoped to {host}",
+                  f"sessionid={inner['sessionid']}" in cookie_header
+                  and f"ds_user_id={inner['ds_user_id']}" in cookie_header,
+                  cookie_header)
+        check("sessionid cookie scope excludes unrelated host",
+              not http_log.has_cookie(
+                  jar, "https://example.com/rupload_igvideo/test.mp4", "sessionid"))
+        route_diag = http_log.request_line(
+            "POST", "https://i.instagram.com/rupload_igvideo/COOKIE-UPLOAD.mp4",
+            {"X-IG-WWW-Claim": "hmac.DIAG-SECRET", "ig-u-rur": "RUR-DUMP"},
+            cookie_jar=jar)
+        check("rupload diagnostic reports session cookie and real rur",
+              "has_cookie_sessionid=True" in route_diag
+              and "has_www_claim=True" in route_diag
+              and "ig-u-rur=RUR-DUMP" in route_diag
+              and "hmac.DIAG-SECRET" not in route_diag, route_diag)
+    finally:
+        native.private.close()
+
     check("headers только scalar ASCII",
           all(isinstance(v, str) and all(ord(ch) < 128 for ch in v)
               for v in getattr(cl_auth, "base_headers", {}).values()))

@@ -242,10 +242,24 @@ DEFAULT_HTTP_VERSION = 2
 # заголовке Safari нет, а лишний кодек в Accept-Encoding уже читался как
 # отпечаток не-телефона.
 DEFAULT_ACCEPT_ENCODING = "gzip, deflate, br"
+# Fallback app profile already used by Kraken's native iOS config. No iOS
+# Bloks ID is verified for this version, so do not invent or borrow an Android
+# identifier; use a Bloks value only when the account dump/server supplied it.
+DEFAULT_IOS_APP_VERSION = "457.0.0.34.70"
+DEFAULT_IOS_VERSION_CODE = "394815438"
+DEFAULT_IOS_BLOKS_VERSION_ID = ""
 DEFAULT_IOS_USER_AGENT = (
-    "Instagram 457.0.0.34.70 (iPhone15,4; iOS 17_4_1; en_US; en; "
-    "scale=3.00; 1179x2556; 394815438) AppleWebKit/420+"
+    f"Instagram {DEFAULT_IOS_APP_VERSION} "
+    "(iPhone15,4; iOS 17_4_1; en_US; en; "
+    f"scale=3.00; 1179x2556; {DEFAULT_IOS_VERSION_CODE}) AppleWebKit/420+"
 )
+
+
+def _ios_app_version_from_user_agent(value: object) -> str:
+    """Extract the app version from a native iPhone Instagram User-Agent."""
+    match = re.match(r"^Instagram\s+(\d+(?:\.\d+)+)\s+\(",
+                     str(value or "").strip())
+    return match.group(1) if match else ""
 
 # ─────────── ТАЙМАУТЫ: ОБЫЧНЫЕ API ≠ МЕДИА ───────────
 #
@@ -318,14 +332,24 @@ FORBIDDEN_PARAMS = (
 # Заголовки маршрутизации, которые Instagram может обновить в ответе.
 # Имена ответа намеренно сопоставляются без учёта регистра.
 _SET_HEADER_MAP = {
+    # Instagram uses both ``ig-set-*`` and ``x-ig-set-*`` on different
+    # endpoints/versions. Normalize either spelling to the same live header.
     "ig-set-authorization": "Authorization",
+    "x-ig-set-authorization": "Authorization",
+    "ig-set-www-claim": "X-IG-WWW-Claim",
     "x-ig-set-www-claim": "X-IG-WWW-Claim",
     "ig-set-x-mid": "X-MID",
+    "x-ig-set-x-mid": "X-MID",
     "ig-set-ig-u-ds-user-id": "ig-u-ds-user-id",
+    "x-ig-set-ig-u-ds-user-id": "ig-u-ds-user-id",
     "ig-set-ig-u-rur": "ig-u-rur",
+    "x-ig-set-ig-u-rur": "ig-u-rur",
     "ig-set-ig-u-shbid": "ig-u-shbid",
+    "x-ig-set-ig-u-shbid": "ig-u-shbid",
     "ig-set-ig-u-shbts": "ig-u-shbts",
+    "x-ig-set-ig-u-shbts": "ig-u-shbts",
     "ig-set-ig-u-ig-direct-region-hint": "ig-u-ig-direct-region-hint",
+    "x-ig-set-ig-u-ig-direct-region-hint": "ig-u-ig-direct-region-hint",
 }
 
 
@@ -1049,16 +1073,15 @@ class IosSession:
             if params_gone:
                 self.stats["android_params_blocked"] += len(params_gone)
         # i.instagram.com принимает API-запросы как нативный клиент. Убираем
-        # браузерные признаки и HTML Accept, а для IGT:2 не отправляем Cookie:
-        # Bearer-токен является единственным источником авторизации.
+        # браузерные признаки и HTML Accept. Bearer IGT:2 и allowlisted
+        # account-bound cookies сосуществуют; cookie jar сам ограничивает их
+        # доменом .instagram.com.
         if urlparse(url).hostname == "i.instagram.com":
             for key in tuple(merged):
                 if str(key).lower().startswith("sec-"):
                     merged.pop(key, None)
             if "text/html" in str(merged.get("Accept", "")).lower():
                 merged["Accept"] = "*/*"
-            if str(merged.get("Authorization", "")).lower().startswith("bearer igt:2"):
-                merged.pop("Cookie", None)
             user_agent = str(merged.get("User-Agent", "") or "")
             if not user_agent.startswith("Instagram ") or "iPhone" not in user_agent:
                 merged["User-Agent"] = DEFAULT_IOS_USER_AGENT
@@ -1276,23 +1299,23 @@ class NativeIosClient:
                                  on_state_update=self._on_state_update)
         self.private.headers.update(self.headers)
         # Вход идёт через NativeIosClient; `_login_ios` — только совместимый
-        # алиас этого же пути. Здесь гидрируем лишь разрешённые native
-        # cookies из KODA-дампа (mid/ig_did/datr/rur), никогда web
-        # sessionid/csrftoken. ds_user_id нужен первой проверке токена.
+        # алиас этого же пути. Гидрируем allowlist из IGT/KODA-сессии и
+        # same-account cache. Parent domain `.instagram.com` покрывает как
+        # i.instagram.com, так и сам instagram.com, не создавая дубликаты
+        # одинаковых cookie для одного запроса.
         try:
             from . import ios_session as _ios_session
             account_dump = _ios_session.dump_from_account(self.account)
             safe_cookies = _ios_session.native_cookies(account_dump, None)
             saved_cookies = _ios_session.native_cookies(
-                {}, {"cookies": self.state.get("cookies") or {}})
+                {"cookies": self.state.get("cookies") or {}})
             safe_cookies.update(saved_cookies)  # verified same-account cache wins
+            if self.user_id and not safe_cookies.get("ds_user_id"):
+                safe_cookies["ds_user_id"] = self.user_id
             for name, value in safe_cookies.items():
-                self.private.cookies.set(name, value)
-            # Do not expose legacy sessionid/csrftoken even through the
-            # requests-compatible session_cookies() accessor.
+                self.private.cookies.set(
+                    name, value, domain=".instagram.com", path="/")
             self.state["cookies"] = dict(safe_cookies)
-            if self.user_id:
-                self.private.cookies.set("ds_user_id", self.user_id)
         except Exception as exc:  # noqa: BLE001
             log.debug("native cookies из дампа не загружены: %s", exc)
 
@@ -1321,7 +1344,8 @@ class NativeIosClient:
                 ("ig-u-ds-user-id", "ds_user_id"),
                 ("ig-u-rur", "rur"), ("ig-u-shbid", "shbid"),
                 ("ig-u-shbts", "shbts"),
-                ("ig-u-ig-direct-region-hint", "direct_region_hint")):
+                ("ig-u-ig-direct-region-hint", "direct_region_hint"),
+                ("x-bloks-version-id", "bloks_version")):
             if self.state.get(source) and not self.state.get(target):
                 self.state[target] = self.state[source]
 
@@ -1390,20 +1414,25 @@ class NativeIosClient:
         if merged:
             self.state["uuids"] = merged
 
-        # User-Agent: готовая строка из дампа, иначе собранная по полям
+        # User-Agent: сохраняем полную строку KODA либо собираем её из
+        # разрозненных полей. Наличие одной только app-version тоже важно:
+        # в таком случае строим UA с этой версией, а не подменяем её шаблоном.
         ua = ios.ua_from_dump(dump) if dump else {}
         if ua.get("ua"):
             self.state["user_agent"] = ua["ua"]
-        elif ua.get("device_model"):
-            self.state["ua_profile"] = ua
+        elif ua:
+            self.state["ua_profile"] = dict(ua)
             try:
                 from .ios_upload import ua_from_stored
-                built = ua_from_stored(dict(self.account), ua)
+                built = ua_from_stored(
+                    dict(self.account), ios.device_from_dump(dump))
                 if built:
                     self.state["user_agent"] = built
             except Exception:  # noqa: BLE001
                 pass
-        # приложение: app_id и bloks — из дампа
+        # приложение: app_id, версия и bloks — из дампа. Если KODA хранит
+        # версию только внутри Bearer payload, не теряем её при первой
+        # сборке заголовков.
         app = ios.app_from_dump(dump) if dump else {}
         if app.get("app_id"):
             self.state["app_id"] = app["app_id"]
@@ -1411,6 +1440,10 @@ class NativeIosClient:
             self.state["bloks_version"] = app["bloks_version"]
         if app.get("ua_version"):
             self.state["ua_version"] = app["ua_version"]
+        elif dump.get("token"):
+            token_app = ios.device_from_token(dump["token"])
+            if token_app.get("app_version"):
+                self.state["ua_version"] = token_app["app_version"]
         if app.get("build_number"):
             self.state["build_number"] = app["build_number"]
         # модель/версия iOS — в state, чтобы _build_headers их видел
@@ -1436,8 +1469,10 @@ class NativeIosClient:
     # и повторный `_build_headers()` стирал `ig-u-rur`/UA/device-id —
     # в логе v2.1.7 это и дало пустые `x-ig-device-id=` и зашитый UA.
     _KEEP_HEADERS = ("Authorization", "User-Agent", "X-MID", "X-IG-WWW-Claim",
-                     "ig-u-rur", "X-IG-Device-ID", "X-IG-Family-Device-ID",
-                     "X-Pigeon-Session-Id", "X-Bloks-Version-Id")
+                     "ig-u-ds-user-id", "ig-u-rur", "ig-u-shbid", "ig-u-shbts",
+                     "ig-u-ig-direct-region-hint", "X-IG-Device-ID",
+                     "X-IG-Family-Device-ID", "X-Pigeon-Session-Id",
+                     "X-Bloks-Version-Id")
 
     def _ensure_device_uuids(self) -> dict:
         """
@@ -1488,17 +1523,83 @@ class NativeIosClient:
                 if self.headers.get(name)}
         self._ensure_device_uuids()
         u = self.uuids
-        ua = s.get("user_agent") or s.get("ua") or ""
-        if not str(ua).startswith("Instagram ") or "iPhone" not in str(ua):
-            ua = DEFAULT_IOS_USER_AGENT
         # Явная локаль KODA — часть fingerprint устройства и главнее GeoIP.
         # Страну прокси используем лишь если locale в дампе отсутствует.
         try:
             from . import ios_session as _ios
             _dump_data0 = _ios.dump_from_account(self.account)
             _dump_state0 = _ios.state_headers_from_dump(self.account)
+            _dump_app0 = _ios.app_from_dump(_dump_data0)
+            _dump_ua0 = _ios.ua_from_dump(_dump_data0)
         except Exception:  # noqa: BLE001
-            _dump_data0, _dump_state0 = {}, {}
+            _dump_data0, _dump_state0, _dump_app0, _dump_ua0 = {}, {}, {}, {}
+        dump_ua = str(_dump_ua0.get("ua") or "").strip()
+        dump_version = str(_dump_app0.get("ua_version") or "").strip()
+        if not dump_version:
+            dump_version = _ios_app_version_from_user_agent(dump_ua)
+        state_version = str(s.get("ua_version") or s.get("app_version")
+                            or "").strip()
+        ua = str(dump_ua or s.get("user_agent") or s.get("ua") or "").strip()
+        ua_version = _ios_app_version_from_user_agent(ua)
+        # KODA app-version wins over any previously cached/default UA version.
+        # A full KODA UA is also a source of version when the separate field
+        # was omitted. Only when neither exists do we select the stable pair.
+        # The default version can itself be cached in an older session file;
+        # without an independent KODA app/UA source it is still only the
+        # fallback profile, not evidence that a cached Bloks ID belongs to it.
+        state_version_source = bool(
+            state_version and (state_version != DEFAULT_IOS_APP_VERSION
+                               or dump_version or bool(dump_ua)))
+        has_app_version_source = bool(
+            dump_version or state_version_source
+            or (ua_version and (ua_version != DEFAULT_IOS_APP_VERSION
+                                or bool(dump_ua))))
+        use_default_pair = not has_app_version_source
+        app_version = (dump_version or state_version or ua_version
+                       or DEFAULT_IOS_APP_VERSION)
+        if not ua.startswith("Instagram ") or "iPhone" not in ua:
+            ua = ""
+        current_ua_version = _ios_app_version_from_user_agent(ua)
+        if ua and app_version and current_ua_version != app_version:
+            if dump_ua and ua == dump_ua and current_ua_version:
+                ua = re.sub(r"^(Instagram\s+)\S+(?=\s+\()",
+                            lambda match: match.group(1) + app_version,
+                            ua, count=1)
+            else:
+                # A cached UA can belong to the default/older app profile;
+                # regenerate it from KODA's device fields instead of just
+                # swapping its version while keeping stale hardware details.
+                ua = ""
+        if not ua or not _ios_app_version_from_user_agent(ua):
+            if app_version:
+                try:
+                    from .engines.api_engine import ios_user_agent
+                    _device = _ios.device_from_dump(_dump_data0)
+                    _profile = dict(_dump_ua0 or {})
+                    ua = ios_user_agent({
+                        "model": (s.get("model") or _device.get("model")
+                                  or _profile.get("device_model") or "iPhone15,4"),
+                        "android_release": (s.get("ios_version")
+                                            or _device.get("ios_version")
+                                            or _profile.get("os_version")
+                                            or "17.4.1"),
+                        "app_version": app_version,
+                        "version_code": (s.get("build_number")
+                                         or _dump_app0.get("build_number")
+                                         or DEFAULT_IOS_VERSION_CODE),
+                        "resolution": (_profile.get("resolution")
+                                       or "1179x2556"),
+                    }, locale=str(s.get("locale") or "en_US"))
+                except Exception:  # noqa: BLE001
+                    # Last-resort fallback still uses the selected app
+                    # version; never silently replace a KODA version.
+                    ua = re.sub(r"^(Instagram\s+)\S+",
+                                lambda match: match.group(1) + app_version,
+                                DEFAULT_IOS_USER_AGENT, count=1)
+            else:
+                ua = DEFAULT_IOS_USER_AGENT
+        if use_default_pair:
+            s["ua_version"] = DEFAULT_IOS_APP_VERSION
         country = _proxy_country(self.account)
         locale, locale_src = resolve_locale(
             country=country, dump=_dump_data0)
@@ -1612,15 +1713,13 @@ class NativeIosClient:
                     ("shbts", "ig-u-shbts", "shbts"),
                     ("direct_region_hint", "ig-u-ig-direct-region-hint",
                      "direct_region_hint")):
-                value = s.get(src) or dump_state.get(src)
+                value = s.get(dest) or s.get(src) or dump_state.get(src)
                 if value:
                     self.headers[dest] = value
             if dump_state.get("app_id"):
                 self.headers["X-IG-App-ID"] = dump_state["app_id"]
             # Локаль KODA уже выбрана из полного дампа (GeoIP — только
             # fallback) и согласованно выставлена в loc_headers выше.
-            if dump_state.get("bloks_version"):
-                self.headers["X-Bloks-Version-Id"] = dump_state["bloks_version"]
         # Accept-Language из файла сессии — только если он СОГЛАСОВАН с
         # вычисленной локалью. Расхождение (en_US в заголовках и id-ID в
         # этом поле) хуже, чем отсутствие поля: Instagram читает язык из
@@ -1687,6 +1786,34 @@ class NativeIosClient:
                 continue
             self.headers[name] = value
 
+        # Keep app version and Bloks state coherent. A Bloks ID is trusted only
+        # when the account dump provides it; the fallback app profile has no
+        # verified iOS ID and must not inherit an orphaned token-only value.
+        dump_bloks = str(_dump_state0.get("bloks_version") or "").strip()
+        cached_bloks = str(s.get("bloks_version")
+                           or s.get("x-bloks-version-id") or "").strip()
+        if use_default_pair:
+            bloks_version = DEFAULT_IOS_BLOKS_VERSION_ID
+            self.state.pop("bloks_version", None)
+            self.state.pop("x-bloks-version-id", None)
+        elif dump_bloks:
+            bloks_version = dump_bloks
+        else:
+            bloks_version = cached_bloks
+            if (bloks_version == DEFAULT_IOS_BLOKS_VERSION_ID
+                    and app_version != DEFAULT_IOS_APP_VERSION):
+                bloks_version = ""
+            if not bloks_version and app_version == DEFAULT_IOS_APP_VERSION:
+                bloks_version = DEFAULT_IOS_BLOKS_VERSION_ID
+        if bloks_version:
+            self.headers["X-Bloks-Version-Id"] = bloks_version
+            self.state["bloks_version"] = bloks_version
+        else:
+            self.headers.pop("X-Bloks-Version-Id", None)
+            if cached_bloks == DEFAULT_IOS_BLOKS_VERSION_ID:
+                self.state.pop("bloks_version", None)
+                self.state.pop("x-bloks-version-id", None)
+
     # ── совместимость с legacy-клиентом ──────────────────────────────
     # Код движка и тесты обращаются к клиенту как к instagrapi:
     #   cl.user_agent, cl.device_settings, cl.set_user_agent(...)
@@ -1742,7 +1869,7 @@ class NativeIosClient:
         try:
             from . import ios_session as _ios_session
             self.state["cookies"] = _ios_session.native_cookies(
-                {}, {"cookies": self.private.cookies.get_dict()})
+                {"cookies": self.private.cookies.get_dict()})
         except Exception:  # noqa: BLE001
             pass
         # Заголовки состояния — в файл сессии: после перезапуска они должны
@@ -1813,7 +1940,7 @@ class NativeIosClient:
                 try:
                     from . import ios_session as _ios_session
                     old["_dump_cookies"] = _ios_session.native_cookies(
-                        {}, {"cookies": native_cookie_patch})
+                        {"cookies": native_cookie_patch})
                 except Exception:  # noqa: BLE001
                     old["_dump_cookies"] = {}
             fields["ios_meta_json"] = json.dumps(old, ensure_ascii=False)
@@ -1843,9 +1970,9 @@ class NativeIosClient:
         try:
             from . import ios_session as _ios_session
             native_cookie_state = _ios_session.native_cookies(
-                {}, {"cookies": self.private.cookies.get_dict()})
+                {"cookies": self.private.cookies.get_dict()})
             saved_cookie_state = _ios_session.native_cookies(
-                {}, {"cookies": self.state.get("cookies") or {}})
+                {"cookies": self.state.get("cookies") or {}})
             if native_cookie_state != saved_cookie_state:
                 self.state["cookies"] = native_cookie_state
                 cookies_changed = True
@@ -1925,8 +2052,9 @@ class NativeIosClient:
         html_error = _html_error(response)
         if html_error:
             raise NativeHttpError(response, html_error)
-        if self.headers.get("Authorization", "").lower().startswith("bearer"):
-            self.private.cookies.pop("ds_user_id", None)
+        # Keep the same-account native cookie jar alongside IGT:2. Instagram
+        # may require ds_user_id/sessionid cookies even when Authorization is
+        # present; stripping them after current_user breaks subsequent rupload.
         self._sync(response)
         # 202 у configure_to_clips означает, что обработка медиа ещё не
         # завершена. Передаём его как response-bearing exception, чтобы
@@ -1979,12 +2107,33 @@ class NativeIosClient:
                    self.headers.get("Authorization") or "")
         # Исходящие заголовки — отдельной строкой и в лог, и в диагностике:
         # именно их не было видно, когда GET проходил, а POST получал
-        # login_required. Секреты (Bearer, Cookie) — только признаком наличия.
+        # login_required. Секреты (Bearer, Cookie, claim) — только bool.
+        is_rupload = "rupload_" in str(path).lower()
+        cookie_sessionid = False
+        rur_value = ""
+        claim_present = bool(headers.get("X-IG-WWW-Claim"))
+        try:
+            from . import http_log as _http_log
+            cookie_sessionid = _http_log.has_cookie(
+                self.private.cookies, self.BASE_URL + str(path), "sessionid")
+        except Exception:  # noqa: BLE001
+            pass
+        cookie_header = str(headers.get("Cookie") or "")
+        cookie_sessionid = cookie_sessionid or any(
+            part.partition("=")[0].strip().lower() == "sessionid"
+            and bool(part.partition("=")[2].strip())
+            for part in cookie_header.split(";") if "=" in part)
+        rur_value = str(headers.get("ig-u-rur") or "").strip()
+        diagnostic_context = ({
+            "has_cookie_sessionid": cookie_sessionid,
+            "has_www_claim": claim_present,
+            "ig-u-rur": rur_value,
+        } if is_rupload else None)
         try:
             from . import http_log
             outgoing = http_log.request_line(
                 method, self.BASE_URL + path, headers, proxy=proxy,
-                status=int(response.status_code))
+                status=int(response.status_code), cookie_jar=self.private.cookies)
         except Exception:  # noqa: BLE001
             outgoing = ""
         line = (
@@ -2012,7 +2161,8 @@ class NativeIosClient:
             http_log.record(method, self.BASE_URL + path, proxy=proxy,
                             status=int(response.status_code),
                             headers=dict(headers or {}),
-                            body=str(response.text or "")[:1000], force=True)
+                            body=str(response.text or "")[:1000], force=True,
+                            context=diagnostic_context)
         except Exception:  # noqa: BLE001
             pass
         return line
@@ -2022,13 +2172,22 @@ class NativeIosClient:
     # пустым (`""`), а без свежего claim/мids POST отвечает login_required.
     _STATE_RESPONSE_HEADERS = (
         ("ig-set-authorization", "authorization", "Authorization"),
+        ("x-ig-set-authorization", "authorization", "Authorization"),
+        ("ig-set-www-claim", "www_claim", "X-IG-WWW-Claim"),
         ("x-ig-set-www-claim", "www_claim", "X-IG-WWW-Claim"),
         ("ig-set-x-mid", "mid", "X-MID"),
+        ("x-ig-set-x-mid", "mid", "X-MID"),
         ("ig-set-ig-u-ds-user-id", "ds_user_id", "ig-u-ds-user-id"),
+        ("x-ig-set-ig-u-ds-user-id", "ds_user_id", "ig-u-ds-user-id"),
         ("ig-set-ig-u-rur", "rur", "ig-u-rur"),
+        ("x-ig-set-ig-u-rur", "rur", "ig-u-rur"),
         ("ig-set-ig-u-shbid", "shbid", "ig-u-shbid"),
+        ("x-ig-set-ig-u-shbid", "shbid", "ig-u-shbid"),
         ("ig-set-ig-u-shbts", "shbts", "ig-u-shbts"),
+        ("x-ig-set-ig-u-shbts", "shbts", "ig-u-shbts"),
         ("ig-set-ig-u-ig-direct-region-hint", "direct_region_hint",
+         "ig-u-ig-direct-region-hint"),
+        ("x-ig-set-ig-u-ig-direct-region-hint", "direct_region_hint",
          "ig-u-ig-direct-region-hint"),
     )
 
@@ -2106,9 +2265,10 @@ class NativeIosClient:
         body = urlencode({"signed_body": "SIGNATURE." + json.dumps(
             payload, ensure_ascii=False, separators=(",", ":"))})
         req_headers = {}
-        # Bearer IGT:2 — единственный источник авторизации; веб-куки
-        # sessionid в Cookie не отправляются (их снимает IosSession).
-        # Пустые значения не навязываем: пустой Authorization перекрыл бы
+        # Bearer IGT:2 — источник авторизации. IosSession отдельно передаёт
+        # allowlisted same-account native cookies из IGT/KODA; generic web
+        # account.cookies сюда не гидрируются. Пустые значения не навязываем:
+        # пустой Authorization перекрыл бы
         # тот, что уже стоит в сессии.
         for src, dest in (("Authorization", "Authorization"),
                           ("User-Agent", "User-Agent"),
@@ -2133,10 +2293,9 @@ class NativeIosClient:
     # Живой HTTP-лог v2.1.6 это подтвердил дословно: `content-type=application/json`,
     # `x-entity-type=application/json`, `x-entity-length=949` и ПУСТОЙ
     # `x-instagram-rupload-params` → HTTP 403 login_required на каждом POST.
-    # Три этапа публикации (пять HTTP-вызовов с pre-flight):
-    #   1. GET + POST /rupload_igvideo/{upload_id}          — ролик (MP4);
-    #   2. GET + POST /rupload_igphoto/{upload_id}_0_{rand} — обложка (JPEG);
-    #   3. POST /api/v1/media/configure_to_clips/?video=1  — публикация.
+    # Три этапа публикации: бинарный POST видео, бинарный POST обложки,
+    # затем POST configure. GET на rupload — только resume fallback после
+    # сетевого обрыва, не часть новой загрузки.
 
     def _rupload_headers(self, extra: dict | None = None) -> dict:
         """
@@ -2164,9 +2323,14 @@ class NativeIosClient:
                           ("X-FB-Client-IP", "X-FB-Client-IP"),
                           ("X-FB-Server-Cluster", "X-FB-Server-Cluster"),
                           ("X-IG-WWW-Claim", "X-IG-WWW-Claim"),
+                          ("X-Bloks-Version-Id", "X-Bloks-Version-Id"),
                           ("X-MID", "X-MID"),
                           ("ig-u-ds-user-id", "ig-u-ds-user-id"),
-                          ("ig-u-rur", "ig-u-rur")):
+                          ("ig-u-rur", "ig-u-rur"),
+                          ("ig-u-shbid", "ig-u-shbid"),
+                          ("ig-u-shbts", "ig-u-shbts"),
+                          ("ig-u-ig-direct-region-hint",
+                           "ig-u-ig-direct-region-hint")):
             value = str(self.headers.get(src) or "").strip()
             if value:
                 headers[dest] = value
@@ -2179,12 +2343,111 @@ class NativeIosClient:
         return json.dumps({"lib_name": "ios", "lib_version": "1.0",
                            "quality": "90"}, separators=(",", ":"))
 
+    @staticmethod
+    def _is_upload_network_interruption(exc: BaseException) -> bool:
+        """Only transport failures may trigger the rupload resume GET."""
+        if isinstance(exc, (NativeHttpError, NativeRedirectError)):
+            return False
+        if isinstance(exc, (TimeoutError, ConnectionError, InterruptedError)):
+            return True
+        if classify_transport_error(exc) in ("proxy", "tls"):
+            return True
+        text = f"{type(exc).__name__}: {exc}".lower()
+        return any(marker in text for marker in (
+            "timed out", "timeout", "connection reset", "connection aborted",
+            "broken pipe", "remote end closed", "incomplete read",
+            "curl: (18)", "curl: (28)", "curl: (52)", "curl: (55)",
+            "curl: (56)", "recv failure", "empty reply from server",
+            "econnreset", "econnaborted",
+        ))
+
+    @staticmethod
+    def _rupload_resume_offset(response, total: int) -> int | None:
+        """Read the server's committed upload offset from a resume GET."""
+        response_headers = dict(getattr(response, "headers", {}) or {})
+        for name in ("offset", "x-entity-offset", "upload-offset",
+                     "x-instagram-rupload-offset"):
+            value = next((val for key, val in response_headers.items()
+                          if str(key).lower() == name), None)
+            if value is None:
+                continue
+            try:
+                offset = int(str(value).strip())
+            except (TypeError, ValueError):
+                continue
+            if 0 <= offset <= total:
+                return offset
+        try:
+            payload = response.json()
+        except Exception:  # noqa: BLE001
+            payload = None
+        if isinstance(payload, dict):
+            for name in ("offset", "upload_offset", "bytes_uploaded"):
+                if name not in payload:
+                    continue
+                try:
+                    offset = int(str(payload[name]).strip())
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= offset <= total:
+                    return offset
+        return None
+
+    def _rupload_post_with_resume(self, url: str, media_bytes: bytes,
+                                  headers: dict, *, segmented: bool = False):
+        """POST the full entity immediately; GET only after transport break."""
+        upload_error = None
+        try:
+            response = self.request("POST", url, data=media_bytes,
+                                    headers=dict(headers))
+            return response.json()
+        except Exception as exc:  # noqa: BLE001
+            if not self._is_upload_network_interruption(exc):
+                raise
+            upload_error = exc
+
+        # No preflight on a new upload. This GET is solely a resume probe after
+        # a failed POST, so the server can tell us how many bytes it committed.
+        probe_headers = dict(headers)
+        probe_headers.pop("Content-Type", None)
+        probe_headers.pop("Content-Length", None)
+        probe_headers["Offset"] = "0"
+        try:
+            probe = self.request("GET", url, headers=probe_headers)
+        except Exception:  # noqa: BLE001
+            raise upload_error
+        offset = self._rupload_resume_offset(probe, len(media_bytes))
+        if offset is None:
+            raise upload_error
+        if offset == len(media_bytes):
+            # The original response may have been lost after the final byte.
+            # Accept a completed GET payload only when it explicitly confirms
+            # success; otherwise preserve the original transport exception.
+            try:
+                payload = probe.json()
+                if (isinstance(payload, dict)
+                        and str(payload.get("status") or "").lower() == "ok"):
+                    return payload
+            except Exception:  # noqa: BLE001
+                pass
+            raise upload_error
+
+        resume_headers = dict(headers)
+        resume_headers["Offset"] = str(offset)
+        resume_headers["Content-Length"] = str(len(media_bytes) - offset)
+        if segmented:
+            resume_headers["Segment-Start-Offset"] = str(offset)
+        response = self.request("POST", url,
+                                data=media_bytes[offset:],
+                                headers=resume_headers)
+        return response.json()
+
     def upload_photo(self, entity_name, image_bytes, upload_id, video_meta=None):
         """
-        Шаг — обложка Reels: `GET` pre-flight + `POST /rupload_igphoto/{entity_name}`.
+        Обложка Reels: один бинарный POST на `/rupload_igphoto/{entity_name}`.
 
-        Тело POST — сырые байты JPEG. Параметры в JSON-заголовке связывают
-        фото с тем же upload_id, что и видео; обложка имеет media_type=2.
+        GET выполняется только внутри resume-fallback после сетевого обрыва.
+        Параметры связывают фото с тем же upload_id, что и видео.
         """
         m = dict(video_meta or {})
         params = {"media_type": "2",
@@ -2193,32 +2456,29 @@ class NativeIosClient:
                   "upload_media_width": str(m.get("width") or 0),
                   "xsharing_user_ids": "[]",
                   "image_compression": self._image_compression_params()}
+        entity_name = str(entity_name)
         url = f"/rupload_igphoto/{entity_name}"
-        pre_headers = self._rupload_headers({
+        post_headers = self._rupload_headers({
             "Offset": "0",
             "X-Entity-Type": "image/jpeg",
             "X-Entity-Length": str(len(image_bytes)),
-            "X-Entity-Name": str(entity_name),
+            "X-Entity-Name": entity_name,
             "X_FB_PHOTO_WATERFALL_ID": str(uuid.uuid4()),
             "X-Instagram-Rupload-Params":
                 json.dumps(params, separators=(",", ":")),
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(image_bytes)),
         })
-        # Как и для видео, сначала получаем состояние rupload-слота.
-        self.request("GET", url, headers=dict(pre_headers))
-        post_headers = dict(pre_headers)
-        post_headers["Content-Type"] = "application/octet-stream"
-        post_headers["Content-Length"] = str(len(image_bytes))
-        return self.request("POST", url, data=image_bytes,
-                            headers=post_headers).json()
+        return self._rupload_post_with_resume(
+            url, image_bytes, post_headers, segmented=False)
 
     def upload_video(self, entity_name, video_bytes, upload_id, waterfall_id,
                      video_meta):
         """
-        Шаг 2 — сам ролик: `GET` (pre-flight, offset) + `POST /rupload_igvideo/{upload_id}`.
+        Сам ролик: бинарный POST на путь, совпадающий с X-Entity-Name.
 
-        Тело — сырые байты `.mp4`, никаких JSON. `X-Instagram-Rupload-Params`
-        несёт `media_type: 2`, `upload_media_duration_ms`, `xsharing_user_ids`
-        и `extract_audio_chunk` — без них сервер отвечает login_required.
+        Начальная загрузка делает ровно один POST с Offset=0; GET вызывается
+        лишь как resume fallback после сетевого обрыва. Тело — полные MP4-байты.
         """
         m = dict(video_meta or {})
         ms = int(m.get("duration_ms")
@@ -2232,26 +2492,22 @@ class NativeIosClient:
                   "image_compression": self._image_compression_params(),
                   "extract_audio_chunk": "0"}
         rupload_params = json.dumps(params, separators=(",", ":"))
-        url = f"/rupload_igvideo/{upload_id}"
-        pre_headers = self._rupload_headers({
+        entity_name = str(entity_name)
+        url = f"/rupload_igvideo/{entity_name}"
+        post_headers = self._rupload_headers({
             "X-Entity-Type": "video/mp4",
-            "X-Entity-Name": str(entity_name),
+            "X-Entity-Name": entity_name,
             "X-Entity-Length": str(len(video_bytes)),
             "Offset": "0",
             "Segment-Start-Offset": "0",
             "Segment-Type": "3",
             "X_FB_VIDEO_WATERFALL_ID": str(waterfall_id or upload_id),
             "X-Instagram-Rupload-Params": rupload_params,
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(video_bytes)),
         })
-        # pre-flight GET: сервер возвращает смещение, с которого продолжать.
-        # Адрес и набор заголовков — те же, что у POST, иначе сервер видит
-        # «другой» запрос.
-        self.request("GET", url, headers=dict(pre_headers))
-        post_headers = dict(pre_headers)
-        post_headers["Content-Type"] = "application/octet-stream"
-        post_headers["Content-Length"] = str(len(video_bytes))
-        return self.request("POST", url, data=video_bytes,
-                            headers=post_headers).json()
+        return self._rupload_post_with_resume(
+            url, video_bytes, post_headers, segmented=True)
 
 
 

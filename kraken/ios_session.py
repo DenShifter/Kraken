@@ -3,14 +3,14 @@ iOS-сессия Instagram: разбор Base64-дампа и жёсткие п�
 
 Зачем отдельный модуль. Аккаунт с платформой `ios` работает ТОЛЬКО через
 нативный Apple iOS API: заголовок `Authorization: Bearer IGT:2:<base64>`.
-Веб-куки (`sessionid`, `csrftoken`) и вход по логину/паролю для него
-запрещены — это другой клиент, другой TLS-отпечаток и другая манера
-запросов. Если смешать их, Instagram видит одну и ту же сессию то из
-веба, то из приложения, и это самый понятный признак автоматизации.
+С ним могут сосуществовать только allowlisted cookies из IGT/KODA или
+проверенного same-account native cache. Generic web-cookie поле аккаунта и
+приклеенные к токену web-куки не должны подменять этот state; парольный вход
+для этого клиента запрещён.
 
 Что умеет:
   • вытащить токен `Bearer IGT:2:...` из строки любого вида;
-  • отрезать приклеенные веб-куки (`sessionid=...; csrftoken=...`);
+  • отрезать приклеенные web-куки (`sessionid=...; csrftoken=...`) при разборе токена;
   • достать из токена uuids (device_id, phone_id, uuid, advertising_id),
     модель iPhone и версию iOS;
   • разложить `device_settings` в формат legacy client;
@@ -885,6 +885,7 @@ SESSION_KEYS = (
 )
 
 # Алиасы: дамперы кладут те же значения под именами заголовков.
+# Сравниваем по lower-case: KODA может сохранить исходный регистр HTTP-поля.
 SESSION_ALIASES = {
     "ig-u-ds-user-id": "ds_user_id",
     "ig_u_ds_user_id": "ds_user_id",
@@ -918,7 +919,8 @@ def session_from_dump(dump: dict) -> dict[str, str]:
     blocks = _dump_blocks(dump, ("session", "headers", "meta", "auth"))
     for block in blocks:
         for raw_key, value in block.items():
-            name = SESSION_ALIASES.get(str(raw_key), str(raw_key))
+            raw_name = str(raw_key).strip().lower()
+            name = SESSION_ALIASES.get(raw_name, raw_name)
             if name not in SESSION_KEYS or out.get(name):
                 continue
             text = str(value or "").strip()
@@ -943,30 +945,70 @@ def clean_cookie_value(value: object) -> str:
 
 
 def native_cookies(dump: dict | None, account: dict | None = None) -> dict[str, str]:
-    """Collect only auxiliary iOS cookies; sessionid belongs in IGT auth."""
+    """Return the allowlisted cookie state belonging to an iOS IGT session.
+
+    The IGT:2 payload is the authoritative source for ``sessionid`` and
+    ``ds_user_id``. Native dump/session cookies may add ``mid``, ``csrftoken``
+    and routing ``rur``. A generic legacy ``account.cookies`` column is kept
+    auxiliary-only: its web sessionid/csrftoken must never override IGT auth.
+    """
     out: dict[str, str] = {}
-    sources = []
-    if isinstance(dump, dict):
-        sources.extend((dump.get("session"), dump.get("cookies")))
+    dump = dump if isinstance(dump, dict) else {}
+    session = dump.get("session")
+    session = session if isinstance(session, dict) else {}
+
+    def cookie_map(source):
+        if isinstance(source, list):
+            source = {str(item.get("name") or item.get("Name") or ""):
+                      item.get("value", item.get("Value"))
+                      for item in source if isinstance(item, dict)}
+        if not isinstance(source, dict):
+            return {}
+        return {str(name).strip().lower(): value
+                for name, value in source.items()}
+
+    def add(source, *, auxiliary_only=False):
+        source = cookie_map(source)
+        aliases = {
+            "csrf": "csrftoken",
+            "ig-u-ds-user-id": "ds_user_id",
+            "ig_u_ds_user_id": "ds_user_id",
+            "ig-u-rur": "rur",
+            "ig_u_rur": "rur",
+            "x-mid": "mid",
+            "x_mid": "mid",
+        }
+        for raw_name, raw_value in source.items():
+            name = aliases.get(raw_name, raw_name)
+            if auxiliary_only:
+                allowed = {"mid", "ig_did", "datr", "rur"}
+            else:
+                allowed = {"sessionid", "ds_user_id", "mid", "csrftoken",
+                           "rur", "ig_did", "datr"}
+            if name not in allowed:
+                continue
+            value = clean_cookie_value(raw_value)
+            if value:
+                out[name] = value
+
+    # Low → high priority: generic web cookies, KODA cookie jar, native
+    # session metadata, and finally the bearer payload.
     if isinstance(account, dict):
         raw = account.get("cookies")
         if isinstance(raw, str):
             try:
                 raw = json.loads(raw)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 raw = {}
-        sources.append(raw)
-    for source in sources:
-        if isinstance(source, list):
-            source = {str(x.get("name")): x.get("value") for x in source
-                      if isinstance(x, dict) and x.get("name")}
-        if not isinstance(source, dict):
-            continue
-        for name in ("mid", "ig_did", "datr", "rur"):
-            if name in source:
-                value = clean_cookie_value(source[name])
-                if value:
-                    out[name] = value
+        add(raw, auxiliary_only=True)
+    add(dump.get("cookies"))
+    add(session)
+
+    auth = (dump.get("token") or session.get("authorization")
+            or session.get("authorization_data") or "")
+    token = extract_token(str(auth or ""))
+    if token:
+        add(decode_token(token))
     return out
 
 

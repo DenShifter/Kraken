@@ -1021,7 +1021,8 @@ class ApiEngine(BaseEngine):
         ok = ios_upload.install(
             cl, token=token, transcode_wait=wait, app_id=app_id,
             should_stop=getattr(self, "should_stop", None),
-            on_step=lambda text, level="info": self.step(text, "upload", level))
+            on_step=lambda text, level="info": self.step(text, "upload", level),
+            account=dict(self.account or {}))
         if ok:
             try:
                 cl._kraken_ios_token = token
@@ -1424,11 +1425,10 @@ class ApiEngine(BaseEngine):
                         "size": video.stat().st_size,
                         "fps": getattr(probe, "fps", 0) or 0}
                 raw = video.read_bytes()
-                # Нативная iOS-цепочка Reels: видео → обложка → публикация.
-                # JSON-инициализации загрузки в API Instagram нет: живой лог
-                # v2.1.6 показал `POST /rupload_igvideo/{id}` с
-                # `content-type=application/json` и пустым
-                # `x-instagram-rupload-params` → 403 login_required.
+                # Нативная iOS-цепочка Reels: бинарный POST видео
+                # `/rupload_igvideo/{upload_id}.mp4`, POST обложки, configure.
+                # Новая загрузка не делает preflight GET; GET разрешён лишь
+                # как resume fallback при сетевом обрыве.
                 cover_path = Path(thumb) if thumb else None
                 cover_raw = b""
                 if cover_path is not None and cover_path.exists():

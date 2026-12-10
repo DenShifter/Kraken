@@ -33,6 +33,7 @@ import logging
 import re
 import socket
 import threading
+from urllib.parse import urlsplit
 
 log = logging.getLogger("kraken.http")
 
@@ -170,6 +171,64 @@ def _header_value(headers, name: str) -> str:
     return ""
 
 
+def has_cookie(cookie_jar, url: str, name: str | None = None) -> bool:
+    """Whether a named (or any) cookie is eligible for this URL under RFC scope."""
+    wanted = str(name or "").strip().lower()
+    if cookie_jar is None:
+        return False
+    try:
+        parsed = urlsplit(str(url or ""))
+        host = (parsed.hostname or "").lower().rstrip(".")
+        request_path = parsed.path or "/"
+        secure_request = parsed.scheme.lower() == "https"
+    except Exception:  # noqa: BLE001
+        host, request_path, secure_request = "", "/", False
+
+    jar = getattr(cookie_jar, "jar", cookie_jar)
+    try:
+        cookies = list(jar)
+    except TypeError:
+        cookies = []
+    except Exception:  # noqa: BLE001
+        cookies = []
+    if any(hasattr(cookie, "name") for cookie in cookies):
+        for cookie in cookies:
+            cookie_name = str(getattr(cookie, "name", "")).lower()
+            if ((wanted and cookie_name != wanted)
+                    or not str(getattr(cookie, "value", "") or "")):
+                continue
+            domain = str(getattr(cookie, "domain", "") or "").lower().lstrip(".")
+            if not domain:
+                continue
+            domain_specified = bool(getattr(cookie, "domain_specified", False))
+            if domain_specified:
+                if host != domain and not host.endswith("." + domain):
+                    continue
+            elif host != domain:
+                continue
+            path = str(getattr(cookie, "path", "/") or "/")
+            if not request_path.startswith(path):
+                continue
+            if (len(request_path) > len(path) and not path.endswith("/")
+                    and request_path[len(path)] != "/"):
+                continue
+            if bool(getattr(cookie, "secure", False)) and not secure_request:
+                continue
+            return True
+        return False
+
+    # A plain mapping has no domain metadata, so this fallback is useful for
+    # unit-level callers only. Production NativeIosClient passes its cookie
+    # jar, where domain/path/secure scope above is enforced.
+    try:
+        getter = getattr(cookie_jar, "get_dict", None)
+        values = getter() if callable(getter) else dict(cookie_jar)
+        return any((not wanted or str(key).strip().lower() == wanted)
+                   and bool(value) for key, value in values.items())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def auth_scheme(value: str) -> str:
     """
     Схема авторизации БЕЗ самого токена: `Bearer`, `IGT:2`, `Basic`, …
@@ -190,18 +249,20 @@ def auth_scheme(value: str) -> str:
 
 
 def request_line(method: str, url: str, headers=None,
-                 proxy: str = "", status: int = 0) -> str:
+                 proxy: str = "", status: int = 0,
+                 cookie_jar=None) -> str:
     """
     Строка диагностики ИСХОДЯЩЕГО запроса — то, что реально ушло в сеть.
 
     Зачем: при `403 login_required` в логе задания не было ни одного из
     полей, по которым видно, ЧЕМ именно POST отличается от проходящего GET —
-    наличием Bearer, типом тела и веб-кукой sessionid. Теперь в строке:
+    наличием Bearer, типом тела и sessionid-cookie, применимой к URL. Теперь в строке:
     `req_auth`/`has_auth`/`auth_scheme`, `req_content_type`,
-    `req_has_cookie`, `X-Mid`, `X-IG-WWW-Claim`, `Accept-Language`.
+    `req_has_cookie`, `has_cookie_sessionid`, `has_www_claim`, `ig-u-rur`,
+    `X-Mid` и `Accept-Language`.
 
-    Секреты не печатаются: Bearer и Cookie только признаком наличия и
-    схемой (`Bearer`), сам токен не выводится.
+    Секреты не печатаются: Bearer и Cookie только признаками наличия,
+    WWW-Claim выводится как bool, сам токен/claim не попадает в лог.
     """
     method = str(method or "").upper()
     path = str(url or "").split("?")[0]
@@ -218,14 +279,27 @@ def request_line(method: str, url: str, headers=None,
     out.append(f"auth_scheme={scheme or '—'}")
     out.append("req_content_type="
                + (_header_value(headers, "Content-Type") or "—"))
-    out.append(f"req_has_cookie={bool(cookie)}")
+    jar_has_cookie = has_cookie(cookie_jar, url)
+    out.append(f"req_has_cookie={bool(cookie or jar_has_cookie)}")
+    if "rupload_" in path.lower():
+        cookie_names = set()
+        for part in cookie.split(";"):
+            name, sep, _value = part.partition("=")
+            if sep and name.strip():
+                cookie_names.add(name.strip().lower())
+        has_sessionid = ("sessionid" in cookie_names
+                         or has_cookie(cookie_jar, url, "sessionid"))
+        has_claim = bool(_header_value(headers, "X-IG-WWW-Claim"))
+        out.append(f"has_cookie_sessionid={has_sessionid}")
+        out.append(f"has_www_claim={has_claim}")
+        out.append("ig-u-rur=" + (_header_value(headers, "ig-u-rur") or "—"))
     out.append("X-Mid=" + (_header_value(headers, "X-Mid")
                            or _header_value(headers, "X-MID") or "—"))
-    out.append("X-IG-WWW-Claim="
-               + (_header_value(headers, "X-IG-WWW-Claim") or "—"))
+    out.append(f"has_www_claim={bool(_header_value(headers, 'X-IG-WWW-Claim'))}"
+               if "rupload_" not in path.lower() else "")
     out.append("Accept-Language="
                + (_header_value(headers, "Accept-Language") or "—"))
-    return " · ".join(out)
+    return " · ".join(part for part in out if part)
 
 
 def set_enabled(value: bool) -> None:
@@ -249,7 +323,7 @@ def set_sink(callback) -> None:
 
 def record(method: str, url: str, proxy: str = "", status: int = 0,
            headers=None, body=None, error: str = "",
-           force: bool = False) -> str:
+           force: bool = False, context: dict | None = None) -> str:
     """
     Собрать и отправить одну строку подробного HTTP-лога.
 
@@ -278,6 +352,15 @@ def record(method: str, url: str, proxy: str = "", status: int = 0,
         line += f" · has_auth=True auth_prefix={prefix}"
     else:
         line += " · has_auth=False"
+    if context:
+        for key in ("has_cookie_sessionid", "has_www_claim"):
+            if key in context:
+                line += f" · {key}={bool(context[key])}"
+        if "ig-u-rur" in context:
+            rur = " ".join(str(context.get("ig-u-rur") or "—").split())
+            if len(rur) > _MAX_HEADER:
+                rur = rur[:_MAX_HEADER] + "…"
+            line += f" · ig-u-rur={rur}"
     head = _headers_line(headers)
     if head:
         line += " · " + head

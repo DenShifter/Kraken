@@ -4,8 +4,8 @@ v2.1.6: нативная загрузка видео, заголовки сос�
 планирования таймера задержки.
 
 Проверяется поведение, а не текст исходников, где это возможно:
-  • `upload_settings` больше не зовётся — и pre-flight GET, и чанковый POST
-    идут на нативный `/rupload_igvideo/{id}` с полным набором заголовков;
+  • `upload_settings` не зовётся — новая загрузка идёт полным бинарным
+    POST сразу на rupload; GET разрешён только как resume fallback после обрыва;
   • `x-ig-set-www-claim` / `ig-set-x-mid` / `ig-set-ig-u-rur` из ответа
     current_user попадают в состояние клиента и в файл сессии (в дампе
     `www_claim` бывает пустым);
@@ -133,7 +133,7 @@ def parse_signed(body):
 tmp = Path(tempfile.mkdtemp(prefix="kr_v216_"))
 
 # ═══════════════════════════════════════════════════════════════
-head("1. ЗАГРУЗКА REELS — ТРИ ЭТАПА, PRE-FLIGHT GET + POST")
+head("1. ЗАГРУЗКА REELS — ТРИ БИНАРНЫХ POST, БЕЗ PREFLIGHT GET")
 # ═══════════════════════════════════════════════════════════════
 
 tls_src = (ROOT / "kraken" / "tls.py").read_text(encoding="utf-8")
@@ -171,11 +171,14 @@ cover_bytes = b"\xff\xd8cover-jpeg-bytes\xff\xd9"
 cover_name = "1760000000000_0_ab12cd34ef567"
 cl.upload_photo(cover_name, cover_bytes, "1760000000000", META)
 cov = rec.find("/rupload_igphoto/")
-chk("обложка: pre-flight GET → POST на /rupload_igphoto/",
-    len(cov) == 2 and [x["method"] for x in cov] == ["GET", "POST"],
+chk("обложка: новый upload — один POST без preflight GET",
+    len(cov) == 1 and [x["method"] for x in cov] == ["POST"],
     f"{[x['method'] for x in cov]}")
 if cov:
-    c = next((x for x in cov if x["method"] == "POST"), cov[-1])
+    c = cov[0]
+    chk("обложка: URL совпадает с X-Entity-Name",
+        c["url"].rsplit("/", 1)[-1] == hdr(c, "X-Entity-Name"),
+        f"{c['url']} ; {hdr(c, 'X-Entity-Name')}")
     chk("обложка: адрес /rupload_igphoto/{upload_id}_0_{rand}",
         c["url"].endswith("/rupload_igphoto/" + cover_name), c["url"])
     chk("обложка: X-Entity-Type image/jpeg",
@@ -211,34 +214,30 @@ cl.private.request = rec2
 payload = b"\x00" * 4096
 cl.upload_video("1760000000000.mp4", payload, "1760000000000", "wf-1", META)
 up = rec2.find("/rupload_igvideo/1760000000000")
-chk("видео: ровно два вызова (GET + POST)", len(up) == 2,
+chk("видео: новый upload — один POST без preflight GET", len(up) == 1,
     f"{[c['method'] for c in up]}")
-chk("видео: оба на /rupload_igvideo/{upload_id}",
-    all(c["url"].endswith("/rupload_igvideo/1760000000000") for c in up),
-    str([c["url"][-40:] for c in up]))
-methods = [c["method"] for c in up]
-chk("видео: порядок GET → POST", methods == ["GET", "POST"], str(methods))
-for c in up:
-    tag = c["method"]
-    chk(f"{tag}: X-Entity-Type video/mp4",
-        hdr(c, "X-Entity-Type") == "video/mp4", hdr(c, "X-Entity-Type"))
-    chk(f"{tag}: X-Entity-Name = mp4-имя",
-        hdr(c, "X-Entity-Name") == "1760000000000.mp4", hdr(c, "X-Entity-Name"))
-    chk(f"{tag}: X-Entity-Length = размер тела",
-        hdr(c, "X-Entity-Length") == "4096", hdr(c, "X-Entity-Length"))
-    chk(f"{tag}: Offset=0", hdr(c, "Offset") == "0", hdr(c, "Offset"))
-    chk(f"{tag}: Authorization Bearer IGT:2",
-        hdr(c, "Authorization").startswith("Bearer IGT:2:"))
-    chk(f"{tag}: X-IG-Device-ID из дампа",
-        hdr(c, "X-IG-Device-ID") == "DEV-1", hdr(c, "X-IG-Device-ID"))
-    p = json.loads(hdr(c, "X-Instagram-Rupload-Params") or "{}")
-    chk(f"{tag}: params media_type=2 + duration + xsharing_user_ids",
+if up:
+    post = up[0]
+    chk("видео: метод POST", post["method"] == "POST", post["method"])
+    chk("видео: URL совпадает с X-Entity-Name (.mp4)",
+        post["url"].rsplit("/", 1)[-1] == hdr(post, "X-Entity-Name")
+        == "1760000000000.mp4",
+        f"{post['url']} ; {hdr(post, 'X-Entity-Name')}")
+    chk("POST: X-Entity-Type video/mp4",
+        hdr(post, "X-Entity-Type") == "video/mp4", hdr(post, "X-Entity-Type"))
+    chk("POST: X-Entity-Length = размер тела",
+        hdr(post, "X-Entity-Length") == "4096", hdr(post, "X-Entity-Length"))
+    chk("POST: Offset=0", hdr(post, "Offset") == "0", hdr(post, "Offset"))
+    chk("POST: Authorization Bearer IGT:2",
+        hdr(post, "Authorization").startswith("Bearer IGT:2:"))
+    chk("POST: X-IG-Device-ID из дампа",
+        hdr(post, "X-IG-Device-ID") == "DEV-1", hdr(post, "X-IG-Device-ID"))
+    p = json.loads(hdr(post, "X-Instagram-Rupload-Params") or "{}")
+    chk("POST: params media_type=2 + duration + xsharing_user_ids",
         p.get("media_type") == "2"
         and p.get("upload_media_duration_ms") == "12500"
         and p.get("xsharing_user_ids") == "[]"
         and p.get("extract_audio_chunk") == "0", str(p)[:90])
-post = next((c for c in up if c["method"] == "POST"), None)
-if post:
     chk("POST: тело — байты ролика, НЕ JSON",
         post["kw"].get("data") == payload, str(type(post["kw"].get("data"))))
     chk("POST: Content-Type application/octet-stream",
@@ -263,12 +262,12 @@ chk("upload_reel: ответ configure возвращён",
     isinstance(res3, dict), str(res3)[:60])
 urls3 = [c["url"] for c in rec3.calls]
 paths3 = [u.split("i.instagram.com")[-1] for u in urls3]
-chk("upload_reel: видео GET/POST → обложка GET/POST → configure",
-    [c["method"] for c in rec3.calls] == ["GET", "POST", "GET", "POST", "POST"]
-    and all("rupload_igvideo/" in p for p in paths3[:2])
-    and all("rupload_igphoto/" in p for p in paths3[2:4])
-    and "configure_to_clips" in paths3[4],
-    str([(c["method"], p[:34]) for c, p in zip(rec3.calls, paths3)]))
+chk("upload_reel: видео POST → обложка POST → configure",
+    [c["method"] for c in rec3.calls] == ["POST", "POST", "POST"]
+    and "rupload_igvideo/" in paths3[0]
+    and "rupload_igphoto/" in paths3[1]
+    and "configure_to_clips" in paths3[2],
+    str([(c["method"], p[:40]) for c, p in zip(rec3.calls, paths3)]))
 chk("upload_reel: JSON-инициализации загрузки НЕТ",
     not any("upload_settings" in u for u in urls3), str(urls3)[:90])
 
