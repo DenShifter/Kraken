@@ -38,7 +38,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from .paths import PROG_DIR
+from .paths import DATA_DIR, PROG_DIR
 from .version import __version__
 
 log = logging.getLogger("kraken.updater")
@@ -272,6 +272,12 @@ def apply_zip(zip_path: Path, target_dir: Path) -> int:
     """
     target = Path(target_dir).resolve()
     target.mkdir(parents=True, exist_ok=True)
+    running_exe = ""
+    if getattr(sys, "frozen", False):
+        try:
+            running_exe = os.path.normcase(os.path.abspath(sys.executable))
+        except (OSError, TypeError):
+            pass
     applied = 0
     with zipfile.ZipFile(zip_path) as zf:
         for info in zf.infolist():
@@ -290,6 +296,11 @@ def apply_zip(zip_path: Path, target_dir: Path) -> int:
             if any(p.startswith("..") for p in parts):
                 continue
             out = target.joinpath(*parts)
+            # Не пытаться перезаписать образ, из которого запущен helper.
+            # В штатном обновлении он копируется в DATA_DIR (вне программы),
+            # но этот guard защищает старый/ручной запуск из папки установки.
+            if running_exe and os.path.normcase(os.path.abspath(str(out))) == running_exe:
+                continue
             out.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as src, open(out, "wb") as fh:
                 shutil.copyfileobj(src, fh)
@@ -381,23 +392,34 @@ def schedule_apply(zip_path: Path, target_dir: Path,
     """
     Запустить helper, который подождёт выхода основного процесса и обновит файлы.
 
-    В сборке есть отдельный ``KRAKENUpdater.exe`` — он не держит файлы
-    программы, поэтому их спокойно перезаписывают. Если его нет (старая
-    сборка), используем основной exe с флагом ``--update-apply``.
+    В Windows-пакете helper лежит в папке программы, но запускать его оттуда
+    нельзя: Windows блокирует исполняемый файл, и он не сможет наложить архив
+    на самого себя. Копируем helper в DATA_DIR и запускаем копию. В portable
+    ZIP он называется ``KRAKENUpdater.bootstrap.exe`` — это также позволяет
+    старым версиям обновиться, не перезаписывая уже запущенный helper.
     """
     zip_path = Path(zip_path).resolve()
     target = Path(target_dir).resolve()
     if wait_pid is None:
         wait_pid = os.getpid()
 
-    updater_exe = target / ("KRAKENUpdater.exe" if os.name == "nt"
-                            else "KRAKENUpdater")
-    if updater_exe.is_file():
-        cmd = [str(updater_exe), "--zip", str(zip_path),
+    helper_names = (("KRAKENUpdater.bootstrap.exe", "KRAKENUpdater.exe")
+                    if os.name == "nt" else
+                    ("KRAKENUpdater.bootstrap", "KRAKENUpdater"))
+    updater_exe = next((target / name for name in helper_names
+                        if (target / name).is_file()), None)
+    if updater_exe is not None:
+        helper_dir = DATA_DIR / "update-helper"
+        helper_dir.mkdir(parents=True, exist_ok=True)
+        staged_name = "KRAKENUpdater.exe" if os.name == "nt" else "KRAKENUpdater"
+        staged_helper = helper_dir / staged_name
+        shutil.copy2(updater_exe, staged_helper)
+        cmd = [str(staged_helper), "--zip", str(zip_path),
                "--target", str(target), "--wait-pid", str(wait_pid)]
     elif getattr(sys, "frozen", False):
+        # Совместимость со старыми сборками, в которых helper не поставлялся.
         cmd = [str(Path(sys.executable).resolve()), "--update-apply",
-               str(zip_path), "--target", str(target),
+               "--zip", str(zip_path), "--target", str(target),
                "--wait-pid", str(wait_pid)]
     else:
         helper = PROG_DIR / "kraken" / "update_helper.py"
@@ -412,11 +434,21 @@ def helper_main(argv: list[str] | None = None) -> int:
     """Точка входа KRAKENUpdater.exe / update_helper.py."""
     import argparse
     parser = argparse.ArgumentParser(description="Установка обновления KRAKEN")
-    parser.add_argument("--zip", dest="zip_path", required=True)
+    # Старые сборки запускают главный exe с этим dispatch-флагом, после чего
+    # передают все аргументы сюда. Он не влияет на установку, только снимается
+    # argparse, чтобы legacy fallback не завершался с «unrecognized argument».
+    parser.add_argument("--update-apply", action="store_true",
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--zip", dest="zip_path")
+    # Старый --update-apply launcher передавал ZIP позиционно.
+    parser.add_argument("legacy_zip_path", nargs="?", help=argparse.SUPPRESS)
     parser.add_argument("--target", default=str(PROG_DIR))
     parser.add_argument("--wait-pid", type=int, default=0)
     parser.add_argument("--no-relaunch", action="store_true")
     args = parser.parse_args(argv)
+    args.zip_path = args.zip_path or args.legacy_zip_path
+    if not args.zip_path:
+        parser.error("нужен --zip <archive.zip>")
 
     try:
         if args.wait_pid > 0:

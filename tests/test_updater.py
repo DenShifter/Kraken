@@ -10,6 +10,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -176,10 +177,40 @@ chk("pid_alive: текущий процесс жив", updater._pid_alive(__impo
 z2 = make_zip(tmp / "upd2.zip", {"run.py": b"print('new')", "kraken/x.py": b"x=1"})
 t2 = tmp / "target2"
 t2.mkdir()
-rc = updater.helper_main(["--zip", str(z2), "--target", str(t2),
-                          "--no-relaunch"])
-chk("helper_main: код 0", rc == 0)
+rc = updater.helper_main(["--update-apply", "--zip", str(z2),
+                          "--target", str(t2), "--no-relaunch"])
+chk("helper_main: legacy --update-apply флаг принят", rc == 0)
 chk("helper_main: файл установлен", (t2 / "run.py").exists())
+legacy_target = tmp / "legacy-target"
+legacy_target.mkdir()
+legacy_rc = updater.helper_main([
+    "--update-apply", str(z2), "--target", str(legacy_target),
+    "--no-relaunch"])
+chk("helper_main: старый positional ZIP принимается",
+    legacy_rc == 0 and (legacy_target / "run.py").exists())
+
+# Helper из папки программы не должен пытаться перезаписать собственный EXE.
+live_target = tmp / "live-helper-target"
+live_target.mkdir()
+live_exe = live_target / "KRAKENUpdater.exe"
+live_exe.write_bytes(b"running helper")
+live_zip = make_zip(tmp / "live-helper.zip",
+                    {"KRAKENUpdater.exe": b"new helper"})
+original_executable = updater.sys.executable
+had_frozen = hasattr(updater.sys, "frozen")
+original_frozen = getattr(updater.sys, "frozen", None)
+try:
+    updater.sys.executable = str(live_exe)
+    updater.sys.frozen = True
+    skipped = updater.apply_zip(live_zip, live_target)
+finally:
+    updater.sys.executable = original_executable
+    if had_frozen:
+        updater.sys.frozen = original_frozen
+    else:
+        del updater.sys.frozen
+chk("apply_zip: запущенный helper EXE пропущен",
+    skipped == 0 and live_exe.read_bytes() == b"running helper")
 
 captured = {}
 orig_spawn = updater._spawn_detached
@@ -195,6 +226,32 @@ chk("schedule_apply: из исходников — python + update_helper.py",
     " ".join(captured.get("cmd", [])[:2]))
 chk("schedule_apply: ждёт PID и знает цель",
     "12345" in captured["cmd"] and str(t2) in captured["cmd"])
+
+# Windows release: использовать bootstrap helper из portable ZIP, но сначала
+# скопировать его в DATA_DIR, чтобы он мог безопасно обновить свой файл.
+bootstrap = t2 / "KRAKENUpdater.bootstrap.exe"
+bootstrap.write_bytes(b"portable helper")
+(t2 / "KRAKENUpdater.exe").write_bytes(b"older installer helper")
+staged_data = tmp / "updater-data"
+staged_capture = {}
+original_os = updater.os
+original_data_dir = updater.DATA_DIR
+orig_spawn = updater._spawn_detached
+updater.os = SimpleNamespace(name="nt")
+updater.DATA_DIR = staged_data
+updater._spawn_detached = lambda cmd: staged_capture.setdefault("cmd", cmd)
+try:
+    staged_cmd = updater.schedule_apply(z2, t2, wait_pid=67890)
+finally:
+    updater.os = original_os
+    updater.DATA_DIR = original_data_dir
+    updater._spawn_detached = orig_spawn
+staged_helper = staged_data / "update-helper" / "KRAKENUpdater.exe"
+chk("schedule_apply: bootstrap helper скопирован вне PROG_DIR",
+    staged_cmd[0] == str(staged_helper) and
+    staged_helper.read_bytes() == b"portable helper")
+chk("schedule_apply: внешний helper ждёт тот же PID",
+    "67890" in staged_cmd and str(t2) in staged_cmd)
 
 print()
 print("═" * 66)

@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -118,9 +119,30 @@ def build_executables() -> None:
 
 
 def make_portable(version: str) -> Path:
+    """Собрать portable ZIP с bootstrap-именем отдельного updater exe.
+
+    Не кладём helper под его обычным именем: старые версии KRAKEN запускают
+    KRAKENUpdater.exe прямо из папки установки. Windows блокирует этот файл,
+    поэтому старый helper не смог бы заменить сам себя и оборвал бы установку
+    до перезапуска. Совместимое имя bootstrap позволяет обновить старую
+    установку; новая версия затем запускает helper из DATA_DIR-копии.
+    """
     name = f"KRAKEN-{version}-win64"
-    archive = shutil.make_archive(str(DIST / name), "zip", root_dir=APP)
-    return Path(archive)
+    archive = DIST / f"{name}.zip"
+    helper = APP / "KRAKENUpdater.exe"
+    if not helper.is_file():
+        fail(f"portable archive требует helper: {helper}")
+
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for item in sorted(APP.rglob("*")):
+            if not item.is_file():
+                continue
+            relative = item.relative_to(APP)
+            arcname = relative.as_posix()
+            if relative == Path("KRAKENUpdater.exe"):
+                arcname = "KRAKENUpdater.bootstrap.exe"
+            zf.write(item, arcname)
+    return archive
 
 
 def make_installer(version: str) -> Path:
