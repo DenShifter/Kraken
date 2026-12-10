@@ -1,0 +1,1262 @@
+"""
+Чистый протокол загрузки Reels под нативный Apple iOS API.
+
+Зачем переопределять загрузку. legacy client собирает тело
+`media/configure_to_clips/` из `self.device` — словаря, куда попадают
+`manufacturer, model, android_version, android_release`
+(mixins/auth.py:1081). Для iOS-аккаунта поля `android_version` и
+`android_release` в теле — прямой маркер: приложение Instagram на
+iPhone не отправляет Android-ключи. Плюс legacy client ставит
+`X-IG-App-ID` Android-значением и добавляет `X-IG-Android-ID`.
+
+Что делает этот модуль:
+  • собирает тело конфигурации заново — только iOS-поля, без Android;
+  • ставит iOS `X-IG-App-ID: 124024574287414` (app.app_id из дампа,
+    иначе APP_ID_IOS); 567067343352427 — это Android и больше не
+    подставляется к iPhone-User-Agent;
+  • проверяет, что `_uuid` / `device_id` в теле — РОДНЫЕ из Base64;
+  • держит паузу транскодинга 3–6 с между концом выгрузки в
+    `rupload_igvideo` и `media/configure_to_clips/`.
+
+Как встраивается. `install(cl, ...)` правит экземпляр клиента, а не
+класс: Android-аккаунты в том же процессе продолжают работать как
+раньше. Метод `clip_upload` подменяется на обёртку, которая зовёт
+родной legacy client и перехватывает только `configure`.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import random
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from . import ios_session as ios
+from .engines.api_engine import ios_user_agent
+from .geo_locale import (apply_to_user_agent, locale_headers, norm_locale,
+                         resolve_locale)
+
+log = logging.getLogger("kraken.ios_upload")
+
+# Поля, которых в iOS-теле быть не должно.
+ANDROID_FIELDS = ("android_version", "android_release", "dpi", "resolution",
+                  "android_device_id", "machine_id_android")
+
+# Сколько ждём транскодинг перед первым configure.
+# Нативное приложение приходит сюда через 3–6 секунд после окончания
+# выгрузки: видео нужно время на сборку манифеста.
+TRANSCODE_WAIT = (3.0, 6.0)
+
+
+def ios_configure_device(cl, token: str = "") -> dict:
+    """
+    Блок `device` для тела configure без Android-полей.
+
+    ПРИОРИТЕТ ИСТОЧНИКОВ — сессия, потом клиент. Модель из Base64-дампа
+    (iPhone17,2) — это железо владельца сессии. Если брать её из
+    device_settings клиента, туда может попасть профиль по умолчанию
+    (legacy client выдаёт Pixel 8 Pro / Google, а не Apple) — и в теле
+    уйдёт чужое устройство рядом с родными uuids.
+
+    Формат как у iOS-клиента: manufacture / model / version.
+    Ключ в теле называется `manufacture` (так его присылает приложение),
+    поэтому пишем и его, и `manufacturer` для совместимости.
+    """
+    from_tok = ios.device_from_token(token) if token else {}
+    dev = dict(getattr(cl, "device_settings", {}) or {})
+
+    model = str(from_tok.get("model") or dev.get("model") or "")
+    version = str(from_tok.get("ios_version") or dev.get("android_release")
+                  or "")
+    out = {
+        "manufacture": "Apple",
+        "manufacturer": "Apple",
+        "model": model,
+        "version": version,
+    }
+    return {k: v for k, v in out.items() if k not in ANDROID_FIELDS and v}
+
+
+def scrub_payload(payload: dict) -> dict:
+    """
+    Убирает Android-поля из готового тела на любой глубине.
+
+    Нужна как последний рубеж: даже если поле пришло из extra_data или
+    из будущей версии legacy client, в iOS-запросе его не будет.
+    """
+    def clean(node: Any, depth: int = 0) -> Any:
+        if depth > 8:
+            return node
+        if isinstance(node, dict):
+            return {k: clean(v, depth + 1) for k, v in node.items()
+                    if k not in ANDROID_FIELDS}
+        if isinstance(node, list):
+            return [clean(v, depth + 1) for v in node]
+        return node
+    return clean(payload)
+
+
+def device_from_stored(account: dict) -> dict:
+    """
+    Устройство из СОХРАНЁННОГО дампа аккаунта (поля ios_*_json).
+
+    Зачем: у аккаунта в базе может лежать полный дамп с родным железом
+    (iPhone11,6, iOS 16.4.1, разрешение 1242x2688, локаль en_US, зона
+    America/New_York), а в токене этих полей нет вовсе — только
+    ds_user_id и sessionid. Если брать устройство из токена, всё это
+    подменяется шаблоном по умолчанию (iPhone17,2 / iOS 18.3), и
+    клиент представляется не тем телефоном, с которого сессия жила.
+
+    Возвращает плоский dict: model, ios_version, os_build, resolution,
+    scale, locale, tz_name, app_version, build_number, app_id,
+    bloks_version, manufacturer — только найденное.
+    """
+    out: dict[str, str] = {}
+
+    def load(key: str) -> dict:
+        raw = (account or {}).get(key) or ""
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except Exception:  # noqa: BLE001
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    dev = load("ios_device_json")
+    ua = load("ios_ua_json")
+    app = load("ios_app_json")
+
+    # модель и версия ОС: сначала ua_profile, потом device, потом колонки
+    model = (str(ua.get("device_model") or "").strip()
+             or str((account or {}).get("ios_model") or "").strip())
+    if model:
+        out["model"] = model
+    ios_ver = (str(ua.get("os_version") or "").strip()
+               or str((account or {}).get("ios_version") or "").strip())
+    if ios_ver:
+        out["ios_version"] = ios_ver
+    for src_key, dst_key in (("os_build", "os_build"),
+                             ("resolution", "resolution"),
+                             ("scale", "scale"),
+                             ("locale", "locale"),
+                             ("tz_name", "tz_name")):
+        val = str(ua.get(src_key) or "").strip()
+        if val:
+            out[dst_key] = val
+
+    # ── ВЕРСИЯ ПРИЛОЖЕНИЯ ──
+    # В KODA-дампе ua_version лежит в ua_profile, а в app — только
+    # build_number. Раньше смотрели ИСКЛЮЧИТЕЛЬНО в app, и в User-Agent
+    # получалось «Instagram  (iPhone10,6; …)» — с пустой версией и
+    # двойным пробелом. Instagram на такое сразу отвечает
+    # checkpoint_required: у настоящего клиента версия есть всегда.
+    app_ver = str(
+        ua.get("ua_version") or ua.get("app_version")
+        or app.get("ua_version") or app.get("app_version")
+        or app.get("version") or app.get("ig_version") or ""
+    ).strip()
+    if app_ver:
+        out["app_version"] = app_ver
+    for key in ("build_number", "app_id", "bloks_version"):
+        val = str(app.get(key) or "").strip()
+        if val:
+            out[key] = val
+    # билд бывает только в ua_profile
+    if not out.get("build_number"):
+        val = str(ua.get("build_number") or "").strip()
+        if val:
+            out["build_number"] = val
+
+    if model:
+        out.setdefault("manufacturer", "Apple")
+    # служебные поля устройства — 1-в-1 из дампа, без перегенерации.
+    # Раньше отсюда брались только guid/pigeon_session/machine_id, и
+    # phone_id/device_id/family_device_id терялись: клиент затем получал
+    # сгенерированные значения, хотя в сессии лежали родные.
+    for key in ("guid", "family_device_id", "phone_id", "device_id",
+                "uuid", "advertising_id", "pigeon_session", "fb_anon_id",
+                "waterfall_id", "reg_flow_id", "aac_jid", "machine_id",
+                "cloud_trust"):
+        val = str(dev.get(key) or "").strip()
+        if val:
+            out[key] = val
+    return out
+
+
+def ua_from_stored(account: dict, fallback_device: dict | None = None) -> str:
+    """
+    Строка User-Agent ровно из сохранённого ua_profile.
+
+    Приоритет: готовая строка из дампа → собранная по полям дампа →
+    пустая строка (тогда вызывающий берёт обычный шаблон).
+    """
+    raw = (account or {}).get("ios_ua_json") or ""
+    ua: dict = {}
+    if raw:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else dict(raw)
+            ua = parsed if isinstance(parsed, dict) else {}
+        except Exception:  # noqa: BLE001
+            ua = {}
+    full = str(ua.get("ua") or ua.get("user_agent") or "").strip()
+    if full:
+        return full
+
+    dev = dict(fallback_device or {})
+    for key, src in (("model", "device_model"), ("ios_version", "os_version"),
+                     ("resolution", "resolution"), ("scale", "scale"),
+                     ("locale", "locale")):
+        if not dev.get(key) and ua.get(src):
+            dev[key] = ua[src]
+    app = {}
+    try:
+        app_raw = (account or {}).get("ios_app_json") or "{}"
+        app = json.loads(app_raw) if isinstance(app_raw, str) else dict(app_raw)
+    except Exception:  # noqa: BLE001
+        app = {}
+    # ios_user_agent читает версию ОС из android_release (имя ключа
+    # досталось от legacy client) — без этого перевода в UA попадал шаблон
+    if dev.get("ios_version") and not dev.get("android_release"):
+        dev["android_release"] = dev["ios_version"]
+    # ВАЖНО: не setdefault, а явная проверка на пустоту.
+    # device_from_stored() уже мог положить app_version="" — setdefault
+    # такой ключ считает существующим и версию не подставляет.
+    if not str(dev.get("app_version") or "").strip():
+        dev["app_version"] = str(
+            ua.get("ua_version") or ua.get("app_version")
+            or app.get("ua_version") or app.get("app_version")
+            or app.get("version") or app.get("ig_version") or "")
+    if not str(dev.get("version_code") or "").strip():
+        dev["version_code"] = str(app.get("build_number")
+                                  or ua.get("build_number") or "")
+    if not dev.get("model"):
+        return ""
+    from .engines.api_engine import ios_user_agent, UserAgentError
+    try:
+        ua = ios_user_agent(dev, locale=str(dev.get("locale") or "en_US"))
+    except UserAgentError:
+        # версии приложения нет ни в одном поле — вызывающий возьмёт
+        # готовый шаблон через _ua_with_fallback(), но в лог это попадёт
+        return ""
+    return ua
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  iOS-заголовки: единственная точка, где Android-следы режутся навсегда
+# ═══════════════════════════════════════════════════════════════════
+# Почему патчится МИКСИН, а не класс клиента.
+#
+# legacy client собирает заголовки в свойстве legacy header mixin.base_headers
+# и в КАЖДОМ native request() делает headers.update(self.base_headers).
+# Значит, вычистить Android-заголовки из sessions.headers один раз мало:
+# к следующему запросу они возвращаются. Резать надо само свойство —
+# тогда это работает для любого клиента процесса без повторных вызовов.
+#
+# Патч ставится на legacy header mixin.__dict__, а не на type(cl):
+# у Client свой base_headers не определён, он наследуется от миксина.
+_IOS_HEADERS_PATCHED = False
+
+# Android-only заголовки, которых у iOS-клиента не бывает. Capabilities,
+# connection type и Liger engine оставляем/нормализуем как native iOS.
+IOS_DROP_HEADERS = (
+    "X-IG-Android-ID",        # идентификатор Android-устройства
+    "X-IG-Bandwidth-Speed-KBPS",
+    "X-IG-Bandwidth-TotalBytes-B",
+    "X-IG-Bandwidth-TotalTime-MS",
+    "X-IG-Nav-Chain",
+)
+
+
+def _patch_ios_base_headers() -> bool:
+    """
+    Ставит iOS-свойство `base_headers` на legacy header mixin.
+
+    Почему свойство, а не `sessions.headers`: legacy client в КАЖДОМ
+    `private_request()` делает `headers.update(self.base_headers)`, поэтому
+    вычищенный из сессии `X-IG-Android-ID` возвращался к следующему
+    запросу. Патчится класс, но только заголовки — это переживает
+    переинициализацию сессий и не ломает `isinstance` (в отличие от
+    динамического подкласса через `cl.__class__ =`).
+
+    Патч идемпотентен: повторный вызов не накладывает второй слой.
+    """
+    global _IOS_HEADERS_PATCHED
+    if _IOS_HEADERS_PATCHED:
+        return True
+    try:
+        from instagrapi.mixins.private import PrivateRequestMixin
+    except Exception as exc:  # noqa: BLE001
+        log.warning("iOS: mixin legacy client недоступен: %s", exc)
+        return False
+    original = getattr(PrivateRequestMixin, "base_headers", None)
+    fget = getattr(original, "fget", None)
+    if fget is None:
+        return False
+
+    def _ios_base_headers(self):
+        try:
+            headers = dict(fget(self))
+        except Exception:  # noqa: BLE001
+            return {}
+        for bad in IOS_DROP_HEADERS:
+            headers.pop(bad, None)
+        # None-значения (например X-MID до входа) не должны уходить в сеть
+        # и ломать проверку «заголовки — scalar ASCII».
+        clean = {}
+        for key, value in headers.items():
+            if value is None:
+                continue
+            clean[str(key)] = str(value)
+        # Берём только СОБСТВЕННЫЙ app_id экземпляра: классовый — это
+        # Android 567067343352427, и под iPhone-UA он даёт checkpoint.
+        app_id = str(self.__dict__.get("app_id") or "").strip()
+        clean["X-IG-App-ID"] = app_id or ios.APP_ID_IOS
+        clean["X-IG-Capabilities"] = "3brTv10="
+        clean["X-IG-Connection-Type"] = "WIFI"
+        clean["X-FB-HTTP-Engine"] = "Liger"
+        return clean
+
+    try:
+        PrivateRequestMixin.base_headers = property(_ios_base_headers)
+        _IOS_HEADERS_PATCHED = True
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("iOS: патч base_headers не встал: %s", exc)
+        return False
+
+
+def _drop_android_headers(cl) -> None:
+    """Вычищает Android-заголовки из живых сессий клиента (private/public/graphql)."""
+    for sess_name in ("private", "public", "graphql"):
+        headers = getattr(getattr(cl, sess_name, None), "headers", None)
+        if not headers:
+            continue
+        for bad in IOS_DROP_HEADERS:
+            try:
+                headers.pop(bad, None)
+            except Exception:  # noqa: BLE001
+                pass
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        for bad in IOS_DROP_HEADERS:
+            try:
+                own.pop(bad, None)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _set_app_id(cl, app_id: str) -> None:
+    """Ставит X-IG-App-ID в клиента и во все его сессии."""
+    app_id = str(app_id or "").strip()
+    if not app_id:
+        return
+    try:
+        cl.app_id = app_id
+    except Exception:  # noqa: BLE001
+        pass
+    for sess_name in ("private", "public", "graphql"):
+        headers = getattr(getattr(cl, sess_name, None), "headers", None)
+        if headers is None:
+            continue
+        try:
+            headers["X-IG-App-ID"] = app_id
+        except Exception:  # noqa: BLE001
+            pass
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        try:
+            own["X-IG-App-ID"] = app_id
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_UUID_ATTRS = {
+    "uuid": "uuid",
+    "device_id": "android_device_id",
+    "phone_id": "phone_id",
+    "advertising_id": "advertising_id",
+    "family_device_id": "family_device_id",
+}
+
+
+def _apply_uuids(cl, uuids: dict) -> None:
+    """Родные uuids из сессии — 1-в-1, без перегенерации."""
+    if not uuids:
+        return
+    native = {str(k): str(v) for k, v in uuids.items()
+              if v is not None and not isinstance(v, (dict, list, tuple, set))}
+    # NativeIosClient: uuids лежат в cl.uuids и state
+    try:
+        if hasattr(cl, "uuids") and hasattr(cl, "state"):
+            cl.uuids.update(native)
+            if isinstance(cl.state, dict):
+                cl.state["uuids"] = dict(cl.uuids)
+    except Exception:  # noqa: BLE001
+        pass
+    # legacy client: идентификаторы — атрибуты экземпляра
+    for key, attr in _UUID_ATTRS.items():
+        value = native.get(key)
+        if not value:
+            continue
+        try:
+            if hasattr(cl, attr):
+                setattr(cl, attr, value)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _apply_device_headers(cl, uuids: dict) -> None:
+    """
+    Родные id устройства — в заголовки клиента и в его HTTP-сессии.
+
+    Заголовки состояния (`X-IG-Device-ID`, `X-IG-Family-Device-ID`,
+    `X-Pigeon-Session-Id`) обязаны совпадать с uuids из дампа: сервер
+    сверяет их с `_uuid`/`device_id` в теле POST. Пустое значение — это
+    «новое устройство», и Instagram отвечает login_required.
+    """
+    if not uuids:
+        return
+    device_id = str(uuids.get("device_id") or uuids.get("guid") or "").strip()
+    family = str(uuids.get("family_device_id")
+                 or uuids.get("family_device") or "").strip()
+    pigeon = str(uuids.get("pigeon_session")
+                 or uuids.get("pigeon_session_id") or "").strip()
+    values = {}
+    if device_id:
+        values["X-IG-Device-ID"] = device_id
+    if family:
+        values["X-IG-Family-Device-ID"] = family
+    if pigeon:
+        values["X-Pigeon-Session-Id"] = pigeon
+    if not values:
+        return
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        try:
+            own.update(values)
+        except Exception:  # noqa: BLE001
+            pass
+    for sess_name in ("private", "public", "graphql"):
+        node = getattr(getattr(cl, sess_name, None), "headers", None)
+        if node is None:
+            continue
+        try:
+            node.update(values)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _apply_device_settings(cl, settings: dict) -> None:
+    if not settings:
+        return
+    setter = getattr(cl, "set_device", None)
+    if callable(setter):
+        try:
+            current = dict(getattr(cl, "device_settings", {}) or {})
+            current.update(settings)
+            setter(current)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        current = dict(getattr(cl, "device_settings", {}) or {})
+        current.update(settings)
+        cl.device_settings = current
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if hasattr(cl, "state") and isinstance(cl.state, dict):
+            dev = dict(cl.state.get("device_settings") or {})
+            dev.update(settings)
+            cl.state["device_settings"] = dev
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _apply_locale_headers(cl, headers: dict) -> None:
+    """
+    Локаль и зона — во все живые заголовки клиента.
+
+    Иначе UA приводится к новой локали, а `Accept-Language`/`X-IG-App-Locale`
+    остаются старыми (или зашитыми id-ID) — ровно тот раскол, из-за которого
+    Instagram отвечал «Anda Sudah Logout» и отвергал POST.
+    """
+    if not headers:
+        return
+    for sess_name in ("private", "public", "graphql"):
+        node = getattr(getattr(cl, sess_name, None), "headers", None)
+        if node is None:
+            continue
+        try:
+            node.update(headers)
+        except Exception:  # noqa: BLE001
+            pass
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        try:
+            own.update(headers)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _apply_user_agent(cl, ua: str) -> None:
+    if not ua:
+        return
+    setter = getattr(cl, "set_user_agent", None)
+    if callable(setter):
+        try:
+            setter(ua)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        cl.user_agent = ua
+    except Exception:  # noqa: BLE001
+        pass
+    for sess_name in ("private", "public"):
+        headers = getattr(getattr(cl, sess_name, None), "headers", None)
+        if headers is None:
+            continue
+        try:
+            headers["User-Agent"] = ua
+        except Exception:  # noqa: BLE001
+            pass
+    own = getattr(cl, "headers", None)
+    if isinstance(own, dict):
+        try:
+            own["User-Agent"] = ua
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def prepare_ios_client(cl, token: str, account: dict | None = None,
+                       app_id: str = "") -> dict:
+    """
+    Полная iOS-маска клиента: UA и железо из дампа, iOS App-ID, без Android.
+
+    Приоритет источников — дамп аккаунта, потом токен, потом текущее
+    устройство клиента. Модель из дампа (iPhone11,6) — это железо владельца
+    сессии; шаблон клиента (Pixel 8 Pro / iPhone17,2) не подставляем.
+
+    Возвращает dict с ключами `ua`, `model`, `app_id`, `device`, `uuids` —
+    его читает движок для лога и проверок.
+    """
+    token = ios.extract_token(token) or str(token or "")
+    account = account or {}
+    dump = ios.dump_from_account(account)
+    stored = device_from_stored(account)
+    tok_dev = ios.device_from_token(token)
+
+    # Приоритет — ДАМП СЕССИИ, потом токен. Блок `device` дампа это родное
+    # железо владельца сессии; токен IGT:2 содержит только то, что попало в
+    # его payload, и его device_id легко оказывается сгенерированным. Живой лог
+    # v2.1.6: `x-ig-device-id=` уходил пустым, а `_uuid` в теле не совпадал
+    # с дампом — 403 login_required.
+    _UUID_FIELDS = ("guid", "family_device_id", "phone_id", "device_id",
+                    "uuid", "advertising_id", "pigeon_session", "fb_anon_id",
+                    "waterfall_id", "reg_flow_id", "aac_jid", "machine_id",
+                    "cloud_trust", "ds_user_id")
+    uuids: dict[str, str] = {}
+    stored_uuids = {k: stored[k] for k in _UUID_FIELDS if stored.get(k)}
+    for source in (ios.device_from_dump(dump) if dump else {},
+                   stored_uuids,
+                   ios.uuids_from_token(token)):
+        for key, value in (source or {}).items():
+            if value and not uuids.get(key):
+                uuids[key] = str(value)
+
+    model = str(stored.get("model") or tok_dev.get("model") or "").strip()
+    ios_ver = str(stored.get("ios_version") or tok_dev.get("ios_version") or "").strip()
+    app_ver = str(stored.get("app_version") or tok_dev.get("app_version") or "").strip()
+    build = str(stored.get("build_number") or "").strip()
+    ua_profile = dump.get("ua_profile") if isinstance(dump.get("ua_profile"), dict) else {}
+    locale = str(stored.get("locale") or ua_profile.get("locale") or "")
+    # Локаль из KODA — настройка этого устройства и приоритетнее GeoIP.
+    # Страну прокси используем только если в дампе locale отсутствует;
+    # заголовки и User-Agent всегда согласуются с выбранным значением.
+    try:
+        from . import tls as _tls
+        country = _tls._proxy_country(account)
+    except Exception:  # noqa: BLE001
+        country = ""
+    locale, locale_source = resolve_locale(country=country, dump=dump,
+                                           explicit=locale)
+    locale = norm_locale(locale) or "en_US"
+    loc_headers = locale_headers(
+        locale, country if locale_source == "proxy" else "")
+    if locale_source == "dump":
+        # Preserve KODA's exact Accept-Language when it matches the saved
+        # locale; otherwise synthesize a consistent value from that locale.
+        try:
+            from .tls import _language_matches
+            for name in ("ua_profile", "session", "app", "device", "_root"):
+                block = dump.get(name)
+                if not isinstance(block, dict):
+                    continue
+                candidate = str(block.get("accept_language") or "").strip()
+                if candidate and _language_matches(candidate, locale):
+                    loc_headers["Accept-Language"] = candidate
+                    break
+            saved_timezone = str(
+                ios.state_headers_from_dump(account).get("timezone_offset") or "")
+            if saved_timezone:
+                loc_headers["X-IG-Timezone-Offset"] = str(
+                    int(float(saved_timezone)))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("iOS: locale metadata из KODA не применились: %s", exc)
+
+    aid = str(app_id or "").strip() or ios.app_id_from_dump(dump) or ios.APP_ID_IOS
+
+    ua = ua_from_stored(account, stored)
+    if not ua:
+        device_for_ua = {
+            "model": model or "iPhone14,5",
+            "android_release": ios_ver or "17.5.1",
+            "app_version": app_ver,
+            "resolution": stored.get("resolution") or "1170x2532",
+            "version_code": build,
+        }
+        try:
+            ua = ios_user_agent(device_for_ua, locale=locale)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("iOS: UA из дампа не собрался (%s) — беру текущий", exc)
+            ua = ""
+    if not ua:
+        ua = str(getattr(cl, "user_agent", "") or "")
+    # UA из дампа может нести старую локаль (id_ID) — приводим её к той,
+    # что уйдёт в заголовках. Иначе User-Agent и Accept-Language разъезжаются.
+    ua = apply_to_user_agent(ua, locale)
+
+    settings: dict[str, str] = {}
+    if model:
+        settings["model"] = model
+        settings["manufacturer"] = "Apple"
+    if ios_ver:
+        settings["android_release"] = ios_ver
+        settings["android_version"] = ios_ver.split(".")[0]
+    if app_ver:
+        settings["app_version"] = app_ver
+    if build:
+        settings["version_code"] = build
+    for key in ("resolution", "os_build", "scale", "locale", "tz_name", "dpi"):
+        if stored.get(key):
+            settings[key] = stored[key]
+    for key in ("phone_id", "device_id", "uuid", "family_device_id",
+                "advertising_id", "guid", "machine_id", "pigeon_session",
+                "fb_anon_id", "waterfall_id", "reg_flow_id", "aac_jid",
+                "cloud_trust"):
+        if uuids.get(key):
+            settings[key] = uuids[key]
+
+    _apply_device_settings(cl, settings)
+    _apply_user_agent(cl, ua)
+    _apply_locale_headers(cl, loc_headers)
+    _apply_uuids(cl, uuids)
+    _set_app_id(cl, aid)
+    _drop_android_headers(cl)
+    _patch_ios_base_headers()
+
+    # ── ЗАГОЛОВКИ СОСТОЯНИЯ ИЗ ДАМПА ──────────────────────────────────
+    # X-Bloks-Version-Id обязателен на POST: без него Instagram отвечает
+    # login_required уже на configure. Берём из блока app дампа
+    # (device_from_stored умеет bloks_version), кладём и в заголовки, и в
+    # state клиента — иначе после пересборки клиента значение теряется.
+    try:
+        bloks = str(stored.get("bloks_version") or "").strip()
+        if bloks:
+            headers = getattr(cl, "headers", None)
+            if isinstance(headers, dict):
+                headers["X-Bloks-Version-Id"] = bloks
+            # у legacy-клиента заголовки живут в сессии private
+            sess_headers = getattr(getattr(cl, "private", None), "headers", None)
+            if isinstance(sess_headers, dict):
+                sess_headers["X-Bloks-Version-Id"] = bloks
+            state = getattr(cl, "state", None)
+            if isinstance(state, dict):
+                state["bloks_version"] = bloks
+    except Exception as exc:  # noqa: BLE001
+        log.debug("iOS: X-Bloks-Version-Id не выставлен: %s", exc)
+    try:
+        cl._kraken_ios_uuids = dict(uuids)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # ── ЗАГОЛОВКИ УСТРОЙСТВА — ПОСЛЕ ПРИМЕНЕНИЯ UUID ──────────────────
+    # `_build_headers()` отработал в __init__ клиента ДО того, как дамп
+    # был прочитан, поэтому X-IG-Device-ID / X-IG-Family-Device-ID /
+    # X-Pigeon-Session-Id остались пустыми. Живой HTTP-лог v2.1.6 это
+    # показал дословно: `x-ig-device-id=` и `x-ig-family-device-id=` ушли
+    # пустыми — и POST получил 403 login_required при живом current_user.
+    rebuild = getattr(cl, "_build_headers", None)
+    if callable(rebuild):
+        try:
+            rebuild()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("iOS: пересборка заголовков не удалась: %s", exc)
+    else:
+        _apply_device_headers(cl, uuids)
+    # `_build_headers` пересчитывает UA/локаль/app_id из state — возвращаем
+    # те значения, которые вычислены здесь (они главнее).
+    _apply_user_agent(cl, ua)
+    _apply_locale_headers(cl, loc_headers)
+    _set_app_id(cl, aid)
+    _apply_device_headers(cl, uuids)
+    try:
+        for sess_name in ("private", "public", "graphql"):
+            node = getattr(getattr(cl, sess_name, None), "headers", None)
+            if node is None:
+                continue
+            node["Accept-Encoding"] = "gzip, deflate, br"
+        own = getattr(cl, "headers", None)
+        if isinstance(own, dict):
+            own["Accept-Encoding"] = "gzip, deflate, br"
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {"ua": ua, "model": model, "app_id": aid,
+            "device": settings, "uuids": dict(uuids),
+            "locale": locale, "locale_source": locale_source,
+            "locale_headers": dict(loc_headers)}
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Дамп исходящих iOS-запросов
+# ═══════════════════════════════════════════════════════════════════
+_DUMP_SECRET_KEYS = ("authorization", "cookie", "password", "sessionid",
+                     "csrftoken", "token", "signed_body", "ds_user_id")
+
+_ANDROID_TRACE_MARKERS = ("x-ig-android-id", "android_version", "android_release")
+
+
+def _redact(value, key: str = ""):
+    """Маскирует секреты и длинные тела — дамп читает человек."""
+    if any(secret in str(key).lower() for secret in _DUMP_SECRET_KEYS):
+        return "***"
+    if isinstance(value, bytes):
+        return f"<{len(value)} байт sha256={hashlib.sha256(value).hexdigest()[:16]}>"
+    if isinstance(value, str):
+        return value if len(value) <= 400 else value[:400] + f"…<{len(value)} симв.>"
+    if isinstance(value, dict):
+        return {str(k): _redact(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact(v) for v in value]
+    return value
+
+
+def dump_ios_request(url, method: str = "GET", headers=None, params=None,
+                     body=None, tag: str = "", path=None) -> None:
+    """
+    Дописывает исходящий iOS-запрос в `data/last_ios_requests.log`.
+
+    Нужен для приёмки: в дампе видно ровно то, что уходит в сеть — адрес,
+    заголовки, параметры и тело. Секреты (Authorization, cookie, пароль)
+    маскируются; тело-байты — только длина и хеш.
+    """
+    try:
+        from .paths import DATA_DIR
+        target = Path(path) if path else (DATA_DIR / "data" / "last_ios_requests.log")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lines = [f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} | {tag or method}"]
+        lines.append(f"{method} {url}")
+        if headers:
+            for key, value in (headers.items() if hasattr(headers, "items") else []):
+                lines.append(f"  {key}: {_redact(value, str(key))}")
+        if params:
+            lines.append(f"params: {_redact(params, 'params')}")
+        if body is not None:
+            lines.append(f"body: {_redact(body, 'body')}")
+        blob = "\n".join(lines).lower()
+        traces = sorted({m for m in _ANDROID_TRACE_MARKERS if m in blob})
+        if traces:
+            lines.append("android_traces: ЕСТЬ! " + ", ".join(traces))
+        else:
+            lines.append("android_traces: НЕТ")
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n\n")
+    except Exception as exc:  # noqa: BLE001
+        log.debug("дамп iOS-запроса не записан: %s", exc)
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Перехват тела configure_to_clips
+# ═══════════════════════════════════════════════════════════════════
+def _clean_json_node(node, depth: int = 0):
+    """Рекурсивно вычищает Android-поля из JSON на любую глубину."""
+    if depth > 12:
+        return node
+    if isinstance(node, dict):
+        return {k: _clean_json_node(v, depth + 1) for k, v in node.items()
+                if k not in ANDROID_FIELDS}
+    if isinstance(node, list):
+        return [_clean_json_node(v, depth + 1) for v in node]
+    return node
+
+
+def _restore_uuids(node: dict, token: str) -> None:
+    """Возвращает в тело родные `_uuid` / `device_id` из сессии."""
+    tok = ios.extract_token(token) or str(token or "")
+    native = ios.uuids_from_token(tok) if tok else {}
+    if not isinstance(node, dict):
+        return
+    if native.get("uuid"):
+        node["_uuid"] = str(native["uuid"])
+    if native.get("device_id"):
+        node["device_id"] = str(native["device_id"])
+
+
+def _removed_fields(before: dict, after: dict) -> list[str]:
+    old = json.dumps(before, ensure_ascii=False)
+    new = json.dumps(after, ensure_ascii=False)
+    return [f for f in ANDROID_FIELDS if f'"{f}"' in old and f'"{f}"' not in new]
+
+
+def _clean_encoded_body(body: str, cl, token: str):
+    """
+    Чистит `signed_body=SIGNATURE.<urlencoded JSON>&ig_sig_key_version=4`.
+
+    Префикс `SIGNATURE.` и параметр `ig_sig_key_version` сохраняются, а сам
+    JSON перекодируется один раз (sentinel-трюк с urlencode давал `%257B` —
+    Instagram видел битый JSON).
+    """
+    from urllib.parse import quote, unquote
+    pairs = []
+    for part in body.split("&"):
+        if "=" in part:
+            key, value = part.split("=", 1)
+        else:
+            key, value = part, None
+        pairs.append([key, value])
+    removed: list[str] = []
+    for pair in pairs:
+        key, value = pair
+        if key != "signed_body" or not value:
+            continue
+        decoded = unquote(value)
+        prefix = ""
+        payload_str = decoded
+        if decoded.startswith("SIGNATURE."):
+            prefix = "SIGNATURE."
+            payload_str = decoded[len(prefix):]
+        try:
+            obj = json.loads(payload_str)
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(obj, dict):
+            continue
+        before = json.dumps(obj, ensure_ascii=False)
+        obj = _clean_json_node(obj)
+        try:
+            obj["device"] = ios_configure_device(cl, token)
+        except Exception:  # noqa: BLE001
+            pass
+        _restore_uuids(obj, token)
+        removed.extend(_removed_fields(json.loads(before), obj))
+        new_json = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        pair[1] = prefix + quote(new_json, safe="")
+    cleaned = "&".join(f"{k}={v}" if v is not None else k for k, v in pairs)
+    return cleaned, sorted(set(removed))
+
+
+def _clean_body(data, cl, token: str):
+    """Возвращает (очищенное тело, список вычищенных полей) или (None, [])."""
+    if isinstance(data, dict):
+        cleaned = _clean_json_node(dict(data))
+        try:
+            cleaned["device"] = ios_configure_device(cl, token)
+        except Exception:  # noqa: BLE001
+            pass
+        _restore_uuids(cleaned, token)
+        return cleaned, _removed_fields(data, cleaned)
+    if isinstance(data, str) and "=" in data:
+        return _clean_encoded_body(data, cl, token)
+    return None, []
+
+
+def _parse_signed_body(body: str) -> dict:
+    from urllib.parse import parse_qsl, unquote
+    try:
+        flat = dict(parse_qsl(body, keep_blank_values=True))
+    except Exception:  # noqa: BLE001
+        return {}
+    signed = flat.get("signed_body", "")
+    if not signed:
+        return {}
+    raw = signed.split(".", 1)[1] if "." in signed else signed
+    try:
+        parsed = json.loads(unquote(raw))
+    except Exception:  # noqa: BLE001
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def patch_configure_payload(cl, on_step=None) -> None:
+    """
+    Перехватывает тело `media/configure_to_clips/` и чистит его.
+
+    Обёртка стоит на `cl.private.post` — видит тело ПОСЛЕ чистки, то самое,
+    что уходит в сеть. Чистится любое тело с `=` (не только configure):
+    так Android-поле не просочится и в другие запросы.
+
+    Идемпотентно: повторный вызов поверх шпиона перевешивает обёртку на
+    текущий `private.post` (так делает тест перехвата).
+    """
+    if getattr(cl, "_kraken_ios_configure", False):
+        return None
+    private = getattr(cl, "private", None)
+    post = getattr(private, "post", None)
+    if not callable(post):
+        return None
+
+    token = str(getattr(cl, "_kraken_ios_token", "") or "")
+    if not token:
+        account = getattr(cl, "account", None) or {}
+        try:
+            token = ios.extract_token(str(account.get("ios_token") or "") or "")
+        except Exception:  # noqa: BLE001
+            token = ""
+
+    def _wrapped(url, *args, **kwargs):
+        data = kwargs.get("data")
+        if data is None and args:
+            data = args[0]
+        if data is not None:
+            try:
+                cleaned, removed = _clean_body(data, cl, token)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("iOS: чистка тела не удалась: %s", exc)
+                cleaned, removed = None, []
+            if cleaned is not None and cleaned != data:
+                if "data" in kwargs:
+                    kwargs["data"] = cleaned
+                elif args:
+                    args = (cleaned,) + args[1:]
+                try:
+                    cl._kraken_ios_scrubbed = int(
+                        getattr(cl, "_kraken_ios_scrubbed", 0)) + 1
+                except Exception:  # noqa: BLE001
+                    pass
+            if isinstance(cleaned, (str, dict)):
+                try:
+                    cl._kraken_ios_last_body = cleaned
+                except Exception:  # noqa: BLE001
+                    pass
+                if "configure_to_clips" in str(url):
+                    try:
+                        cl._kraken_ios_last_configure = (
+                            _parse_signed_body(cleaned) if isinstance(cleaned, str)
+                            else cleaned)
+                    except Exception:  # noqa: BLE001
+                        pass
+            try:
+                cl._kraken_ios_last_report = {"removed": removed, "url": str(url)}
+            except Exception:  # noqa: BLE001
+                pass
+        return post(url, *args, **kwargs)
+
+    try:
+        private.post = _wrapped
+        cl._kraken_ios_configure = True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("iOS: перехват configure не встал: %s", exc)
+    return None
+
+
+def _wrap_clip_upload(cl, transcode_wait, should_stop=None, on_step=None) -> None:
+    """Пауза транскодинга перед первым configure (как у нативного iPhone)."""
+    original = getattr(cl, "clip_upload", None)
+    if not callable(original) or getattr(cl, "_kraken_ios_clip_wrapped", False):
+        return
+    try:
+        low = float(transcode_wait[0])
+        high = float(transcode_wait[1])
+    except (TypeError, ValueError, IndexError):
+        low, high = TRANSCODE_WAIT
+
+    def _clip_upload(*args, **kwargs):
+        if callable(should_stop) and should_stop():
+            raise RuntimeError("операция остановлена пользователем")
+        delay = random.uniform(low, high)
+        try:
+            current = float(kwargs.get("configure_timeout") or 0)
+        except (TypeError, ValueError):
+            current = 0.0
+        kwargs["configure_timeout"] = max(current, delay)
+        return original(*args, **kwargs)
+
+    try:
+        cl.clip_upload = _clip_upload
+        cl._kraken_ios_clip_wrapped = True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("iOS: обёртка clip_upload не встала: %s", exc)
+
+
+def install(cl, *, token: str, transcode_wait=TRANSCODE_WAIT,
+            app_id: str = "", should_stop=None, on_step=None,
+            account: dict | None = None) -> bool:
+    """
+    Включает нативный iOS-протокол загрузки на КОНКРЕТНОМ клиенте.
+
+    Правки только на экземпляре: Android-аккаунты в том же процессе
+    продолжают работать как раньше. Возвращает True, если протокол встал.
+    """
+    token = ios.extract_token(token) or str(token or "")
+    try:
+        mask = prepare_ios_client(cl, token, account=account, app_id=app_id)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("iOS: протокол загрузки не встал: %s", exc)
+        return False
+
+    _wrap_clip_upload(cl, transcode_wait, should_stop=should_stop, on_step=on_step)
+
+    try:
+        cl._kraken_ios_upload = True
+        cl._kraken_ios_token = token
+    except Exception:  # noqa: BLE001
+        pass
+
+    if on_step:
+        device = mask.get("device") or {}
+        model = mask.get("model") or "?"
+        ios_ver = device.get("android_release") or "?"
+        ig_ver = device.get("app_version") or ""
+        text = f"устройство из сессии: {model} · iOS {ios_ver}"
+        if ig_ver:
+            text += f" · IG {ig_ver}"
+        try:
+            on_step(text)
+        except Exception:  # noqa: BLE001
+            pass
+    return True
+
+
+def assert_payload(payload: dict, token: str = "") -> dict:
+    """
+    Проверяет тело configure перед отправкой.
+
+    Возвращает `{"ok", "problems", "uuids_match"}`: ok — тела без
+    Android-полей и с родными uuids; uuids_match — `_uuid`/`device_id`
+    совпали с Base64-сессией 1-в-1.
+    """
+    problems: list[str] = []
+    blob = json.dumps(payload, ensure_ascii=False)
+    for field in ANDROID_FIELDS:
+        if f'"{field}"' in blob:
+            problems.append(f"в теле осталось поле {field}")
+
+    tok = ios.extract_token(token) or str(token or "")
+    native = ios.uuids_from_token(tok) if tok else {}
+    uuids_match = True
+    for body_key, token_key in (("_uuid", "uuid"), ("device_id", "device_id")):
+        want = native.get(token_key)
+        got = payload.get(body_key)
+        if not got:
+            problems.append(f"в теле нет {body_key}")
+        elif want and str(got) != str(want):
+            uuids_match = False
+            problems.append(f"{body_key} не совпал с сессией")
+    return {"ok": not problems, "problems": problems, "uuids_match": uuids_match}
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Нативная iOS-цепочка загрузки Reels: видео → обложка → публикация
+# ═══════════════════════════════════════════════════════════════════
+#
+# Живой HTTP-лог v2.1.6 показал, откуда брался `403 login_required` на
+# ВСЕХ POST: перед заливом уходил JSON-запрос на `/rupload_igvideo/{id}`
+# с `content-type=application/json`, `x-entity-type=application/json` и
+# ПУСТЫМ `x-instagram-rupload-params`. В API Instagram такой
+# инициализации нет — адрес принимает только бинарные байты медиа.
+# Цепочка публикации делает:
+#   1. GET + POST /rupload_igvideo/{upload_id}          — ролик (MP4);
+#   2. GET + POST /rupload_igphoto/{upload_id}_0_{rand} — обложка (JPEG);
+#   3. POST /api/v1/media/configure_to_clips/?video=1  — публикация.
+
+
+def cover_entity_name(upload_id: str, rand: str = "") -> str:
+    """
+    Имя сущности обложки: `{upload_id}_0_{rand}`.
+
+    Префикс `upload_id` обязателен — по нему сервер связывает обложку с
+    роликом; суффикс `_0_` — индекс сегмента, дальше случайный хвост.
+    """
+    tail = str(rand or "").strip() or uuid.uuid4().hex[:13]
+    return f"{upload_id}_0_{tail}"
+
+
+def upload_cover(cl, upload_id: str, image_bytes: bytes,
+                 video_meta: dict | None = None) -> dict:
+    """Шаг 2 — обложка Reels: `GET` + `POST /rupload_igphoto/{upload_id}_0_{rand}`."""
+    name = cover_entity_name(upload_id)
+    return cl.upload_photo(name, image_bytes, upload_id, video_meta)
+
+
+def upload_video_native(cl, upload_id: str, video_bytes: bytes,
+                        video_meta: dict,
+                        waterfall_id: str = "") -> dict:
+    """
+    Шаг 1 — сам ролик: pre-flight `GET` + `POST /rupload_igvideo/{upload_id}`.
+
+    Тело — сырые байты `.mp4`, `Content-Type: application/octet-stream`,
+    `X-Entity-Type: video/mp4`. JSON-инициализации здесь нет и быть не
+    может: её появление и давало 403 login_required.
+    """
+    entity = f"{upload_id}.mp4"
+    wf = str(waterfall_id or "").strip()
+    if not wf:
+        wf = str((getattr(cl, "uuids", {}) or {}).get("waterfall_id")
+                 or upload_id)
+    return cl.upload_video(entity, video_bytes, upload_id, wf, video_meta)
+
+
+def publish_reel(cl, upload_id: str, caption: str, video_meta: dict,
+                 session_uuids: dict | None = None, show_in_grid=None,
+                 tz_name: str = "") -> dict:
+    """Шаг 3 — публикация: `POST /api/v1/media/configure_to_clips/?video=1`."""
+    u = session_uuids
+    if u is None:
+        u = dict(getattr(cl, "uuids", {}) or {})
+    return cl.configure_clips(upload_id, caption, video_meta, u,
+                              show_in_grid=show_in_grid, tz_name=tz_name)
+
+
+def make_upload_id() -> str:
+    """Единый `upload_id` на все шаги залива — строкой миллисекунд."""
+    return str(int(time.time() * 1000))
+
+
+def extract_cover_frame(video_bytes: bytes) -> bytes:
+    """
+    Первый кадр ролика в JPEG — если своей обложки нет.
+
+    Обложка для Reels обязательна: без неё `configure_to_clips`
+    отклоняет клип. Кадр берём через ffmpeg (тот же путь, что и
+    `_ensure_thumb` в движке).
+    """
+    if not video_bytes:
+        return b""
+    import shutil
+    import tempfile
+    from . import media as _media
+    tmp = Path(tempfile.mkdtemp(prefix="kr_cover_"))
+    try:
+        src = tmp / "src.mp4"
+        src.write_bytes(video_bytes)
+        dst = tmp / "cover.jpg"
+        path, _how = _media.frame_for_upload(src, dst, 0.0)
+        data = Path(path).read_bytes()
+        return data if data else b""
+    except Exception as exc:  # noqa: BLE001
+        log.debug("обложка из кадра не собралась: %s", exc)
+        return b""
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# Признаки «видео ещё транскодируется» — такие ответы не роняют задачу,
+# а заставляют подождать и повторить configure.
+_TRANSCODE_MARKERS = (
+    "transcode not finished",
+    "transcode_not_finished",
+    "media_needs_reupload",
+    "please wait a few minutes",
+    "video not finished",
+    "not finished processing",
+    "processing",
+)
+
+
+def _is_transcode_pending(exc: Exception) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if any(marker in text for marker in _TRANSCODE_MARKERS):
+        return True
+    response = getattr(exc, "response", None)
+    status = int(getattr(response, "status_code", 0) or 0)
+    body = str(getattr(response, "text", "") or "").lower()
+    if status == 202:
+        return True
+    if status == 400 and any(marker in body for marker in _TRANSCODE_MARKERS):
+        return True
+    return False
+
+
+def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
+                  cover_bytes: bytes = b"", upload_id: str = "",
+                  waterfall_id: str = "", session_uuids: dict | None = None,
+                  transcode_wait=TRANSCODE_WAIT,
+                  configure_attempts: int = 5,
+                  show_in_grid=None, tz_name: str = "") -> dict:
+    """
+    Полный нативный конвейер Reels.
+
+    Порядок:
+      1. `upload_id` = строка миллисекунд, `waterfall_id` = uuid4;
+      2. ролик: `GET` + `POST /rupload_igvideo/{upload_id}`;
+      3. обложка с тем же `upload_id`: `GET` + `POST /rupload_igphoto/...`;
+      4. пауза транскодинга 3–6 с;
+      5. `configure_to_clips` — до 5 попыток с паузой 4–8 с, пока
+         Instagram отвечает «транскодирование не завершено».
+
+    JSON-ручка `/upload_settings/` не вызывается: нативная цепочка
+    инициализирует только бинарные rupload-ручки.
+    """
+    uid = str(upload_id or "").strip() or make_upload_id()
+    wf = str(waterfall_id or "").strip() or str(uuid.uuid4())
+    meta = dict(video_meta or {})
+    cover = cover_bytes or b""
+    if not cover:
+        cover = extract_cover_frame(video_bytes)
+
+    # Сначала отправляем само видео, затем связанную тем же upload_id
+    # обложку. Ни один шаг не использует веб-`/upload_settings/`.
+    upload_video_native(cl, uid, video_bytes, meta, wf)
+    upload_cover(cl, uid, cover, meta)
+
+    try:
+        low = float(transcode_wait[0])
+        high = float(transcode_wait[1])
+    except (TypeError, ValueError, IndexError):
+        low, high = TRANSCODE_WAIT
+    if high > 0:
+        time.sleep(random.uniform(low, high))
+
+    attempts = max(1, int(configure_attempts or 5))
+    last: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return publish_reel(cl, uid, caption, meta, session_uuids,
+                                show_in_grid=show_in_grid, tz_name=tz_name)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if not _is_transcode_pending(exc) or attempt >= attempts:
+                raise
+            delay = random.uniform(4.0, 8.0)
+            log.info("транскодинг не завершён — жду %.1fс (попытка %d/%d)",
+                     delay, attempt, attempts)
+            time.sleep(delay)
+    if last is not None:
+        raise last
+    raise RuntimeError("configure_to_clips не выполнен")
+
+
+
+
+
+def upload_reel(cl, *, upload_id: str, video_bytes: bytes,
+                cover_bytes: bytes, caption: str, video_meta: dict,
+                transcode_wait=TRANSCODE_WAIT, show_in_grid=None,
+                tz_name: str = "") -> dict:
+    """
+    Полная нативная цепочка Reels (ролик → обложка → публикация).
+
+    Возвращает тело ответа `configure_to_clips` (в нём `media_id`/`code`
+    опубликованного ролика). Между выгрузкой видео и публикацией — пауза
+    транскодинга, затем до 5 попыток configure с паузой 4–8 с.
+    """
+    return publish_reels(cl, video_bytes=video_bytes, caption=caption,
+                         video_meta=video_meta, cover_bytes=cover_bytes,
+                         upload_id=upload_id, transcode_wait=transcode_wait,
+                         show_in_grid=show_in_grid, tz_name=tz_name)
