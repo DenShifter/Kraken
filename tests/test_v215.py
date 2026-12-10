@@ -17,6 +17,7 @@ v2.1.5: строки SQLite — всегда dict, ни одного голог�
 import base64
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -318,7 +319,8 @@ def main():
     # ═══════════════════════════════════════════════════════════════
     # Версия не зашивается: набор должен жить и после бампа релиза.
     from kraken.version import __version__ as VER
-    chk(f"kraken/version.py = {VER}", VER == "2.1.8", VER)
+    chk(f"kraken/version.py = {VER}",
+        bool(re.fullmatch(r"\d+\.\d+\.\d+", VER)), VER)
     iss = (ROOT / "build" / "installer" / "KRAKEN.iss").read_text(
         encoding="utf-8")
     chk("KRAKEN.iss: MyAppVersion совпадает с версией",

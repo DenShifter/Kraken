@@ -1,7 +1,7 @@
 name: release
 
 # Релиз собирается на Windows при пуше тега v*:
-#   git tag v2.1.8 && git push origin v2.1.8
+#   git tag vX.Y.Z && git push origin vX.Y.Z
 # На выходе — KRAKEN-Setup-<версия>.exe, портативный zip и update.json,
 # приложенные к GitHub Release. Приложение берёт их же по
 # releases/latest/download/update.json.
