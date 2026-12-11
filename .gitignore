@@ -1,0 +1,82 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# --- Node (в репозиторий только package.json, не node_modules) ---
+node_modules/
+.npm/
+
+# --- Секреты / конфиги с токенами ---
+.env
+.env.*
+!.env.example
+*.session
+*.token
+cookies*.json
+*credentials*.json
+secrets*
+config.local.*
+*.key
+*.pem
+
+# --- Рантайм-данные KRAKEN (не коммитить) ---
+state.db
+state.db-*
+*.db
+*.sqlite*
+*.log
+/logs/
+/sessions/
+/accounts/
+/media/
+/output/
+/data/
+/creatives/
+/storage/
+/work/
+/tests/_koda_sess/
+/backup/
+/backups/
+tmp/
+*.bak
+*.backup
+*.old
+*.orig
+
+# --- Релизные артефакты ---
+*.zip
+*.exe
+*.msi
+build/dist/
+build/output/
+dist/
+
+# --- Тесты / кэши инструментов ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+htmlcov/
+coverage.xml
+
+# --- ОС / редакторы ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+# профиль нативного окна (WebView2/Edge) при запуске из исходников
+webview_profile/
+tmp/

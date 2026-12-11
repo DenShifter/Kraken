@@ -1,0 +1,395 @@
+"""
+kraken/ios_avatar.py — установка аватарки ЧИСТЫМ iOS-протоколом.
+
+Почему отдельный модуль
+-----------------------
+`cl.account_change_picture()` внутри legacy client делает так:
+
+    upload_id, _, _ = self.photo_rupload(Path(path))     # rupload_igphoto
+    self.native request("accounts/change_profile_picture/", ...)
+
+и `photo_rupload` кладёт в `X-Instagram-Rupload-Params` три Android-поля
+(`retry_context`, `xsharing_user_ids`, `is_sidecar`) — то, чего iOS-клиент
+не отправляет никогда. На iOS-сессии такой запрос расходится сам с собой:
+UA и UUID от iPhone, а параметры — от Android.
+
+Плюс legacy client молча возвращает результат, и в логе оставалось «аватар
+не сменён» даже когда запрос прошёл. Требование — явный результат:
+`✅ аватарка установлена: file.jpg` либо `⚠️ аватарка не установлена: HTTP …`.
+
+Здесь оба шага сделаны нативно через наш curl_cffi-транспорт:
+  1. `rupload_igphoto` — чистые iOS-параметры, родные UUID;
+  2. `POST /api/v1/accounts/change_profile_picture/` — upload_id + uuids.
+
+Никаких Android-полей, никакого `requests`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlencode
+
+from . import ios_session as ios
+from . import ios_upload, tls
+
+log = logging.getLogger("kraken.ios_avatar")
+
+# Родные iOS-параметры загрузки фото. Ни retry_context, ни
+# xsharing_user_ids, ни is_sidecar — их отправляет только Android.
+IOS_PHOTO_ENTITY = "image/jpeg"
+
+
+def _image_bytes(path: Path) -> tuple[bytes, str]:
+    """
+    Готовит картинку к загрузке.
+
+    Аватарка Instagram — всегда JPEG 1:1 не больше 1080 по стороне.
+    Если файл уже подходит, отдаём как есть (без перекодирования, чтобы
+    не портить качество); иначе — мягкая уникализация размера и
+    метаданных без искажения картинки.
+    """
+    data = Path(path).read_bytes()
+    suffix = Path(path).suffix.lower()
+    try:
+        from PIL import Image
+    except Exception:  # noqa: BLE001
+        return data, ("image/png" if suffix == ".png" else IOS_PHOTO_ENTITY)
+
+    import io as _io
+    try:
+        img = Image.open(_io.BytesIO(data))
+        img.load()
+    except Exception:  # noqa: BLE001
+        return data, IOS_PHOTO_ENTITY
+
+    w, h = img.size
+    changed = suffix not in (".jpg", ".jpeg")
+    # квадрат и 1080 — то, что ждёт профиль
+    if abs(w - h) > 2:
+        side = min(w, h)
+        left = (w - side) // 2
+        top = (h - side) // 2
+        img = img.crop((left, top, left + side, top + side))
+        changed = True
+    if max(img.size) > 1080:
+        img = img.resize((1080, 1080), Image.LANCZOS)
+        changed = True
+    if not changed:
+        return data, IOS_PHOTO_ENTITY
+
+    buf = _io.BytesIO()
+    quality = random.randint(92, 96)
+    img.convert("RGB").save(buf, format="JPEG", quality=quality,
+                            optimize=True, progressive=True)
+    return buf.getvalue(), IOS_PHOTO_ENTITY
+
+
+def _rupload_params(upload_id: str) -> dict:
+    """Параметры iOS-загрузки фото — только то, что шлёт iPhone."""
+    return {
+        "upload_id": upload_id,
+        "media_type": "1",
+        # сжатие задаёт сам iPhone, lib «moz» — Android-штука
+        "image_compression": json.dumps(
+            {"lib_name": "ios", "lib_version": "1.0", "quality": "90"}),
+    }
+
+
+def upload_photo(session, path: Path, *, token: str = "",
+                 account: dict | None = None, app_id: str = "",
+                 dump: bool = True) -> str:
+    """
+    Шаг 1: `rupload_igphoto` нативно. Возвращает upload_id.
+
+    `session` — наша IosSession (kraken.tls.IosSession), уже с прокси
+    и заголовками сессии.
+    """
+    # Прокси — забота транспорта сессии: IosSession не создаётся без
+    # прокси, а у legacy-клиента прокси уже прописан в сесии. Поэтому
+    # здесь только предупреждение, а не отказ: иначе нативный rupload
+    # не работал бы на клиентах без своего proxy-атрибута.
+    if not getattr(session, "proxy", None) and not getattr(session, "proxies", None):
+        log.warning("аватарка: у сессии нет явного прокси — идём через транспорт сессии")
+    path = Path(path)
+    data, mime = _image_bytes(path)
+    upload_id = str(int(time.time() * 1000))
+    waterfall = str(uuid.uuid4())
+    name = f"{upload_id}_0_{random.randint(1000000000, 9999999999)}"
+
+    params = _rupload_params(upload_id)
+    headers = {
+        "X-Instagram-Rupload-Params": json.dumps(params, separators=(",", ":")),
+        "X_FB_PHOTO_WATERFALL_ID": waterfall,
+        "X-Entity-Type": mime,
+        "Offset": "0",
+        "X-Entity-Name": name,
+        "X-Entity-Length": str(len(data)),
+        "Content-Type": "application/octet-stream",
+        "Accept-Encoding": "gzip",
+    }
+    app_id = str(app_id or "").strip() or ios.APP_ID_IOS
+    headers["X-IG-App-ID"] = app_id
+    source_headers = getattr(session, "headers", {}) or {}
+    for key in ("Authorization", "X-IG-WWW-Claim", "ig-u-rur"):
+        value = source_headers.get(key)
+        if value:
+            headers[key] = str(value)
+    if token:
+        bearer = str(token).strip()
+        headers["Authorization"] = (bearer if bearer.lower().startswith("bearer ")
+                                     else "Bearer " + bearer)
+    rur = headers.get("ig-u-rur", "")
+    if rur:
+        headers["ig-u-rur"] = ios.clean_cookie_value(rur)
+
+    # A legacy session can already contain browser cookies. Remove sessionid
+    # before the photo request; the IGT bearer is the native auth mechanism.
+    jar = getattr(session, "cookies", None)
+    ios.prune_cookie_jar(jar, ios.NATIVE_COOKIE_ALLOWLIST)
+
+    url = f"https://i.instagram.com/rupload_igphoto/{name}"
+    if dump:
+        ios_upload.dump_ios_request(url, method="POST", headers=headers,
+                                    params=params, body=data,
+                                    tag="аватарка: rupload_igphoto")
+    # Медиа через прокси не укладывается в 30–90 с: ролики 20–30 МБ
+    # на живом прогоне рвались ровно на 30 000 мс. Для загрузок —
+    # единый медиа-таймаут (180 с), для API — 30 с (см. kraken.tls).
+    resp = session.post(url, headers=headers, data=data,
+                        timeout=tls.MEDIA_TIMEOUT)
+    if resp.status_code >= 400:
+        raise RuntimeError(
+            f"rupload_igphoto HTTP {resp.status_code}: {resp.text[:160]}")
+    return upload_id
+
+
+def upload_photo_via_client(client, path: Path, *, token: str = "",
+                            on_step=None, dump: bool = True) -> str:
+    """
+    Шаг 1 для аватара через ТУ ЖЕ сессию, что льёт Reels.
+
+    Почему так, а не своим /rupload_igphoto.
+
+    На живом прогоне: `rupload_igphoto HTTP 403: login_required` на
+    аватарке, и сразу же тот же самый клиент успешно залил Reels через
+    cl.private. Значит дело не в сессии и не в токене — дело в запросе.
+
+    Свой запрос собирался «руками»: X-Entity-Type, Offset, X-Entity-Name,
+    X_FB_PHOTO_WATERFALL_ID и никакого подписанного тела. legacy client для
+    фото делает больше: photo_rupload() кладёт в заголовки
+    rupload-параметры запроса (_uuid, _uid, _csrftoken, _hmac) и
+    отправляет ровно тот набор, который Instagram принимает в этом
+    аккаунте — потому что этот клиент уже авторизован и заливал этим
+    путём обложки.
+
+    Поэтому грузим НАТИВНЫМ методом legacy client на cl.private: один
+    формат заголовков с обложкой Reels, одна авторизация, никакого
+    расхождения.
+
+    Возвращает upload_id (строку). Бросает исключение при отказе.
+    """
+    path = Path(path)
+    data, mime = _image_bytes(path)
+    say = on_step or (lambda text, level="info": None)
+
+    # 1) нативный rupload средствами legacy client (тот же, что у обложек)
+    #
+    # ВАЖНО про сигнатуру: photo_rupload(path, upload_id="", to_album,
+    # for_story, resize_mode) возвращает КОРТЕЖ (upload_id, width, height),
+    # а не строку. Прежняя запись «photo_rupload(path, to_story=False)»
+    # упала бы с TypeError: такого параметра нет.
+    try:
+        res = client.photo_rupload(path)
+        upload_id = ""
+        if isinstance(res, (tuple, list)) and res:
+            upload_id = str(res[0] or "")
+        elif res:
+            upload_id = str(res)
+        if upload_id:
+            if dump:
+                say(f"аватарка: фото загружено нативным rupload "
+                    f"(upload_id {upload_id})", "info")
+            return upload_id
+    except Exception as exc:  # noqa: BLE001
+        # Не глотаем: пробуем резервный путь и сообщаем причину
+        say(f"аватарка: нативный rupload не принял фото "
+            f"({str(exc)[:120]}) — пробую напрямую", "warn")
+
+    # 2) резерв: свой запрос по тем же правилам, что и у нативного
+    #    (используется, только если photo_rupload недоступен)
+    session = getattr(client, "private", None)
+    if session is None or not hasattr(session, "post"):
+        raise RuntimeError("нет приватной сессии")
+    return upload_photo(session, path, token=token, account=None,
+                        app_id=str(getattr(client, "app_id", "") or ""),
+                        dump=dump)
+
+
+def set_profile_picture(client, path: Path, *, token: str = "",
+                        on_step=None, dump: bool = True) -> dict:
+    """
+    Ставит аватарку нативно. Возвращает {"ok": bool, "file": str,
+    "upload_id": str, "error": str}.
+
+    Никакого тихого пропуска: любая неудача возвращается с точной
+    причиной, а вызывающий обязан записать её в лог.
+    """
+    path = Path(path)
+    out = {"ok": False, "file": path.name, "upload_id": "", "error": ""}
+
+    def say(text: str, level: str = "info") -> None:
+        if on_step:
+            try:
+                on_step(text, level)
+            except Exception:  # noqa: BLE001
+                pass
+
+    session = getattr(client, "private", None)
+    if session is None or not hasattr(session, "post"):
+        out["error"] = "нет приватной сессии"
+        return out
+
+    app_id = ""
+    try:
+        app_id = str(getattr(client, "app_id", "") or "")
+    except Exception:  # noqa: BLE001
+        app_id = ""
+    if not app_id:
+        app_id = ios.APP_ID_IOS
+
+    # NativeIosClient owns both requests: rupload_igphoto (media_type=1,
+    # Bearer/routing headers, technical-cookie allowlist) and the signed,
+    # URL-encoded change_profile_picture form with the same upload_id.
+    if isinstance(client, tls.NativeIosClient):
+        try:
+            data, _mime = _image_bytes(path)
+            upload_id = str(int(time.time() * 1000))
+            client.change_profile_picture(data, upload_id)
+            out["upload_id"] = upload_id
+            out["ok"] = True
+            say(f"✅ аватарка установлена: {path.name}", "info")
+            return out
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = f"change_profile_picture: {exc}"
+            say(f"⚠️ аватарка не установлена: {out['error'][:160]}", "warn")
+            return out
+
+    try:
+        # Грузим нативной сессией клиента — тем же путём, что работает
+        # для обложки Reels. Свой «ручной» rupload остался резервом.
+        upload_id = upload_photo_via_client(
+            client, path, token=token, on_step=say, dump=dump)
+        out["upload_id"] = upload_id
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"загрузка фото: {exc}"
+        say(f"⚠️ аватарка не установлена: {out['error'][:160]}", "warn")
+        return out
+
+    # ── шаг 2: переключение аватарки ──
+    # upload_id должен успеть закрепиться на стороне IG. Используем ту же
+    # private-сессию, чтобы сохранить Bearer и routing headers ответа rupload.
+    should_stop = getattr(client, "should_stop", None)
+    deadline = time.monotonic() + random.uniform(1.5, 3.0)
+    while time.monotonic() < deadline:
+        if callable(should_stop) and should_stop():
+            out["error"] = "операция остановлена пользователем"
+            return out
+        time.sleep(min(0.5, deadline - time.monotonic()))
+    body = {"use_fbuploader": "true", "upload_id": upload_id}
+    # Родные идентификаторы устройства — как у нативного клиента.
+    #
+    # Источник №1 — то, что положил prepare_ios_client (uuids из дампа).
+    # Источник №2 — токен: аргумент `token` передаётся сюда именно для
+    # этого случая. Раньше он принимался и не использовался, и если
+    # клиент собирался другим путём (без prepare_ios_client), _uuid в
+    # теле отсутствовал — Instagram отвечал 400 на смену аватарки.
+    try:
+        uuids = dict(getattr(client, "_kraken_ios_uuids", {}) or {})
+        if not (uuids.get("uuid") and uuids.get("device_id")):
+            tok = ios.extract_token(token) if token else ""
+            if tok:
+                from_tok = ios.uuids_from_token(tok)
+                for key, value in from_tok.items():
+                    if value and not uuids.get(key):
+                        uuids[key] = str(value)
+                log.debug("аватарка: uuids взяты из токена (%s)",
+                          ", ".join(sorted(from_tok)))
+        if uuids.get("uuid"):
+            body["_uuid"] = str(uuids["uuid"])
+        if uuids.get("device_id"):
+            body["device_id"] = str(uuids["device_id"])
+    except Exception as exc:  # noqa: BLE001
+        log.debug("аватарка: uuids не собраны: %s", exc)
+
+    try:
+        jar = getattr(session, "cookies", None)
+        ios.prune_cookie_jar(jar, ios.NATIVE_COOKIE_ALLOWLIST)
+        # Last payload scrub is shared with the native signed-form path.
+        try:
+            from .ios_upload import scrub_payload
+            body = scrub_payload(body)
+        except Exception:  # noqa: BLE001
+            pass
+        # Native request forms signed_body + urlencode. Direct fallback does
+        # the same explicitly instead of sending a plain Python dict.
+        request = getattr(client, "native request", None)
+        if callable(request):
+            resp = request("accounts/change_profile_picture/", data=body,
+                           with_signature=True)
+        else:
+            auth = getattr(client, "authorization_data", {}) or {}
+            bearer = (auth.get("authorization") or auth.get("Authorization")
+                      or (getattr(session, "headers", {}) or {}).get("Authorization"))
+            headers = dict(getattr(session, "headers", {}) or {})
+            if bearer:
+                bearer = str(bearer).strip()
+                headers["Authorization"] = (bearer if bearer.lower().startswith("bearer ")
+                                             else "Bearer " + bearer)
+            headers.update({"X-IG-App-ID": app_id,
+                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+            signed_body = "SIGNATURE." + json.dumps(
+                body, ensure_ascii=False, separators=(",", ":"))
+            form = urlencode({"signed_body": signed_body})
+            resp = session.post(
+                "https://i.instagram.com/api/v1/accounts/change_profile_picture/",
+                data=form, headers=headers, timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"change_profile_picture: {exc}"
+        say(f"⚠️ аватарка не установлена: {out['error'][:160]}", "warn")
+        return out
+
+    if dump:
+        ios_upload.dump_ios_request(
+            "https://i.instagram.com/api/v1/accounts/change_profile_picture/",
+            method="POST", headers={}, params=None,
+            body=body, tag="аватарка: change_profile_picture")
+
+    if isinstance(resp, dict) and str(resp.get("status") or "").lower() == "fail":
+        out["error"] = f"Instagram отказал: {resp.get('message', '')[:160]}"
+        say(f"⚠️ аватарка не установлена: {out['error']}", "warn")
+        return out
+
+    # Проверяем, что Instagram действительно принял: в ответе есть user
+    try:
+        status_code = int(getattr(resp, "status_code", 200) or 200)
+        if status_code >= 400:
+            text = str(getattr(resp, "text", "") or "")
+            out["error"] = f"HTTP {status_code}: {text[:160]}"
+            say(f"⚠️ аватарка не установлена: {out['error']}", "warn")
+            return out
+        payload = resp.json() if hasattr(resp, "json") else {}
+    except Exception:  # noqa: BLE001
+        payload = {}
+    if isinstance(payload, dict) and payload.get("status") == "fail":
+        out["error"] = f"Instagram отказал: {payload.get('message', '')[:120]}"
+        say(f"⚠️ аватарка не установлена: {out['error']}", "warn")
+        return out
+
+    out["ok"] = True
+    say(f"✅ аватарка установлена: {path.name}", "info")
+    return out

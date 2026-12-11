@@ -1,0 +1,46 @@
+instagrapi>=3.2.2
+PySocks>=1.7.1
+PyYAML>=6.0
+python-dotenv>=1.0.0
+Pillow>=10.0.0
+# numpy нужен дедупу ФОТО: подпись картинки и NCC-сравнение
+# (kraken/worker.py:_photo_sig, kraken/store.py:photo_sig_ncc).
+# Без него дедуп фото молча откатывается на pHash, а у него на фото
+# зазор всего 10 бит — дубли проскакивают. Не «опционально».
+numpy>=1.24.0
+fastapi>=0.110.0
+uvicorn>=0.27.0
+python-multipart>=0.0.9
+# httpx нужен только тестам: FastAPI TestClient (tests/test_v215.py) без
+# него не поднять. В приложение не импортируется, в сборку не попадает.
+httpx>=0.27.0
+requests>=2.31.0
+playwright>=1.40.0
+# TLS-отпечаток Safari/iOS и Chrome/Android для API-движка
+# (имитация ClientHello браузера).
+#
+# ВЕРСИЯ ВАЖНА: профили safari18_0_ios и chrome131 появились только в
+# curl_cffi 0.15+. На старых сборках Session(impersonate="safari18_0_ios")
+# падает, и отпечаток молча уходит в стандартный TLS Python — то самое
+# "curl_cffi missing", которое видно в логе. Сам instagrapi тоже требует
+# curl_cffi>=0.15.0, так что старая версия ломала бы и его.
+curl_cffi>=0.15.0
+# База часовых поясов для Windows: в Windows у Python нет системной tzdata,
+# поэтому zoneinfo.ZoneInfo("Europe/Kyiv") падает с ZoneInfoNotFoundError.
+# Без этого пакета задания не стартовали с «No time zone found with key».
+tzdata>=2024.1
+# Распаковка ответов Instagram в SafariImpAdapter (kraken/tls_fp.py).
+#
+# Instagram отдаёт zstd или brotli, если клиент попросил их в
+# Accept-Encoding. Адаптер собирает requests.Response вручную и поэтому
+# распаковывает тело сам — без этих пакетов ответ 200 приходит бинарным
+# мусором, и падение выглядит как «куки не подошли».
+#   brotli доступен колёсами для всех платформ, включая Windows;
+#   zstandard — референсная реализация, тоже с колёсами.
+brotli>=1.1.0
+zstandard>=0.22.0
+# Нативное окно Windows (WebView2) для десктопного запуска.
+# Без него kraken/window.py уходит в fallback msedge --app=.
+pywebview>=5.0
+# pythonnet — обёртка .NET для pywebview на Windows (CLR).
+pythonnet>=3.0

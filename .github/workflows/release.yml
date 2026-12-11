@@ -1,0 +1,89 @@
+name: release
+
+# Релиз собирается на Windows при пуше тега v*:
+#   git tag vX.Y.Z && git push origin vX.Y.Z
+# На выходе — KRAKEN-Setup-<версия>.exe, портативный zip и update.json,
+# приложенные к GitHub Release. Приложение берёт их же по
+# releases/latest/download/update.json.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  issues: write   # диагностика падения сборки пишет хвост лога в issue
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      # консоль Windows по умолчанию cp1252 — кириллица в print падает
+      # с UnicodeEncodeError, поэтому форсируем UTF-8
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Зависимости
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Inno Setup 6
+        run: choco install innosetup --yes --no-progress
+
+      # Шаги разнесены по отдельным задачам: падение видно по названию шага,
+      # а не по общей команде «python build/build_windows.py». Обёртка
+      # ci_step.sh при падении публикует хвост лога в issue — логи Actions
+      # из песочницы недоступны, а причину иначе не увидеть.
+      - name: 1/5 PyInstaller
+        shell: bash
+        run: bash build/ci_step.sh "1/5 PyInstaller" python build/build_windows.py --step pyinstaller
+
+      - name: 2/5 Файлы программы
+        shell: bash
+        run: bash build/ci_step.sh "2/5 Файлы программы" python build/build_windows.py --step files
+
+      - name: 3/5 Портативный архив
+        shell: bash
+        run: bash build/ci_step.sh "3/5 Портативный архив" python build/build_windows.py --step zip
+
+      - name: 4/5 Установщик Inno Setup
+        shell: bash
+        run: bash build/ci_step.sh "4/5 Установщик Inno Setup" python build/build_windows.py --step installer
+
+      - name: 5/5 Манифест update.json
+        shell: bash
+        run: bash build/ci_step.sh "5/5 Манифест update.json" python build/build_windows.py --step manifest
+
+      - name: Версия
+        id: ver
+        shell: pwsh
+        run: |
+          $v = python -c "import kraken; print(kraken.__version__)"
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          gh release create "v$v" `
+            --title "KRAKEN v$v" `
+            --generate-notes `
+            --verify-tag `
+            "build/dist/KRAKEN-Setup-$v.exe" `
+            "build/dist/KRAKEN-$v-win64.zip" `
+            build/dist/update.json

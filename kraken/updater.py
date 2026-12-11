@@ -1,0 +1,542 @@
+"""Обновление KRAKEN из GitHub Releases.
+
+Схема работы
+------------
+1. В релиз кладётся манифест ``update.json`` (этим же скриптом сборки).
+   Он доступен по стабильному адресу
+   ``https://github.com/DenShifter/Kraken/releases/latest/download/update.json``.
+2. При старте (если включена настройка «проверять при запуске») и по кнопке
+   в интерфейсе — фоновый ``check()`` сравнивает версии.
+3. Если версия новее, предлагаем обновиться: скачиваем portable-архив релиза,
+   сверяем SHA256 из манифеста.
+4. Запускается отдельный процесс ``KRAKENUpdater.exe`` (в сборке) или
+   ``kraken/update_helper.py`` (из исходников). Он ждёт выхода основного
+   процесса, распаковывает архив в папку программы и перезапускает её.
+
+Данные не трогаем: ``state.db``, ``sessions``, ``logs``, ``work``, ``creatives``,
+``storage`` и ``.env`` остаются на месте. В сборке они и так лежат в
+``%LOCALAPPDATA%\\KRAKEN`` (см. ``kraken/paths.py``), поэтому обновление заменяет
+только программу.
+
+Безопасность: ссылку и хеш берём только из HTTPS-манифеста релиза, архив
+проверяется по SHA256, в логи не попадают токены и cookie.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+from .paths import DATA_DIR, PROG_DIR
+from .version import __version__
+
+log = logging.getLogger("kraken.updater")
+
+REPO = "DenShifter/Kraken"
+MANIFEST_URL = f"https://github.com/{REPO}/releases/latest/download/update.json"
+RELEASES_PAGE = f"https://github.com/{REPO}/releases"
+USER_AGENT = f"KRAKEN-updater/{__version__}"
+
+CHECK_TIMEOUT = 10       # сек: проверка не должна вешать интерфейс
+DOWNLOAD_TIMEOUT = 600   # сек: архив может быть большим
+APPLY_GRACE = 60         # сек: сколько helper ждёт выхода основного процесса
+
+# То, что нельзя затирать при распаковке обновления.
+PROTECTED_TOP = {
+    "state.db", "state.db-wal", "state.db-shm",
+    "sessions", "logs", "work", "data", "creatives", "storage",
+    ".env", "node_modules", "__pycache__",
+}
+
+# ── кеш проверки и состояние фонового обновления ──────────────────
+_LOCK = threading.Lock()
+_LAST: dict | None = None
+_JOB: dict = {
+    "state": "idle",       # idle | checking | downloading | downloaded |
+                           # applying | restarting | up-to-date | error
+    "progress": 0,
+    "downloaded": 0,
+    "total": 0,
+    "version": "",
+    "zip": "",
+    "error": "",
+    "notes": "",
+}
+
+
+# ══════════════════════════════════════════════════════════════════
+# Версии
+# ══════════════════════════════════════════════════════════════════
+
+def current_version() -> str:
+    return __version__
+
+
+def parse_version(text: object) -> tuple[int, int, int]:
+    """『2.1.0』→ (2, 1, 0). Мусор и суффиксы («v2.1.0-beta») не роняют."""
+    nums = re.findall(r"\d+", str(text or ""))
+    vals = [int(x) for x in nums[:3]]
+    while len(vals) < 3:
+        vals.append(0)
+    return vals[0], vals[1], vals[2]
+
+
+def is_newer(latest: object, current: object) -> bool:
+    return parse_version(latest) > parse_version(current)
+
+
+# ══════════════════════════════════════════════════════════════════
+# Манифест и проверка
+# ══════════════════════════════════════════════════════════════════
+
+def _asset(manifest: dict, name: str) -> dict:
+    assets = manifest.get("assets") or {}
+    value = assets.get(name) or {}
+    if isinstance(value, str):
+        value = {"url": value}
+    return value if isinstance(value, dict) else {}
+
+
+def validate_manifest(manifest: object) -> tuple[str, dict, dict]:
+    """Разобрать манифест. Возвращает (версия, portable, installer)."""
+    if not isinstance(manifest, dict):
+        raise ValueError("манифест не JSON-объект")
+    version = str(manifest.get("version") or "").strip()
+    if not version:
+        raise ValueError("в манифесте нет version")
+    portable = _asset(manifest, "portable")
+    installer = _asset(manifest, "installer")
+    url = str(portable.get("url") or manifest.get("url") or "").strip()
+    if not url:
+        raise ValueError("в манифесте нет ссылки на portable-архив")
+    return version, portable, installer
+
+
+def fetch_manifest(url: str | None = None,
+                   timeout: int = CHECK_TIMEOUT) -> dict:
+    """Скачать update.json. Только HTTPS, без редиректов на чужие схемы."""
+    url = url or MANIFEST_URL
+    if not url.lower().startswith("https://"):
+        raise ValueError("манифест разрешён только по HTTPS")
+    req = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(1024 * 1024)          # манифест крошечный
+    return json.loads(raw.decode("utf-8"))
+
+
+def _set_cache(result: dict) -> None:
+    global _LAST
+    with _LOCK:
+        _LAST = dict(result)
+
+
+def cached_status() -> dict:
+    with _LOCK:
+        if _LAST is None:
+            return {
+                "ok": False, "state": "idle", "current": current_version(),
+                "latest": "", "available": False, "error": "",
+                "notes": "", "checked_at": 0,
+            }
+        return dict(_LAST)
+
+
+def check(force: bool = False, url: str | None = None) -> dict:
+    """Спросить GitHub, есть ли версия новее текущей."""
+    result = {
+        "ok": False,
+        "current": current_version(),
+        "latest": "",
+        "available": False,
+        "notes": "",
+        "published_at": "",
+        "manifest_url": url or MANIFEST_URL,
+        "portable_url": "",
+        "installer_url": "",
+        "sha256": "",
+        "size": 0,
+        "error": "",
+        "checked_at": time.time(),
+    }
+    try:
+        manifest = fetch_manifest(url)
+        latest, portable, installer = validate_manifest(manifest)
+        result.update(
+            ok=True,
+            latest=latest,
+            available=is_newer(latest, current_version()),
+            notes=str(manifest.get("notes") or ""),
+            published_at=str(manifest.get("published_at") or ""),
+            portable_url=str(portable.get("url") or ""),
+            installer_url=str(installer.get("url") or ""),
+            sha256=str(portable.get("sha256") or ""),
+            size=int(portable.get("size") or 0),
+        )
+    except Exception as exc:  # noqa: BLE001 — сеть может быть любой
+        # 404 — это не авария, а «релиза ещё не было». Показывать красную
+        # ошибку до первого релиза незачем: отвечаем «обновлений нет».
+        if getattr(exc, "code", None) == 404:
+            result.update(ok=True, available=False,
+                          notes="релизов пока нет — проверь позже")
+        else:
+            result["error"] = f"{type(exc).__name__}: {exc}"[:300]
+            log.warning("проверка обновлений не удалась: %s", exc)
+    _set_cache(result)
+    return result
+
+
+def background_check() -> dict:
+    """Обёртка для фонового потока при старте."""
+    try:
+        return check(force=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("фоновая проверка обновлений: %s", exc)
+        return {"ok": False, "error": str(exc)[:200]}
+
+
+# ══════════════════════════════════════════════════════════════════
+# Скачивание и проверка целостности
+# ══════════════════════════════════════════════════════════════════
+
+def verify_sha256(path: Path, expected: str) -> bool:
+    expected = str(expected or "").strip().lower()
+    if not expected:
+        # хеша нет — считаем, что проверить нечем; вызывающий решает сам
+        return True
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 256), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == expected
+
+
+def download(url: str, dest: Path, expected_sha256: str = "",
+             progress=None, timeout: int = DOWNLOAD_TIMEOUT) -> Path:
+    """Скачать файл, посчитать SHA256 на лету, при несовпадении — удалить."""
+    if not url.lower().startswith("https://"):
+        raise ValueError("архив обновления разрешён только по HTTPS")
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    digest = hashlib.sha256()
+    done = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                digest.update(chunk)
+                done += len(chunk)
+                if progress:
+                    try:
+                        progress(done, total)
+                    except Exception:  # noqa: BLE001
+                        pass
+    if expected_sha256 and digest.hexdigest() != expected_sha256.strip().lower():
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise ValueError("SHA256 не совпал: архив повреждён или подменён")
+    return dest
+
+
+# ══════════════════════════════════════════════════════════════════
+# Установка
+# ══════════════════════════════════════════════════════════════════
+
+def apply_zip(zip_path: Path, target_dir: Path) -> int:
+    """
+    Распаковать архив обновления в папку программы.
+
+    Только наложение: существующие файлы заменяются, но ничего лишнего не
+    удаляется. Пользовательские данные (``state.db``, ``sessions``, ``logs``,
+    ``work``, ``creatives``, ``storage``, ``.env``) пропускаются полностью —
+    обновление не имеет к ним отношения.
+    """
+    target = Path(target_dir).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    running_exe = ""
+    if getattr(sys, "frozen", False):
+        try:
+            running_exe = os.path.normcase(os.path.abspath(sys.executable))
+        except (OSError, TypeError):
+            pass
+    applied = 0
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            if name.endswith("/"):
+                continue
+            parts = [p for p in name.split("/") if p not in ("", ".")]
+            if not parts:
+                continue
+            if parts[0] in PROTECTED_TOP:
+                continue
+            if "__pycache__" in parts:
+                continue
+            if parts[-1].endswith((".pyc", ".pyo")):
+                continue
+            if any(p.startswith("..") for p in parts):
+                continue
+            out = target.joinpath(*parts)
+            # Не пытаться перезаписать образ, из которого запущен helper.
+            # В штатном обновлении он копируется в DATA_DIR (вне программы),
+            # но этот guard защищает старый/ручной запуск из папки установки.
+            if running_exe and os.path.normcase(os.path.abspath(str(out))) == running_exe:
+                continue
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(out, "wb") as fh:
+                shutil.copyfileobj(src, fh)
+            applied += 1
+    return applied
+
+
+def _pid_alive(pid: int) -> bool:
+    """Жив ли процесс с таким PID (0/отрицательные — «не ждать»)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            query = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
+            kernel = ctypes.windll.kernel32
+            handle = kernel.OpenProcess(query, False, pid)
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def wait_for_pid(pid: int, timeout: int = APPLY_GRACE) -> bool:
+    """Дождаться выхода процесса. True — вышел (или уже не было)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.4)
+    return not _pid_alive(pid)
+
+
+def _spawn_detached(cmd: list[str]):
+    kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, close_fds=True)
+    if os.name == "nt":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0)
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        kwargs["creationflags"] = flags
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(cmd, **kwargs)
+
+
+def _relaunch(target: Path) -> None:
+    """Перезапустить программу после обновления."""
+    target = Path(target)
+    if os.name == "nt":
+        exe = target / "KRAKEN.exe"
+        if exe.is_file():
+            _spawn_detached([str(exe)])
+            return
+    bat = target / "start.bat"
+    if bat.is_file():
+        _spawn_detached(["cmd.exe", "/c", str(bat)])
+        return
+    sh = target / "start.sh"
+    if sh.is_file():
+        _spawn_detached(["bash", str(sh)])
+        return
+    py = target / "run.py"
+    if py.is_file():
+        _spawn_detached([sys.executable, str(py)])
+
+
+def schedule_apply(zip_path: Path, target_dir: Path,
+                   wait_pid: int | None = None) -> list[str]:
+    """
+    Запустить helper, который подождёт выхода основного процесса и обновит файлы.
+
+    В Windows-пакете helper лежит в папке программы, но запускать его оттуда
+    нельзя: Windows блокирует исполняемый файл, и он не сможет наложить архив
+    на самого себя. Копируем helper в DATA_DIR и запускаем копию. В portable
+    ZIP он называется ``KRAKENUpdater.bootstrap.exe`` — это также позволяет
+    старым версиям обновиться, не перезаписывая уже запущенный helper.
+    """
+    zip_path = Path(zip_path).resolve()
+    target = Path(target_dir).resolve()
+    if wait_pid is None:
+        wait_pid = os.getpid()
+
+    helper_names = (("KRAKENUpdater.bootstrap.exe", "KRAKENUpdater.exe")
+                    if os.name == "nt" else
+                    ("KRAKENUpdater.bootstrap", "KRAKENUpdater"))
+    updater_exe = next((target / name for name in helper_names
+                        if (target / name).is_file()), None)
+    if updater_exe is not None:
+        helper_dir = DATA_DIR / "update-helper"
+        helper_dir.mkdir(parents=True, exist_ok=True)
+        staged_name = "KRAKENUpdater.exe" if os.name == "nt" else "KRAKENUpdater"
+        staged_helper = helper_dir / staged_name
+        shutil.copy2(updater_exe, staged_helper)
+        cmd = [str(staged_helper), "--zip", str(zip_path),
+               "--target", str(target), "--wait-pid", str(wait_pid)]
+    elif getattr(sys, "frozen", False):
+        # Совместимость со старыми сборками, в которых helper не поставлялся.
+        cmd = [str(Path(sys.executable).resolve()), "--update-apply",
+               "--zip", str(zip_path), "--target", str(target),
+               "--wait-pid", str(wait_pid)]
+    else:
+        helper = PROG_DIR / "kraken" / "update_helper.py"
+        cmd = [sys.executable, str(helper), "--zip", str(zip_path),
+               "--target", str(target), "--wait-pid", str(wait_pid)]
+    _spawn_detached(cmd)
+    log.info("helper обновления запущен: %s", " ".join(cmd))
+    return cmd
+
+
+def helper_main(argv: list[str] | None = None) -> int:
+    """Точка входа KRAKENUpdater.exe / update_helper.py."""
+    import argparse
+    parser = argparse.ArgumentParser(description="Установка обновления KRAKEN")
+    # Старые сборки запускают главный exe с этим dispatch-флагом, после чего
+    # передают все аргументы сюда. Он не влияет на установку, только снимается
+    # argparse, чтобы legacy fallback не завершался с «unrecognized argument».
+    parser.add_argument("--update-apply", action="store_true",
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--zip", dest="zip_path")
+    # Старый --update-apply launcher передавал ZIP позиционно.
+    parser.add_argument("legacy_zip_path", nargs="?", help=argparse.SUPPRESS)
+    parser.add_argument("--target", default=str(PROG_DIR))
+    parser.add_argument("--wait-pid", type=int, default=0)
+    parser.add_argument("--no-relaunch", action="store_true")
+    args = parser.parse_args(argv)
+    args.zip_path = args.zip_path or args.legacy_zip_path
+    if not args.zip_path:
+        parser.error("нужен --zip <archive.zip>")
+
+    try:
+        if args.wait_pid > 0:
+            wait_for_pid(args.wait_pid)
+        applied = apply_zip(Path(args.zip_path), Path(args.target))
+        log.info("обновление установлено: файлов записано — %d", applied)
+        print(f"KRAKEN: обновление установлено ({applied} файлов)", flush=True)
+        if not args.no_relaunch:
+            _relaunch(Path(args.target))
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        log.exception("установка обновления не удалась")
+        print(f"KRAKEN: обновление НЕ удалось: {exc}", flush=True)
+        return 1
+
+
+# ══════════════════════════════════════════════════════════════════
+# Фоновое обновление из интерфейса
+# ══════════════════════════════════════════════════════════════════
+
+def job_status() -> dict:
+    with _LOCK:
+        return dict(_JOB)
+
+
+def _set_job(**fields) -> None:
+    with _LOCK:
+        _JOB.update(fields)
+
+
+def begin_update(apply: bool = True, exit_process: bool = True) -> dict:
+    """Начать проверку/скачивание/установку в фоновом потоке."""
+    with _LOCK:
+        if _JOB["state"] in ("checking", "downloading", "applying", "restarting"):
+            return {"ok": False, "error": "обновление уже идёт",
+                    "state": _JOB["state"]}
+        _JOB.update({
+            "state": "checking", "progress": 0, "downloaded": 0,
+            "total": 0, "version": "", "zip": "", "error": "", "notes": "",
+        })
+    threading.Thread(target=_update_worker, args=(apply, exit_process),
+                     daemon=True).start()
+    return {"ok": True, "state": "checking"}
+
+
+def _update_worker(apply: bool, exit_process: bool) -> None:
+    try:
+        _set_job(state="checking")
+        info = check(force=True)
+        if not info.get("ok"):
+            _set_job(state="error",
+                     error=info.get("error") or "проверка не удалась")
+            return
+        if not info.get("available"):
+            _set_job(state="up-to-date", version=info.get("current"))
+            return
+
+        url = info.get("portable_url") or ""
+        if not url:
+            _set_job(state="error", error="в манифесте нет ссылки на архив")
+            return
+
+        version = str(info.get("latest") or "unknown")
+        dest_dir = Path(tempfile.gettempdir()) / "KRAKEN-update"
+        dest = dest_dir / f"KRAKEN-{version}.zip"
+        expected = str(info.get("sha256") or "")
+        total = int(info.get("size") or 0)
+
+        def progress(done: int, size: int) -> None:
+            _set_job(downloaded=done, total=size or total,
+                     progress=int(done * 100 / (size or total or 1)))
+
+        _set_job(state="downloading", version=version,
+                 notes=info.get("notes") or "", total=total)
+        download(url, dest, expected_sha256=expected, progress=progress)
+
+        if not apply:
+            _set_job(state="downloaded", zip=str(dest), progress=100)
+            return
+
+        _set_job(state="applying", zip=str(dest), progress=100)
+        schedule_apply(dest, PROG_DIR, wait_pid=os.getpid())
+        _set_job(state="restarting")
+        # даём браузеру узнать статус и завершаем процесс: helper ждёт наш PID
+        time.sleep(0.5)
+        if exit_process:
+            os._exit(0)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("обновление не удалось")
+        _set_job(state="error",
+                 error=f"{type(exc).__name__}: {exc}"[:300])

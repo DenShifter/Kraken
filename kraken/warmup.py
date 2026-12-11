@@ -1,0 +1,300 @@
+"""Нативный iOS warmup поверх уже настроенного cl.private."""
+from __future__ import annotations
+
+import json
+import logging
+import random
+import time
+from typing import Any
+
+from . import tls
+from .engines.base import EngineError, ErrorKind, classify_exception
+
+log = logging.getLogger("kraken.warmup")
+
+
+class IosWarmupEngine:
+    def __init__(self, client, settings: dict | None = None, on_step=None):
+        self.cl = client
+        self.settings = settings or {}
+        self.on_step = on_step
+        self.stats = {"feed": 0, "stories": 0, "reels": 0,
+                      "seen": 0, "likes": 0, "comments": 0}
+        self.next_max_id = ""
+        self.successful_requests = 0
+        self.failures = []
+
+    def _say(self, text: str, level: str = "info") -> None:
+        if self.on_step:
+            self.on_step(text, "warmup", level)
+        else:
+            log.log(logging.ERROR if level == "error" else
+                    logging.WARNING if level == "warn" else logging.INFO, text)
+
+    def _url(self, endpoint: str, version: str = "v1") -> str:
+        return f"https://i.instagram.com/api/{version}/{endpoint.lstrip('/')}"
+
+    def _response_json(self, response) -> dict:
+        tls.sync_session_headers(self.cl, response)
+        try:
+            value = response.json()
+            return value if isinstance(value, dict) else {}
+        except Exception:
+            return {}
+
+    def _log_response(self, method: str, endpoint: str, response, data: dict) -> None:
+        status = int(getattr(response, "status_code", 0) or 0)
+        count = self._count_items(data)
+        if response is None:
+            # Ответа как объекта нет, но запрос прошёл через `_form`.
+            self._say(f"warmup: {method} {endpoint} -> ok; items={count}")
+            return
+        if status >= 400 or not data:
+            body = str(getattr(response, "text", "") or "")[:300]
+            self._say(f"warmup: {method} {endpoint} -> {status or 'empty'}; "
+                      f"items={count}; body={body}", "warn")
+        else:
+            self._say(f"warmup: {method} {endpoint} -> {status}; items={count}")
+
+    @staticmethod
+    def _count_items(value) -> int:
+        if isinstance(value, list):
+            return len(value)
+        if not isinstance(value, dict):
+            return 0
+        total = 0
+        for key in ("items", "feed_items", "sections", "sectional_items", "tray", "reels"):
+            node = value.get(key)
+            if isinstance(node, list):
+                total += len(node)
+        return total
+
+    def _get(self, endpoint: str, params: dict | None = None) -> dict:
+        try:
+            response = self.cl.private.get(self._url(endpoint), params=params or {})
+        except Exception as exc:
+            raise classify_exception(exc) from exc
+        self.successful_requests += 1 if response.status_code < 400 else 0
+        data = self._response_json(response)
+        self._log_response("GET", endpoint, response, data)
+        if response.status_code >= 400 or not data:
+            self._soft_error("GET", endpoint, response.status_code)
+        return data
+
+    def _post_form(self, endpoint: str, data: dict | None = None,
+                   *, version: str = "v1", json_body: bool = False) -> dict:
+        """
+        POST в нативный iOS Mobile API.
+
+        Приоритет — исправленный iOS POST: `NativeIosClient._form()` ставит
+        `Authorization: Bearer IGT:2:`, строгий
+        `Content-Type: application/x-www-form-urlencoded; charset=UTF-8` и тело
+        `signed_body=SIGNATURE.<json>`. Раньше здесь был прямой
+        `cl.private.post(data=dict)`: тело уходило обычной формой, без
+        signed_body, и Instagram отвечал 403 login_required — исключение
+        глоталось, и в логе задания не оставалось ни строки.
+        """
+        payload = dict(data or {})
+        try:
+            from .ios_upload import scrub_payload
+            payload = scrub_payload(payload)
+        except Exception:  # noqa: BLE001
+            pass
+        uuids = getattr(self.cl, "_kraken_ios_uuids", {}) or {}
+        payload.setdefault("_uuid", uuids.get("uuid", getattr(self.cl, "uuid", "")))
+        payload.setdefault("device_id", uuids.get("device_id", ""))
+        payload.setdefault("phone_id", uuids.get("phone_id", ""))
+        if not json_body and hasattr(self.cl, "_form"):
+            try:
+                result = self.cl._form(endpoint, payload)
+                self.successful_requests += 1
+                self._log_response("POST", endpoint, None, result)
+                return result
+            except Exception as exc:
+                raise classify_exception(exc) from exc
+        headers = {"Content-Type": "application/json" if json_body else
+                   "application/x-www-form-urlencoded; charset=UTF-8"}
+        try:
+            response = self.cl.private.post(
+                self._url(endpoint, version),
+                data=(json.dumps(payload) if json_body else payload),
+                headers=headers)
+        except Exception as exc:
+            raise classify_exception(exc) from exc
+        self.successful_requests += 1 if response.status_code < 400 else 0
+        result = self._response_json(response)
+        self._log_response("POST", endpoint, response, result)
+        if response.status_code >= 400 or not result:
+            self._soft_error("POST", endpoint, response.status_code)
+        return result
+
+    def _soft_error(self, method, endpoint, status):
+        text = f"warmup: {method} {endpoint} → HTTP {status or 'empty'}"
+        # Причину видно в логе задания ВСЕГДА, а не только при 401/403:
+        # иначе «прогрев включён, а в логе ни строки» — ровно та жалоба,
+        # из-за которой этот шаг и переделывается.
+        self._say(text, "warn")
+        if int(status or 0) in (401, 403):
+            raise EngineError(text, ErrorKind.SESSION, retryable=True,
+                              short="iOS-сессия отклонена")
+
+    def _pause(self, lo: float, hi: float):
+        end = time.time() + random.uniform(float(lo), float(hi))
+        while time.time() < end:
+            should_stop = getattr(self, "should_stop", None)
+            if callable(should_stop) and should_stop():
+                raise EngineError("прогрев остановлен пользователем",
+                                  ErrorKind.UNKNOWN, retryable=False,
+                                  short="прогрев остановлен")
+            time.sleep(min(0.5, max(0.05, end - time.time())))
+
+    @staticmethod
+    def _media_pk(media) -> str:
+        if not isinstance(media, dict):
+            return ""
+        value = media.get("pk") or media.get("id") or media.get("media_id")
+        return str(value or "").split("_")[0]
+
+    @classmethod
+    def _media_items(cls, payload: dict) -> list[dict]:
+        """Extract unique Reel media objects from Mobile API response shapes."""
+        out, seen = [], set()
+
+        def walk(node, depth=0):
+            if depth > 10:
+                return
+            if isinstance(node, list):
+                for value in node:
+                    walk(value, depth + 1)
+                return
+            if not isinstance(node, dict):
+                return
+            for key in ("media", "media_or_ad", "media_with_ads", "clip", "node"):
+                child = node.get(key)
+                if isinstance(child, dict):
+                    pk = cls._media_pk(child)
+                    if pk and pk not in seen:
+                        seen.add(pk)
+                        out.append(child)
+            pk = cls._media_pk(node)
+            is_media = ("media_type" in node or "video_versions" in node
+                        or "image_versions2" in node or "code" in node)
+            if pk and is_media and pk not in seen:
+                seen.add(pk)
+                out.append(node)
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    walk(value, depth + 1)
+
+        walk(payload)
+        return out
+
+    def _write_seen_state(self, media_id: str, position_ms: int) -> bool:
+        now_ms = int(time.time() * 1000)
+        progress = [{"media_id": str(media_id),
+                     "position_ms": max(0, min(int(position_ms), 2**31 - 1)),
+                     "updated_at_ms": now_ms}]
+        result = self._post_form("clips/write_seen_state/", {
+            "impressions": json.dumps([str(media_id)], separators=(",", ":")),
+            "blend_impressions": "[]",
+            "progress_impressions": json.dumps(progress, separators=(",", ":")),
+        })
+        ok = str(result.get("status") or "").lower() == "ok"
+        if ok:
+            self.stats["seen"] += 1
+            self._say(f"warmup: write_seen_state подтверждён · media_id={media_id}")
+        else:
+            self._say("warmup: ошибка write_seen_state · "
+                      f"media_id={media_id} · status={result.get('status') or 'empty'} "
+                      f"· message={str(result.get('message') or '')[:120]}", "warn")
+        return ok
+
+    def run(self, mode: str = "startup") -> dict:
+        mode = mode or "startup"
+        if mode == "inter_post":
+            raise EngineError("межроликовый прогрев отключён: сессия уже подготовлена",
+                              ErrorKind.UNKNOWN, retryable=False,
+                              short="межроликовый прогрев отключён")
+        pmin = max(1, int(self.settings.get("warmup_posts_min", 3) or 1))
+        pmax = max(pmin, int(self.settings.get("warmup_posts_max", 7) or pmin))
+        vmin = max(1, int(self.settings.get("warmup_view_min", 4) or 1))
+        vmax = max(vmin, int(self.settings.get("warmup_view_max", 10) or vmin))
+        like_pct = max(0.0, min(100.0,
+            float(self.settings.get("warmup_like", 50) or 0)))
+        want = random.randint(pmin, pmax)
+        self._say("warmup: старт · нативные Reels · POST "
+                  "/api/v1/clips/discover/ · "
+                  f"просмотры {pmin}..{pmax}, длительность {vmin}..{vmax}с, "
+                  f"лайк {like_pct:g}%", "info")
+        payload = {"container_module": "clips_viewer_clips_tab",
+                   "seen_reels": "[]"}
+        try:
+            from .ios_upload import scrub_payload
+            payload = scrub_payload(payload)
+            clips = self._post_form("clips/discover/", payload)
+        except Exception as exc:  # noqa: BLE001
+            self._say(f"warmup: ошибка POST clips/discover/: "
+                      f"{type(exc).__name__}: {str(exc)[:180]}", "error")
+            raise
+
+        items = self._media_items(clips)
+        self.stats["feed"] = len(items)
+        if not items:
+            self._say("warmup: clips/discover вернул 0 медиа — "
+                      "ни один Reels не просмотрен", "error")
+            raise EngineError(
+                "нативный iOS-прогрев не выполнен: clips/discover вернул 0 медиа",
+                ErrorKind.UNKNOWN, retryable=True,
+                short="Reels прогрев не получил медиа")
+
+        for media in items[:want]:
+            if callable(getattr(self, "should_stop", None)) and self.should_stop():
+                raise EngineError("прогрев остановлен пользователем",
+                                  ErrorKind.UNKNOWN, retryable=False,
+                                  short="прогрев остановлен")
+            pk = self._media_pk(media)
+            if not pk:
+                continue
+            try:
+                view_seconds = random.uniform(vmin, vmax)
+                duration = float(media.get("video_duration") or
+                                 media.get("duration") or 0)
+                if duration > 0:
+                    view_seconds = min(view_seconds, duration)
+                self._pause(view_seconds, view_seconds)
+                self.stats["reels"] += 1
+                self._write_seen_state(pk, int(view_seconds * 1000))
+            except EngineError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._say(f"warmup: ошибка просмотра/seen для {pk}: "
+                          f"{type(exc).__name__}: {str(exc)[:140]}", "warn")
+
+            if like_pct and random.random() * 100 < like_pct:
+                try:
+                    result = self._post_form(f"media/{pk}/like/",
+                                             {"media_id": pk})
+                    if str(result.get("status") or "").lower() == "ok":
+                        self.stats["likes"] += 1
+                        self._say(f"warmup: лайк Reels подтверждён · {pk}")
+                    else:
+                        self._say(f"warmup: ошибка лайка Reels {pk} · "
+                                  f"status={result.get('status') or 'empty'} "
+                                  f"· message={str(result.get('message') or '')[:120]}",
+                                  "warn")
+                except Exception as exc:  # noqa: BLE001
+                    self._say(f"warmup: ошибка лайка Reels {pk}: "
+                              f"{type(exc).__name__}: {str(exc)[:140]}", "warn")
+
+        if self.stats["reels"] <= 0:
+            self._say("warmup: 0 пригодных Reels для просмотра", "error")
+            raise EngineError("нативный iOS-прогрев: 0 пригодных Reels",
+                              ErrorKind.UNKNOWN, retryable=True,
+                              short="нет Reels для просмотра")
+        self._say(f"warmup: готово · получено Reels {self.stats['feed']}, "
+                  f"просмотрено {self.stats['reels']}, "
+                  f"write_seen_state {self.stats['seen']}, "
+                  f"лайков {self.stats['likes']}", "info")
+        result = dict(self.stats)
+        result["ok"] = True
+        return result

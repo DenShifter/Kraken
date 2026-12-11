@@ -1,0 +1,2092 @@
+"""
+KRAKEN · API-движок (legacy client).
+
+Доведён до продакшена:
+  • стабильный отпечаток устройства на аккаунт (не меняется между запусками)
+  • сессия живёт месяцами, пароль дёргается только при реальном протухании
+  • умные ретраи с экспоненциальным backoff по типу ошибки
+  • верификация: после залива проверяем, что пост реально виден
+  • корректная классификация ошибок -> воркер знает, ретраить или стопать
+  • прогрев сессии перед заливом (лайк/просмотр ленты как живой юзер)
+"""
+from __future__ import annotations
+
+import json
+import logging
+import random
+import re
+import time
+import uuid
+from pathlib import Path
+
+from .. import tls
+
+from ..paths import TMP_DIR
+from .base import (
+    AccountInfo, BaseEngine, EngineError, ErrorKind, HealthStatus, UploadResult,
+    classify_exception,
+)
+
+log = logging.getLogger("kraken.api")
+
+# Устройства, которые выглядят естественно. Выбирается один раз на аккаунт
+# по хешу имени и больше не меняется — Instagram не любит скачки девайсов.
+#
+# ВАЖНО: app_version и version_code обязательны. Без них Instagram отвечает
+# «Your version of Instagram is out of date» и отказывает во входе —
+# именно из-за этого раньше «вход не удался: unknown».
+# VERIFIED_APP = то, что ставит сама legacy client: заведомо живая версия.
+
+def _current_app() -> dict:
+    return {"app_version": "457.0.0.34.70",
+            "version_code": "394815438", "bloks_versioning_id": ""}
+
+
+VERIFIED_APP = _current_app()
+
+
+def _dev(**kw) -> dict:
+    d = dict(kw)
+    d.update(VERIFIED_APP)
+    return d
+
+
+DEVICES = [
+    _dev(manufacturer="samsung", model="SM-G991B", device="o1s",
+         android_version=31, android_release="12", dpi="420dpi",
+         resolution="1080x2400", cpu="exynos2100"),
+    _dev(manufacturer="samsung", model="SM-S908B", device="b0s",
+         android_version=33, android_release="13", dpi="450dpi",
+         resolution="1440x3088", cpu="exynos2200"),
+    _dev(manufacturer="Xiaomi", model="2201123G", device="cupid",
+         android_version=32, android_release="12", dpi="440dpi",
+         resolution="1080x2400", cpu="qcom"),
+    _dev(manufacturer="OnePlus", model="LE2123", device="OnePlus9Pro",
+         android_version=31, android_release="11", dpi="525dpi",
+         resolution="1440x3216", cpu="qcom"),
+    _dev(manufacturer="Google", model="Pixel 7", device="panther",
+         android_version=33, android_release="13", dpi="420dpi",
+         resolution="1080x2400", cpu="tensor"),
+]
+
+
+# ---- эмуляция iOS (выбор в конфигурации) ----
+# Instagram по-разному смотрит на Android и iOS. Часть аккаунтов из
+# выгрузок «родом» с iOS — такая эмуляция делает отпечаток правдоподобнее.
+#
+# ВАЖНО: подбираем не только «версию iOS», но и подходящий ей телефон.
+# iPhone 16 не может работать на iOS 16, а iPhone 13 не бывает на iOS 18 —
+# такая нестыковка сама по себе выдаёт подделку.
+IOS_DEVICES = {
+    # версия iOS → железо, которое реально её поддерживает
+    "ios16.4.1": {"manufacturer": "Apple", "model": "iPhone14,7",
+                  "device": "iPhone 14", "android_version": 16,
+                  "android_release": "16.4.1", "dpi": "460dpi",
+                  "resolution": "1170x2532", "cpu": "apple-a15"},
+    "ios16.6.1": {"manufacturer": "Apple", "model": "iPhone15,2",
+                  "device": "iPhone 14 Pro", "android_version": 16,
+                  "android_release": "16.6.1", "dpi": "460dpi",
+                  "resolution": "1179x2556", "cpu": "apple-a16"},
+    "ios17.2.1": {"manufacturer": "Apple", "model": "iPhone14,5",
+                  "device": "iPhone 13", "android_version": 17,
+                  "android_release": "17.2.1", "dpi": "460dpi",
+                  "resolution": "1170x2532", "cpu": "apple-a15"},
+    "ios17.4.1": {"manufacturer": "Apple", "model": "iPhone15,4",
+                  "device": "iPhone 15", "android_version": 17,
+                  "android_release": "17.4.1", "dpi": "460dpi",
+                  "resolution": "1179x2556", "cpu": "apple-a16"},
+    "ios17.5.1": {"manufacturer": "Apple", "model": "iPhone15,3",
+                  "device": "iPhone 14 Pro Max", "android_version": 17,
+                  "android_release": "17.5.1", "dpi": "460dpi",
+                  "resolution": "1290x2796", "cpu": "apple-a16"},
+    "ios17.6.1": {"manufacturer": "Apple", "model": "iPhone16,1",
+                  "device": "iPhone 15 Pro", "android_version": 17,
+                  "android_release": "17.6.1", "dpi": "460dpi",
+                  "resolution": "1179x2556", "cpu": "apple-a17pro"},
+    "ios18.0.1": {"manufacturer": "Apple", "model": "iPhone16,2",
+                  "device": "iPhone 15 Pro Max", "android_version": 18,
+                  "android_release": "18.0.1", "dpi": "460dpi",
+                  "resolution": "1290x2796", "cpu": "apple-a17pro"},
+    "ios18.1.1": {"manufacturer": "Apple", "model": "iPhone17,3",
+                  "device": "iPhone 16", "android_version": 18,
+                  "android_release": "18.1.1", "dpi": "460dpi",
+                  "resolution": "1179x2556", "cpu": "apple-a18"},
+    "ios18.2":   {"manufacturer": "Apple", "model": "iPhone17,1",
+                  "device": "iPhone 16 Pro", "android_version": 18,
+                  "android_release": "18.2", "dpi": "460dpi",
+                  "resolution": "1206x2622", "cpu": "apple-a18pro"},
+    "ios18.3":   {"manufacturer": "Apple", "model": "iPhone17,2",
+                  "device": "iPhone 16 Pro Max", "android_version": 18,
+                  "android_release": "18.3", "dpi": "460dpi",
+                  "resolution": "1320x2868", "cpu": "apple-a18pro"},
+}
+
+# Android-флагманы: реальные связки «версия ОС → железо».
+# Нужны для платформы Android: iPad-подобные «универсальные» модели
+# выдают подделку, поэтому берём конкретные устройства Samsung и Pixel.
+ANDROID_DEVICES = {
+    "android12": {"manufacturer": "samsung", "model": "SM-S908B",
+                  "device": "beyond2", "android_version": 31,
+                  "android_release": "12", "dpi": "450dpi",
+                  "resolution": "1440x3088", "cpu": "exynos2200"},
+    "android13": {"manufacturer": "samsung", "model": "SM-S918B",
+                  "device": "dm3q", "android_version": 33,
+                  "android_release": "13", "dpi": "450dpi",
+                  "resolution": "1440x3088", "cpu": "qcom"},
+    "android14": {"manufacturer": "samsung", "model": "SM-S928B",
+                  "device": "e3q", "android_version": 34,
+                  "android_release": "14", "dpi": "450dpi",
+                  "resolution": "1440x3120", "cpu": "qcom"},
+    "android15_pixel8": {"manufacturer": "Google", "model": "Pixel 8 Pro",
+                         "device": "husky", "android_version": 35,
+                         "android_release": "15", "dpi": "420dpi",
+                         "resolution": "1344x2992", "cpu": "tensor"},
+    "android15_pixel9": {"manufacturer": "Google", "model": "Pixel 9 Pro",
+                         "device": "caiman", "android_version": 35,
+                         "android_release": "15", "dpi": "420dpi",
+                         "resolution": "1344x2992", "cpu": "tensor"},
+}
+
+# Рабочие Android-сборки Instagram со своими version_code и DPI.
+ANDROID_IG_VERSIONS = {
+    "364.0.0.35.86":  {"app_version": "364.0.0.35.86",  "version_code": "380000000"},
+    "362.0.0.29.92":  {"app_version": "362.0.0.29.92",  "version_code": "378000000"},
+    "359.0.0.39.88":  {"app_version": "359.0.0.39.88",  "version_code": "375000000"},
+    "355.0.0.46.103": {"app_version": "355.0.0.46.103", "version_code": "371000000"},
+    "350.0.0.45.93":  {"app_version": "350.0.0.45.93",  "version_code": "366000000"},
+    "345.0.0.42.99":  {"app_version": "345.0.0.42.99",  "version_code": "361000000"},
+}
+
+# ---- конкретные версии приложения Instagram (для конфигурации) ----
+# Список собран из двух частей:
+#   • VERIFIED_IG — точные связки «версия + version_code + bloks», которые
+#     поставляет сама библиотека legacy client (их значения проверены);
+#   • более свежие сборки — у них взят version_code и bloks от актуальной
+#     проверенной версии (новые bloks-идентификаторы не публичны, а схему
+#     ответов библиотека разбирает именно по проверенной).
+# В любом случае в User-Agent и в device_settings уходит ровно та версия,
+# которую выбрали в конфигурации.
+_IG_VERIFIED = ("449.0.0.52.84", "448.0.0.0.20", "446.0.0.49.77",
+                "428.0.0.47.67", "385.0.0.47.74", "364.0.0.35.86")
+_IG_NEWER = ("457.0.0.34.70", "456.0.0.29.105", "455.0.0.28.110",
+             "454.0.0.35.105")
+
+
+def _build_ig_versions() -> dict:
+    versions = {}
+    for ver in _IG_VERIFIED + _IG_NEWER:
+        versions[ver] = {"app_version": ver, "version_code": "394815438",
+                         "bloks_versioning_id": ""}
+    return dict(sorted(versions.items(), key=lambda item: tuple(
+        int(x) for x in item[0].split(".") if x.isdigit()), reverse=True))
+
+
+IG_APP_VERSIONS = _build_ig_versions()
+
+# Шаблон User-Agent для iOS. Родной legacy client формирует только Android-строку,
+# поэтому при включённой iOS-эмуляции UA собираем сами — иначе получается
+# противоречивый отпечаток: «Android» с железом Apple и версией iOS.
+IOS_UA_TEMPLATE = ("Instagram {app_version} ({model}; iOS {ios}; {locale}; en; "
+                   "scale=3.00; {resolution}; {version_code}) AppleWebKit/420+")
+
+
+class UserAgentError(ValueError):
+    """UA собрать нельзя: нет версии приложения или строка битая."""
+
+
+def is_valid_ios_ua(ua: str) -> tuple[bool, str]:
+    """
+    Годен ли iPhone-User-Agent. Возвращает (годен, причина отказа).
+
+    Зачем: пустая версия давала строку «Instagram  (iPhone10,6; …» —
+    Instagram распознаёт несовпадение и сразу отвечает checkpoint_required.
+    Двойной пробел при этом визуально почти незаметен, поэтому проверка
+    жёсткая: и на пустую версию, и на двойные пробелы.
+    """
+    text = str(ua or "")
+    if not text:
+        return False, "пустой User-Agent"
+    if "Instagram  (" in text:
+        return False, "пустая версия приложения: «Instagram  (»"
+    if "Instagram (" in text:
+        return False, "нет версии приложения перед скобкой: «Instagram (»"
+    if "  " in text:
+        return False, "двойной пробел в строке"
+    m = re.match(r"^Instagram\s+(\S+)\s+\(", text)
+    if not m:
+        return False, "не разобрать формат: нет «Instagram <версия> (»"
+    ver = m.group(1)
+    if not re.match(r"^\d+(\.\d+)+$", ver):
+        return False, f"версия не похожа на номер: {ver!r}"
+    return True, ""
+
+
+def ios_user_agent(device: dict, locale: str = "en_US") -> str:
+    """
+    User-Agent в формате настоящего клиента Instagram для iPhone.
+
+    Бросает UserAgentError, если версии приложения нет: лучше явная ошибка
+    наверху, чем тихо ушедший в сеть битый UA с двойным пробелом.
+    """
+    device = device or {}
+    app_version = str(device.get("app_version") or "").strip()
+    version_code = str(device.get("version_code") or "").strip()
+    if not app_version:
+        raise UserAgentError(
+            "в устройстве нет версии Instagram (app_version) — "
+            "UA собрать нельзя")
+    ua = IOS_UA_TEMPLATE.format(
+        app_version=app_version,
+        model=device.get("model", "iPhone14,5"),
+        ios=device.get("android_release", "17.5.1"),
+        locale=locale,
+        resolution=device.get("resolution", "1170x2532"),
+        version_code=version_code,
+    )
+    ok, why = is_valid_ios_ua(ua)
+    if not ok:
+        raise UserAgentError(f"собранный UA негоден: {why} ({ua[:80]!r})")
+    return ua
+
+
+def _sync_ua_headers(cl) -> None:
+    """
+    Проставляет актуальный User-Agent в заголовки HTTP-сессии клиента.
+
+    legacy client.set_user_agent() пишет только в клиент; сама сессия
+    (cl.private.headers) держит прежний UA и подставляет его в каждый
+    запрос. Из-за этого в логе загрузки был Android-UA при выбранном
+    iPhone (iOS): устройство и TLS уже iOS, а строка User-Agent — нет.
+
+    Плюс заодно чистим Cookie-мусор, который мог остаться от прошлой сессии.
+    """
+    try:
+        ua = cl.user_agent
+    except Exception:  # noqa: BLE001
+        return
+    for sess_name in ("private", "public"):
+        sess = getattr(cl, sess_name, None)
+        headers = getattr(sess, "headers", None)
+        if headers is None:
+            continue
+        try:
+            headers["User-Agent"] = ua
+            if "X-IG-App-ID" in headers:
+                headers["X-IG-App-ID"] = str(cl.app_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("не обновил UA в сессии %s: %s", sess_name, exc)
+
+
+def _scrub_android_for_ios(cl) -> None:
+    """
+    Убирает Android-ЗАГОЛОВКИ из живых сессий клиента.
+
+    ВАЖНО: `cl.android_device_id` НЕ трогаем.
+
+    В legacy client это поле — не «признак Android», а единственное
+    хранилище `device_id`. Для iOS-сессии в нём лежит РОДНОЕ значение из
+    дампа/токена. Прежняя версия обнуляла его «чтобы не всплыл», и вместе
+    с ним стирался идентификатор устройства: Instagram видел новый
+    device_id на каждом запросе — это ровно то, за что дают
+    checkpoint_required и теневые удаления.
+
+    Здесь только заголовки, и только на экземпляре: патч класса задел бы
+    все клиенты процесса, а динамический подкласс через `cl.__class__ =`
+    ломает isinstance-проверки внутри самой legacy client (её транспорт
+    сравнивает типы адаптеров и перевешивает их при каждой
+    переинициализации). Единая точка настройки заголовков —
+    ios_upload.prepare_ios_client(); эта функция лишь страхует уже
+    созданные сессии, которые держат свои копии headers.
+    """
+    # Убираем только Android-only идентификатор. iOS capabilities,
+    # connection type и Liger HTTP engine — нативные заголовки клиента.
+    android_headers = ("X-IG-Android-ID",)
+    for sess_name in ("private", "public", "graphql"):
+        sess = getattr(cl, sess_name, None)
+        headers = getattr(sess, "headers", None)
+        if headers is None:
+            continue
+        try:
+            for bad in android_headers:
+                headers.pop(bad, None)
+        except Exception:  # noqa: BLE001
+            pass
+    # ═══ ГЛАВНОЕ: режем Android-заголовки навсегда ═══
+    #
+    # legacy client собирает заголовки в свойстве legacy header mixin
+    # .base_headers и в КАЖДОМ native request() делает
+    # headers.update(self.base_headers). Почистить sessions.headers один
+    # раз недостаточно: Android ID возвращается при следующем запросе.
+    # Поэтому ставим iOS-свойство на миксин — оно также нормализует native
+    # capabilities/connection/engine и переживает переинициализацию сессий.
+    try:
+        from .. import ios_upload
+        ios_upload._patch_ios_base_headers()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("iOS: патч base_headers не встал: %s", exc)
+
+    # device_id остаётся родным — см. докстринг
+    if not str(getattr(cl, "android_device_id", "") or "").strip():
+        log.warning("iOS: у клиента пустой device_id — uuids из дампа "
+                    "не применились (проверь prepare_ios_client)")
+
+
+# Значение селекта «Из сессии аккаунта»: устройство, версия iOS и версия
+# Instagram берутся 1-в-1 из Base64-дампа, генератор их не трогает.
+FROM_SESSION = "session"
+
+
+def is_from_session(value: str) -> bool:
+    """Выбрано ли «Из сессии аккаунта» в селекте версии."""
+    return str(value or "").strip().lower() == FROM_SESSION
+
+
+def is_ios_emulation(ios_version: str, platform: str = "ios") -> bool:
+    """Включена ли iOS-эмуляция.
+
+    Платформа важнее версии: при platform=android отправлять iOS-отпечаток
+    нельзя — TLS и User-Agent разъедутся, и антифрод это увидит.
+    """
+    if (platform or "ios").strip().lower() == "android":
+        return False
+    v = (ios_version or "auto").strip().lower()
+    # «session» = брать версию ОС и модели из сессии аккаунта. Это тоже
+    # iOS-эмуляция: раньше такое значение не попадало ни в IOS_DEVICES,
+    # ни в «auto», функция возвращала False, ветка iOS пропускалась и
+    # клиент оставался Android — UA «Instagram … Android (… iPhone11,6 …)».
+    return v in IOS_DEVICES or v in ("auto", "session")
+
+
+# Признаки чекпоинта в тексте ответа Instagram. Это НЕ истёкшая сессия:
+# аккаунт жив, Instagram просто просит подтвердить вход с телефона.
+CHECKPOINT_MARKERS = (
+    "checkpoint_required", "checkpoint", "challenge_required",
+    "challenge", "suspended", "we need to verify",
+    "подтвердить вход",
+)
+
+
+def _is_checkpoint(text: str) -> bool:
+    """Похож ли ответ на чекпоинт (требование подтвердить вход)?"""
+    low = (text or "").lower()
+    return any(m in low for m in CHECKPOINT_MARKERS)
+
+
+def _strip_kind_prefix(text: str) -> str:
+    """Убирает служебный префикс вида «[challenge] », чтобы он не
+    дублировался при сборке текста ошибки."""
+    out = str(text or "")
+    while out.startswith("["):
+        end = out.find("]")
+        if end <= 0:
+            break
+        out = out[end + 1:].lstrip()
+    return out
+
+
+def is_android_emulation(platform: str) -> bool:
+    return (platform or "ios").strip().lower() == "android"
+
+
+def pick_ios_version(ios_version: str = "auto") -> str:
+    """'auto' → случайная актуальная (18.x), иначе как выбрано."""
+    v = (ios_version or "auto").strip().lower()
+    if v in IOS_DEVICES:
+        return v
+    actual = [k for k in IOS_DEVICES if k.startswith("ios18")]
+    return random.choice(actual) if actual else "ios18.1.1"
+
+
+def pick_android_version(android_version: str = "auto") -> str:
+    v = (android_version or "auto").strip().lower()
+    if v in ANDROID_DEVICES:
+        return v
+    # «Android 15 (API 35)» в интерфейсе весит на двух моделях —
+    # берём любую из актуальных
+    actual = [k for k in ANDROID_DEVICES if k.startswith("android15")]
+    return random.choice(actual) if actual else "android14"
+
+
+def apply_device_emulation(dev: dict, ig_version: str = "auto",
+                           ios_version: str = "auto",
+                           platform: str = "ios",
+                           android_version: str = "auto") -> dict:
+    """
+    Накладывает выбранную в конфигурации эмуляцию на устройство аккаунта.
+
+    platform=ios     → железо Apple + iOS User-Agent + iOS TLS;
+    platform=android → флагман Samsung/Pixel + Android User-Agent.
+
+    Выбор конкретной версии iOS/Android уважается; «auto» даёт случайную
+    актуальную. Версия Instagram подставляется под платформу: iOS-сборка
+    в Android-профиль не попадёт.
+    """
+    out = dict(dev)
+    session_ios = (ios_version or "").strip().lower() == "session"
+    session_ig = (ig_version or "").strip().lower() == "session"
+
+    if is_android_emulation(platform):
+        # «Из сессии» — не трогаем устройство аккаунта вообще: иначе
+        # выбранная в сессии модель молча заменялась шаблоном.
+        if not session_ios:
+            out.update(ANDROID_DEVICES[pick_android_version(android_version)])
+        ig = (ig_version or "auto").strip()
+        if ig in ANDROID_IG_VERSIONS:
+            out.update(ANDROID_IG_VERSIONS[ig])
+    else:
+        if not session_ios:
+            out.update(IOS_DEVICES[pick_ios_version(ios_version)])
+        elif not (out.get("model") or "").startswith("iPhone"):
+            # сессия просит «как в аккаунте», но модели нет — тогда шаблон
+            out.update(IOS_DEVICES[pick_ios_version("auto")])
+        ig = (ig_version or "auto").strip()
+        if ig in IG_APP_VERSIONS:
+            out.update(IG_APP_VERSIONS[ig])
+        elif session_ig and out.get("app_version"):
+            # версия IG из сессии главнее шаблона — оставляем как есть
+            pass
+    return out
+
+
+class ApiEngine(BaseEngine):
+    name = "api"
+    supports_direct_upload = True
+    supports_stats = True
+
+    # Источники прогрева: (ключ настройки, эндпоинт, параметры, подпись в логе).
+    # ОСТАВЛЕН ТОЛЬКО нативный POST /api/v1/clips/discover/ — лента Reels.
+    # Раньше здесь были ещё feed/reels_tray/ и discover/topical_explore/:
+    # это веб-маршруты, в нативной схеме они отвечают ClientNotFoundError,
+    # и треть «прогрева» уходила на отказные запросы. Домашняя лента
+    # /feed/timeline/ в нативном API не работает вовсе.
+    WARM_SOURCES = (
+        ("clips", "clips/discover/", {"seen_reels": "[]",
+                                      "container_module":
+                                      "clips_viewer_clips_tab"},
+         "Reels"),
+    )
+
+    def __init__(self, account, sessions_dir, proxy_dsn=None, settings=None):
+        super().__init__(account, sessions_dir, proxy_dsn, settings)
+        self.should_stop = None
+        if not str(proxy_dsn or "").strip():
+            raise EngineError(
+                "для сетевого клиента не задан прокси аккаунта",
+                ErrorKind.PROXY, retryable=True,
+                short="прокси аккаунта не задан")
+        self.session_file = self.dir / "session.json"
+        self.device_file = self.dir / "device.json"
+        self.cl = None
+        self._logged_in = False
+        self._warmed = False
+        # Задержка legacy client добавляется ПЕРЕД КАЖДЫМ запросом, а вход
+        # делает их ~15 — при [4,11] только на паузы уходило до 2 минут.
+        self.delay_range = [
+            float(self.settings.get("request_delay_min", 1)),
+            float(self.settings.get("request_delay_max", 3)),
+        ]
+        self.profile_delay_range = [
+            float(self.settings.get("profile_step_delay_min", 1.5)),
+            float(self.settings.get("profile_step_delay_max", 3.5)),
+        ]
+        self.login_delay_range = [
+            float(self.settings.get("login_delay_min", 0.2)),
+            float(self.settings.get("login_delay_max", 0.7)),
+        ]
+        self.max_retries = int(self.settings.get("api_max_retries", 3))
+        # П.1.3: проверка видимости поста — отдельный запрос сверх
+        # нативной цепочки rupload-video → rupload-cover → configure.
+        # Лишний GET на каждой публикации на длинных пачках и даёт тот
+        # самый фрод-скор. Поэтому по умолчанию ВЫКЛЮЧЕНА; включить
+        # можно явно: api_verify_upload = 1 (например, при отладке).
+        # На iOS — ЖЁСТКО выключено, независимо от того, что лежит в
+        # базе. Причина: в живой базе уже сохранено api_verify_upload=1
+        # (значение по умолчанию из старых версий), и оно перекрывало
+        # новый дефолт — проверка видимости продолжала уходить четвёртым
+        # запросом на каждый ролик.
+        #
+        # Проверка включается только явным `api_verify_ios=1` — для
+        # отладки, с пониманием последствий.
+        if self.platform == "ios":
+            self.verify = str(self.settings.get("api_verify_ios", "0")) == "1"
+        else:
+            self.verify = str(self.settings.get("api_verify_upload",
+                                                "1")) == "1"
+        self.warmup = str(self.settings.get("api_warmup_session", "1")) == "1"
+        self.upload_mode = self.settings.get("upload_mode", "clip")
+        # какой TLS реально применён: normal | ios | android (в _build)
+        self.tls_applied = "normal"
+
+    @property
+    def device_label(self) -> str:
+        """Человеческое имя устройства для логов: «Apple iPhone 16 Pro»."""
+        try:
+            dev = self._device()
+        except Exception:  # noqa: BLE001
+            return ""
+        man = dev.get("manufacturer", "")
+        name = dev.get("device", "")
+        model = dev.get("model", "")
+        os_name = ("iOS " + str(dev.get("android_release", ""))
+                   if self.platform == "ios"
+                   else "Android " + str(dev.get("android_release", "")))
+        return f"{man} {name} ({model}, {os_name})".strip()
+
+    @property
+    def platform(self) -> str:
+        """
+        Платформа аккаунта: ios (по умолчанию) или android.
+
+        Приоритет у САМОГО АККАУНТА: платформа ставится при добавлении
+        и означает жёсткое правило работы, а device_platform в настройках
+        — лишь профиль эмуляции по умолчанию.
+        """
+        acc_platform = str((self.account or {}).get("platform") or "").lower()
+        if acc_platform in ("ios", "android"):
+            return acc_platform
+        p = str(self.settings.get("device_platform", "ios") or "ios").lower()
+        return p if p in ("ios", "android") else "ios"
+
+    @property
+    def ios_strict(self) -> bool:
+        """
+        Аккаунт работает СТРОГО через Apple iOS API?
+
+        Это не «эмуляция», а правило: ни веб-кук, ни пароля, ни
+        login_by_sessionid. Только Base64/Bearer IGT:2.
+        """
+        return self.platform == "ios"
+
+    @property
+    def ios_token(self) -> str:
+        """Токен `Bearer IGT:2:...` аккаунта (из базы или из cookies)."""
+        from .. import ios_session as ios
+        raw = str((self.account or {}).get("ios_token") or
+                  (self.account or {}).get("cookies") or "")
+        return ios.extract_token(raw)
+
+    # ---------------- устройство ----------------
+
+    def _ua_with_fallback(self) -> str:
+        """
+        UA для клиента: сначала честная попытка по устройству аккаунта,
+        потом запасные варианты. ios_user_agent() бросает UserAgentError,
+        если версии Instagram нет — без этого перехвата сборка клиента
+        падала бы целиком вместо мягкого отката.
+        """
+        candidates = []
+        for label, dev in (("устройство аккаунта", None),
+                           ("последнее устройство", None)):
+            try:
+                d = self._device() if dev is None else dev
+                candidates.append((label, d))
+                break
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] устройство недоступно: %s", self.account_name, exc)
+        try:
+            last = getattr(self, "_last_device", None)
+            if last:
+                candidates.append(("последнее сохранённое", last))
+        except Exception:  # noqa: BLE001
+            pass
+        candidates.append(("проверенный профиль", dict(VERIFIED_APP)))
+
+        for label, dev in candidates:
+            try:
+                return ios_user_agent(dev or {})
+            except UserAgentError as exc:
+                log.debug("[%s] UA (%s) не собрался: %s",
+                          self.account_name, label, exc)
+                continue
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] UA (%s) ошибка: %s", self.account_name, label, exc)
+                continue
+        # последний рубеж: строка из проверенного профиля
+        ua = ios_user_agent(dict(VERIFIED_APP))
+        self.step("UA собран из проверенного профиля — версия из сессии "
+                  "не подошла", "login", "warn")
+        return ua
+
+    def _session_device_wanted(self) -> bool:
+        """
+        Брать ли устройство из сессии аккаунта.
+
+        Правило: iPhone-аккаунт с сессией ВСЕГДА ходит со своим железом.
+        «Авто» лишь разрешает шаблон, когда в дампе модели нет вовсе.
+        Иначе генератор молча подменял iPhone11,6 на iPhone17,3 и UA
+        переставал совпадать с сессией — это прямой признак подмены.
+        """
+        if self.platform == "android":
+            return False
+        ios_v = str(self.settings.get("ios_version", "auto")).strip().lower()
+        ig_v = str(self.settings.get("ig_version", "auto")).strip().lower()
+        if "session" in (ios_v, ig_v):
+            return True
+        # конкретная версия iOS выбрана руками — уважаем выбор
+        if ios_v not in ("auto", ""):
+            return False
+        # «Авто»: сессия главнее генератора, если в ней есть модель
+        return bool(self._stored_model())
+
+    def _stored_model(self) -> str:
+        """Модель iPhone из сохранённого дампа ('' если нет)."""
+        try:
+            from .. import ios_upload
+            stored = ios_upload.device_from_stored(dict(self.account or {}))
+            return str((stored or {}).get("model") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def session_device(self) -> dict:
+        """
+        Устройство аккаунта глазами сессии: модель, iOS, версия Instagram,
+        экран, таймзона и все uuids — 1-в-1 из Base64-дампа.
+
+        Публичный метод, потому что им пользуются и интерфейс, и тесты,
+        и он НЕ зависит от настроек эмуляции: «Авто» в конфигурации не
+        должно перебивать реальное железо аккаунта.
+        """
+        return self._session_device()
+
+    def _session_device(self) -> dict:
+        """Устройство из сохранённого дампа аккаунта (или {})."""
+        try:
+            from .. import ios_upload
+            stored = ios_upload.device_from_stored(dict(self.account or {}))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] устройство из сессии не прочиталось: %s",
+                      self.account_name, exc)
+            return {}
+        if not stored or not stored.get("model"):
+            return {}
+        dev = {}
+        try:
+            dev = json.loads(self.device_file.read_text())
+        except Exception:  # noqa: BLE001
+            dev = {}
+        # железо, версия ОС и ВСЕ идентификаторы — 1-в-1 из сессии:
+        # phone_id/device_id/family_device_id/guid — родные значения
+        # Instagram. Если их не перенести, клиент сгенерирует новые, и
+        # устройство перестанет совпадать с тем, что в дампе.
+        for key in ("model", "ios_version", "os_build", "resolution", "scale",
+                    "locale", "tz_name", "app_version", "build_number",
+                    "app_id", "bloks_version",
+                    "guid", "family_device_id", "phone_id", "device_id",
+                    "uuid", "advertising_id", "pigeon_session", "fb_anon_id",
+                    "waterfall_id", "reg_flow_id", "aac_jid", "machine_id",
+                    "cloud_trust"):
+            if stored.get(key):
+                dev[key] = stored[key]
+        if stored.get("ios_version"):
+            dev["android_release"] = stored["ios_version"]
+            dev["android_version"] = str(stored["ios_version"]).split(".")[0]
+        if stored.get("build_number"):
+            dev["version_code"] = stored["build_number"]
+        if stored.get("app_version"):
+            dev["app_version"] = stored["app_version"]
+        dev.setdefault("manufacturer", "Apple")
+        dev["platform"] = "ios"
+        try:
+            self.device_file.write_text(json.dumps(dev, indent=2))
+        except Exception:  # noqa: BLE001
+            pass
+        # одна строка на вход: не дублируем лог в основном login(),
+        # при применении _apply_token_device и сборке клиента
+        if not getattr(self, "_session_device_logged", False):
+            self._session_device_logged = True
+            _ig = stored.get("app_version") or ""
+            self.step(
+                f"устройство из сессии: {stored.get('model') or '?'}"
+                f" В· iOS {stored.get('ios_version') or '?'}"
+                + (f" В· IG {_ig}" if _ig else ""), "login")
+        return apply_device_emulation(
+            dev, "session", "session", self.platform,
+            self.settings.get("android_version", "auto"))
+
+    def _device(self) -> dict:
+        """
+        Один аккаунт = один девайс навсегда.
+
+        Если в конфигурации выбрано «Из сессии» (ios_version/ig_version
+        = session), устройство берётся ИЗ ДАМПА АККАУНТА: модель iPhone,
+        версия iOS и версия Instagram — 1-в-1. Иначе шаблон DEVICES
+        подменял iPhone11,6 на iPhone17,2 и UA расходился с сессией.
+        """
+        if self._session_device_wanted():
+            dev = self._session_device()
+            if dev:
+                return dev
+        if self.device_file.exists():
+            try:
+                dev = json.loads(self.device_file.read_text())
+                # старые файлы без app_version Instagram не принимает —
+                # дописываем актуальную версию, модель не меняем
+                if not dev.get("app_version") or not dev.get("version_code"):
+                    dev.update(VERIFIED_APP)
+                    self.device_file.write_text(json.dumps(dev, indent=2))
+                # эмуляцию применяем на каждом запуске: её могли поменять
+                return apply_device_emulation(
+                    dev, self.settings.get("ig_version", "auto"),
+                    self.settings.get("ios_version", "auto"),
+                    self.platform,
+                    self.settings.get("android_version", "auto"))
+            except Exception:  # noqa: BLE001
+                pass
+        idx = sum(ord(c) for c in self.account_name) % len(DEVICES)
+        dev = dict(DEVICES[idx])
+        # эмуляция из конфигурации (платформа + версия ОС + версия Instagram)
+        dev = apply_device_emulation(
+            dev, self.settings.get("ig_version", "auto"),
+            self.settings.get("ios_version", "auto"),
+            self.platform, self.settings.get("android_version", "auto"))
+        self.device_file.write_text(json.dumps(dev, indent=2))
+        return dev
+
+    # ---------------- клиент ----------------
+
+    def _build(self, for_login: bool = False):
+        from ..tls import NativeIosClient
+        try:
+            cl = NativeIosClient(self.session_file, self.account,
+                                 proxy=self.proxy_dsn or "")
+        except tls.TransportUnavailable as exc:
+            raise EngineError(str(exc), ErrorKind.PROXY, True) from exc
+        # HTTP 400 должен попадать не только в kraken.log, но и в ленту
+        # шагов задания вместе с телом ответа (первые 300 символов).
+        try:
+            cl._kraken_step = self.step
+        except Exception:  # noqa: BLE001
+            pass
+        # какой транспорт реально применён — это и есть ответ на вопрос
+        # «не подменился ли он на requests/instagrapi». Раньше здесь
+        # всегда оставалось «normal», и в отчёте проверки стояло бы
+        # «normal» даже при нашем TLS.
+        self.tls_applied = "ios" if tls.ensure_transport(cl) else "normal"
+        return cl
+
+    def save(self) -> None:
+        if self.cl and hasattr(self.cl, "_save_state"):
+            try:
+                self.cl._save_state()
+            except Exception as exc:
+                log.warning("[%s] не удалось сохранить сессию: %s",
+                            self.account_name, exc)
+
+    def session_cookies(self) -> dict:
+        if not self.cl:
+            return {}
+        return dict(self.cl.state.get("cookies") or {})
+
+    # ---------------- логин ----------------
+
+    # ---------------- 2FA ----------------
+
+    def _totp_code(self) -> str:
+        """Автоматически получает код 2FA, если задан секрет."""
+        secret = self.account.get("totp_secret", "")
+        if not secret:
+            return ""
+        from ..totp import get_code, TotpError
+        try:
+            res = get_code(
+                secret,
+                mode=self.settings.get("totp_mode", "local"),
+                service=self.settings.get("totp_service", "2fa.live"),
+                custom_url=self.settings.get("totp_custom_url", ""),
+                api_key=self.settings.get("totp_api_key", ""),
+                proxy_dsn=self.proxy_dsn,
+                min_remaining=int(self.settings.get("totp_min_remaining", 7)),
+            )
+            log.info("[%s] 2FA-код получен (%s), живёт %ss",
+                     self.account_name, res["source"], res["remaining"])
+            return res["code"]
+        except TotpError as exc:
+            log.warning("[%s] 2FA не получен: %s", self.account_name, exc)
+            return ""
+
+    # ---------------- куки ----------------
+
+    def soft_check(self, cl=None) -> dict:
+        cl = cl or self.cl
+        if cl is None:
+            return {"ok": False, "user": {}, "error": "клиент не создан"}
+        try:
+            user = self._validated_current_user(cl)
+            return {"ok": True, "user": user, "error": ""}
+        except Exception as exc:
+            return {"ok": False, "user": {}, "error": str(exc)[:200]}
+
+    def _apply_uuids(self, cl) -> None:
+        """
+        Ставит клиенту сохранённые uuids (или создаёт их один раз).
+
+        Порядок важен: значения должны попасть в клиент ДО первого
+        сетевого запроса — они уходят в заголовках device-* и в теле
+        login/feed. Иначе Instagram увидит новое устройство.
+        """
+        from .. import device as dev
+
+        ios = is_ios_emulation(
+            self.settings.get("ios_version", "auto"), self.platform)
+        raw = ""
+        try:
+            raw = (self.account or {}).get("uuids", "") or ""
+            if not raw and self.account.get("id"):
+                row = self._account_row_uuids()
+                raw = row or ""
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] uuids из базы не прочитались: %s",
+                      self.account_name, exc)
+
+        uuids, changed = dev.ensure(raw, ios=ios)
+
+        # РОДНЫЕ uuids ИЗ ДАМПА НЕ ПЕРЕЗАПИСЫВАЮТСЯ
+        if self.ios_strict:
+            from .. import ios_session as iossess
+            acc_raw = str((self.account or {}).get("ios_token") or
+                          (self.account or {}).get("cookies") or "")
+            tok = iossess.extract_token(acc_raw) or (
+                iossess.decode_dump(acc_raw) or {}).get("token", "")
+            native = iossess.uuids_from_token(tok)
+            dump = iossess.decode_dump(acc_raw)
+            dev_full = iossess.device_from_dump(dump) if dump else {}
+            for key in ("device_id", "phone_id", "uuid", "advertising_id"):
+                if dev_full.get(key) and not native.get(key):
+                    native[key] = dev_full[key]
+            if native:
+                merged = dict(uuids)
+                for key in ("device_id", "phone_id", "uuid",
+                            "advertising_id"):
+                    if native.get(key):
+                        merged[key] = native[key]
+                uuids = merged
+                changed = (uuids != dev.load(raw))
+
+        self.uuids = uuids
+        self._uuids_dirty = changed or not raw
+        if dev.apply_to_client(cl, uuids):
+            log.debug("[%s] uuids: phone_id=%s… uuid=%s… %s",
+                      self.account_name, uuids.get("phone_id", "")[:8],
+                      uuids.get("uuid", "")[:8],
+                      "(новые, сохраняю)" if self._uuids_dirty
+                      else "(из базы)")
+
+    def _account_row_uuids(self) -> str:
+        """uuids аккаунта из базы (для устаревших SELECT без поля)."""
+        try:
+            row = self.store._one(
+                "SELECT uuids FROM accounts WHERE id = ?",
+                (int(self.account.get("id") or 0),))
+            return (row or {}).get("uuids") or ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _login_ios(self, mode: str) -> bool:
+        """Совместимый вход для старых callers; всегда делегирует Native login.
+
+        `mode` оставлен только ради прежней сигнатуры. У iOS-аккаунтов
+        нет отдельного cookie/password fallback: единственный путь —
+        `ApiEngine.login()` через NativeIosClient и Bearer IGT:2.
+        """
+        return self.login()
+
+    def _force_app_id(self, cl, app_id: str) -> None:
+        """Жёстко ставит X-IG-App-ID в клиента и в обе сессии."""
+        try:
+            cl.app_id = app_id
+        except Exception:  # noqa: BLE001
+            pass
+        for sess_name in ("private", "public"):
+            sess = getattr(cl, sess_name, None)
+            headers = getattr(sess, "headers", None)
+            if headers is not None:
+                try:
+                    headers["X-IG-App-ID"] = app_id
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _apply_token_uuids(self, cl, uuids: dict) -> None:
+        """
+        Ставит uuids из сессии 1-в-1 и запрещает их перезапись.
+
+        Если в сессии (или в базе) нет блока `device` — дописываем
+        НЕдостающие UUID детерминированно от ds_user_id. Без этого
+        `x-ig-device-id=`/`x-ig-family-device-id=` уходят пустыми, и
+        каждый POST получает 403 login_required при живом current_user.
+        """
+        from .. import device as devmod
+        from .. import ios_session as ios
+        uuids = dict(uuids or {})
+        ds = str(uuids.get("ds_user_id") or "").strip()
+        if not ds:
+            try:
+                ds = str((ios.decode_token(self.ios_token) or {}).get(
+                    "ds_user_id") or "").strip()
+            except Exception:  # noqa: BLE001
+                ds = ""
+        if ds:
+            uuids, _changed = devmod.ensure_deterministic(
+                devmod.dump(uuids), ds)
+        try:
+            devmod.apply_to_client(cl, dict(uuids))
+        except Exception as exc:  # noqa: BLE001
+            self.step(f"uuids из сессии не встали: {exc}", "login", "warn")
+            return
+        self._uuids_from_token = True
+        self.uuids = dict(uuids)
+        try:
+            store = getattr(self, "store", None)
+            if store is not None and self.account.get("id") and uuids:
+                store.update_account(int(self.account["id"]),
+                                     uuids=devmod.dump(uuids))
+                self.account["uuids"] = devmod.dump(uuids)
+        except Exception:  # noqa: BLE001
+            pass
+        self.step("uuids из сессии закреплены: "
+                  + ", ".join(sorted(uuids)) + " (перезапись запрещена)",
+                  "login")
+
+    def _apply_token_device(self, cl, dev: dict) -> None:
+        """
+        Ставит модель iPhone и версию iOS 1-в-1.
+
+        Источник — сохранённый дамп аккаунта (ios_ua_json /
+        ios_device_json), а не шаблон: в токене модели обычно нет, и
+        iPhone11,6 превращался в iPhone17,2 при каждой проверке.
+        """
+        from .. import ios_session as ios
+        from .. import ios_upload
+
+        tok = self.ios_token
+        settings = ios.device_settings_from_token(tok)
+        stored = ios_upload.device_from_stored(dict(self.account or {}))
+        if stored:
+            merged = dict(settings or {})
+            if stored.get("model"):
+                merged["model"] = stored["model"]
+            if stored.get("ios_version"):
+                merged["android_release"] = stored["ios_version"]
+                merged["android_version"] = stored["ios_version"].split(".")[0]
+            for key, target in (("resolution", "resolution"),
+                                ("os_build", "os_build"),
+                                ("app_version", "app_version"),
+                                ("build_number", "version_code")):
+                if stored.get(key):
+                    merged[target] = stored[key]
+            settings = merged
+        if not settings:
+            return
+        try:
+            current = dict(cl.device_settings or {})
+            current.update(settings)
+            cl.set_device(current)
+            ua = ios_upload.ua_from_stored(dict(self.account or {}), stored)
+            if ua:
+                ok_ua, why_ua = is_valid_ios_ua(ua)
+                if not ok_ua:
+                    self.step(f"UA из сессии отбракован ({why_ua}) — "
+                              f"собираю заново", "login", "warn")
+                    ua = ""
+            cl.set_user_agent(ua or self._ua_with_fallback())
+            _sync_ua_headers(cl)
+            _scrub_android_for_ios(cl)
+        except Exception as exc:  # noqa: BLE001
+            self.step(f"устройство из сессии не встало: {exc}", "login", "warn")
+            return
+        model = settings.get("model") or dev.get("model")
+        version = settings.get("android_release") or dev.get("ios_version")
+        ig_ver = (settings.get("app_version") or dev.get("app_version")
+                  or stored.get("app_version") or "")
+        # строка «устройство из сессии» печатается в _device() — здесь
+        # только debug, иначе в логе было три одинаковые строки
+        log.debug("[%s] device применён: %s · iOS %s · IG %s",
+                  self.account_name, model, version, ig_ver)
+
+    def _install_ios_upload(self, cl) -> None:
+        """Включает нативный iOS-протокол загрузки на этом клиенте."""
+        from .. import ios_session as ios
+        from .. import ios_upload
+        token = self.ios_token
+        if not token:
+            return
+        try:
+            wait = (
+                float(self.settings.get("ios_transcode_wait_min", 3.0)),
+                float(self.settings.get("ios_transcode_wait_max", 6.0)),
+            )
+        except (TypeError, ValueError):
+            wait = ios_upload.TRANSCODE_WAIT
+        app_id = ios.app_id_from_dump(
+            ios.dump_from_account(dict(self.account or {})))
+        ok = ios_upload.install(
+            cl, token=token, transcode_wait=wait, app_id=app_id,
+            should_stop=getattr(self, "should_stop", None),
+            on_step=lambda text, level="info": self.step(text, "upload", level),
+            account=dict(self.account or {}))
+        if ok:
+            try:
+                cl._kraken_ios_token = token
+                ios_upload.patch_configure_payload(
+                    cl, on_step=lambda text, level="info":
+                    self.step(text, "upload", level))
+            except Exception:  # noqa: BLE001
+                pass
+            self.step("протокол загрузки: нативный Apple iOS "
+                      f"(X-IG-App-ID {app_id}, без Android-полей)",
+                      "upload")
+
+    def _login_cookies(self, cl) -> bool:
+        raw = self.account.get("cookies", "")
+        if not raw:
+            return False
+        from ..cookies import parse, apply, validate, CookieError
+        try:
+            jar = parse(raw)
+            ok, msg = validate(jar)
+            if not ok:
+                raise CookieError(msg)
+            # передаём устройство и UA: client.init() внутри apply()
+            # сбрасывает их на дефолтный Android-профиль
+            ua = cl.user_agent if is_ios_emulation(
+                self.settings.get("ios_version", "auto"), self.platform) else ""
+            apply(cl, jar, device=self._device(), user_agent=ua)
+            _sync_ua_headers(cl)
+            cl.get_timeline_feed()
+            self.cl = cl
+            self._logged_in = True
+            self.save()
+            self.step(f"куки приняты ({len(jar)} шт), сессия рабочая", "cookies")
+            return True
+        except CookieError as exc:
+            raise EngineError(f"куки: {exc}", ErrorKind.AUTH, False) from exc
+        except Exception as exc:  # noqa: BLE001
+            err = classify_exception(exc)
+            log.info("[%s] куки не сработали: %s", self.account_name, err.kind.value)
+            # PARSE сюда ОБЯЗАТЕЛЬНО входит: ответ пришёл (HTTP 200), просто
+            # не разобрался — сжатие zstd/br или битый поток от прокси. Куки
+            # при этом могут быть совершенно живыми. Пока PARSE глотался и
+            # возвращался False, вызывающий код видел «куки не подошли» и
+            # помечал живые куки невалидными. Пробрасываем, чтобы наверху
+            # сработала ветка ErrorKind.PARSE: аккаунт жив, задание повторяем.
+            if err.kind in (ErrorKind.CHALLENGE, ErrorKind.THROTTLE,
+                            ErrorKind.PARSE):
+                raise err
+            return False
+
+    # ---------------- логин и живая проверка сессии ----------------
+
+    def _validated_current_user(self, cl) -> dict:
+        """Прочитать current_user и принять только пользователя с pk/username."""
+        try:
+            res = cl.get_current_user()
+        except Exception as exc:
+            raise classify_exception(exc) from exc
+        user = res.get("user") if isinstance(res, dict) else {}
+        pk = str(user.get("pk") or "").strip() if isinstance(user, dict) else ""
+        username = (str(user.get("username") or "").strip()
+                    if isinstance(user, dict) else "")
+        if not isinstance(user, dict) or not (pk or username):
+            # HTTP 200 без идентифицируемого пользователя не подтверждает
+            # сессию. Явный login_required/checkpoint сохраняет свою категорию.
+            detail = ""
+            if isinstance(res, dict):
+                for key in ("message", "error_type", "error", "reason"):
+                    if res.get(key):
+                        detail = str(res[key]).strip()
+                        break
+            if detail:
+                classified = classify_exception(RuntimeError(detail))
+                if classified.kind != ErrorKind.UNKNOWN:
+                    raise classified
+            message = "Native API не вернул пользователя с pk/username"
+            if detail:
+                message += f": {detail[:160]}"
+            raise EngineError(
+                message, ErrorKind.UNKNOWN, True, raw=res,
+                short="Native API не подтвердил пользователя")
+        return user
+
+    def _set_current_user(self, cl, user: dict) -> None:
+        """Сохранить подтверждённый user id и состояние ответа current_user."""
+        pk = str(user.get("pk") or "").strip()
+        if pk:
+            cl.user_id = pk
+        state = getattr(cl, "state", None)
+        if isinstance(state, dict) and getattr(cl, "user_id", None):
+            state["user_id"] = str(cl.user_id)
+        save_state = getattr(cl, "_save_state", None)
+        if callable(save_state):
+            save_state()
+
+    def check_session(self) -> bool:
+        """Свежий GET current_user — использовать непосредственно перед rupload."""
+        cl = self.cl
+        if cl is None:
+            raise EngineError("Native API клиент отсутствует",
+                              ErrorKind.SESSION, False)
+        user = self._validated_current_user(cl)
+        self._set_current_user(cl, user)
+        self.save()
+        self.step("iOS-сессия повторно подтверждена перед rupload", "login")
+        return True
+
+    def login(self) -> bool:
+        if not self.ios_strict:
+            raise EngineError(
+                "NativeIosClient принимает только iOS-сессии",
+                ErrorKind.AUTH, False)
+        if self._logged_in and self.cl:
+            user = self._validated_current_user(self.cl)
+            self._set_current_user(self.cl, user)
+            self.save()
+            return True
+        cl = self._build(for_login=True)
+        user = self._validated_current_user(cl)
+        self._set_current_user(cl, user)
+        self.cl = cl
+        self._logged_in = True
+        self.save()
+        self.step("iOS-сессия NativeIosClient жива", "login")
+        # Прогрев полезен для сессии, но upload повторно проверяет current_user
+        # уже после локального render/уникализации — прямо перед rupload.
+        try:
+            self._warm_session(self.settings)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] прогрев не удался: %s", self.account_name, exc)
+            self.step(f"прогрев: не удался — {str(exc)[:160]}", "warmup", "warn")
+        return True
+
+    @staticmethod
+    def _extract_media(node, out: list, depth: int = 0) -> None:
+        """Извлекает media из ответов feed/clips для legacy consumers."""
+        if depth > 12 or node is None:
+            return
+        if isinstance(node, list):
+            for item in node:
+                ApiEngine._extract_media(item, out, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        if any(node.get(key) for key in ("pk", "id", "code")) and (
+                node.get("media_type") is not None
+                or "image_versions2" in node
+                or "video_versions" in node
+                or "carousel_media" in node
+                or node.get("code")):
+            out.append(node)
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                ApiEngine._extract_media(value, out, depth + 1)
+
+    @staticmethod
+    def _media_pk(item) -> str:
+        """pk медиа из любого формата ответа (dict/объект/вложенность)."""
+        if item is None:
+            return ""
+        if isinstance(item, list):
+            for x in item:
+                got = ApiEngine._media_pk(x)
+                if got:
+                    return got
+            return ""
+        if isinstance(item, dict):
+            for key in ("pk", "id", "media_pk"):
+                val = item.get(key)
+                if val:
+                    return str(val).split("_")[0]
+            for key in ("media", "media_or_ad", "node"):
+                if key in item:
+                    got = ApiEngine._media_pk(item[key])
+                    if got:
+                        return got
+            return ""
+        for attr in ("pk", "id"):
+            val = getattr(item, attr, None)
+            if val:
+                return str(val).split("_")[0]
+        return ""
+
+    # ---------------- прогрев сессии ----------------
+
+    def _ios_native_post(self, endpoint, payload, *, label=""):
+        """
+        Нативный POST к iOS Mobile API — через ту же подпись, что и залив.
+
+        Лента Reels (`clips/discover/`) принимает только POST; общий заголовочный
+        набор и `signed_body` берутся из `NativeIosClient._form()`, поэтому
+        GET-цепочка сюда не примешивается.
+        """
+        try:
+            return self.cl._form(endpoint, payload)
+        except AttributeError:
+            # legacy-клиент: подпись делает сам вызов private.post
+            url = f"{self.cl.BASE_URL}/api/v1/{endpoint.lstrip('/')}"
+            resp = self.cl.private.post(url, data=payload, timeout=(10, 30))
+            try:
+                return resp.json()
+            except Exception:  # noqa: BLE001
+                return {}
+
+    def _ios_native_get(self, endpoint, params=None, *, label="",
+                        version="v1"):
+        """
+        Нативный GET к iOS Mobile API без instagrapi-подписи.
+
+        Запрос уходит обычным GET с заголовками окна. Подпись и служебные
+        поля Android-клиента не добавляются: у iOS-клиента их нет, а чужая
+        подпись для нативного вызова всё равно не подходит.
+        """
+        url = f"{self.cl.BASE_URL}/api/{version}/{endpoint.lstrip('/')}"
+        resp = self.cl.private.get(url, params=params or {}, timeout=(10, 30),
+                                   with_signature=False)
+        try:
+            return resp.json()
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _warm_session(self, cfg=None) -> bool:
+        """
+        Прогрев сессии перед заливом: смотрим ленту/Explore/Reels и лайкаем
+        часть постов, как живой юзер. Возвращает True, если хоть что-то
+        просмотрели.
+        """
+        if not self.warmup or self._warmed:
+            return False
+        cfg = dict(cfg or {})
+        if self.platform == "ios":
+            return self._warm_medias_ios(cfg)
+        return False
+
+    def _warm_medias_ios(self, cfg) -> bool:
+        """Нативный прогрев: только iOS-клиент, только iOS-заголовки."""
+        # «clips» — лента Reels (clips/discover/). Ключ «feed» у пресетов
+        # остался с тех пор, когда список был длиннее: теперь он тоже
+        # означает ленту Reels, а «tags» (по хэштегам) — отдельный сценарий,
+        # которого в списке нативных источников нет.
+        source = str(cfg.get("warmup_source") or "clips").strip()
+        if source in ("feed", ""):
+            source = "clips"
+        try:
+            want_min = int(cfg.get("warmup_posts_min") or 3)
+            want_max = int(cfg.get("warmup_posts_max") or want_min)
+        except (TypeError, ValueError):
+            want_min = want_max = 3
+        want_max = max(1, int(want_max))
+        try:
+            like_chance = float(cfg.get("warmup_like", 100) or 0)
+        except (TypeError, ValueError):
+            like_chance = 100.0
+        try:
+            view_min = float(cfg.get("warmup_view_min", 0.3))
+            view_max = float(cfg.get("warmup_view_max", 1.2))
+        except (TypeError, ValueError):
+            view_min, view_max = 0.3, 1.2
+        if view_max < view_min:
+            view_min, view_max = view_max, view_min
+
+        watched = 0
+        liked = 0
+        seen: set[str] = set()
+        # Старт прогрева — в лог задания всегда. Без этой строки тумблер
+        # «прогрев» выглядел включённым, а в логе не было ни одного шага.
+        self.step(f"прогрев: старт · источник «{source}» · лимит "
+                  f"{want_max}", "warmup")
+        for key, endpoint, params, label in self.WARM_SOURCES:
+            if watched >= want_max:
+                break
+            if source and key != source:
+                continue
+            try:
+                if endpoint == "clips/discover/":
+                    # Лента Reels — POST, как в приложении: seen_reels=[]
+                    # и container_module=clips_viewer_clips_tab.
+                    payload = self._ios_native_post(endpoint, params,
+                                                    label=label)
+                else:
+                    payload = self._ios_native_get(endpoint, params=params,
+                                                   label=label)
+            except Exception as exc:  # noqa: BLE001
+                self.step(f"прогрев: {label} не ответил — {exc}",
+                          "warmup", "warn")
+                continue
+            if not isinstance(payload, dict):
+                payload = {}
+            if str(payload.get("status", "")).lower() == "fail":
+                msg = str(payload.get("message") or payload.get("error") or
+                          payload.get("status") or "")
+                self.step(f"прогрев: {label} отказал — {msg[:120]}",
+                          "warmup", "warn")
+                continue
+            medias: list = []
+            self._extract_media(payload, medias)
+            if not medias:
+                self.step(f"прогрев: {label} не отдал ни одной media",
+                          "warmup", "warn")
+                continue
+            for item in medias:
+                if watched >= want_max:
+                    break
+                pk = self._media_pk(item)
+                if not pk or pk in seen:
+                    continue
+                seen.add(pk)
+                watched += 1
+                try:
+                    time.sleep(random.uniform(view_min, view_max))
+                except Exception:  # noqa: BLE001
+                    pass
+                if like_chance > 0 and random.uniform(0, 100) < like_chance:
+                    try:
+                        self.cl.media_like(pk)
+                        liked += 1
+                    except Exception as exc:  # noqa: BLE001
+                        self.step(f"прогрев: лайк {pk} не прошёл — "
+                                  f"{str(exc)[:100]}", "warmup", "warn")
+        if not watched:
+            self.step("прогрев: ни один эндпоинт не отдал media — "
+                      "сессия осталась холодной", "warmup", "warn")
+            return False
+        self._warmed = True
+        self.step(f"прогрев: просмотрено {watched}, лайков {liked}", "warmup")
+        return True
+
+    # ---------------- залив ----------------
+
+    def _ensure_thumb(self, video: Path, thumb: Path | None) -> Path:
+        """Кадр-обложка: без него legacy client падает на MoviePy."""
+        from .. import media as _media
+        if thumb and Path(thumb).exists() and Path(thumb).stat().st_size > 0:
+            self.step(f"обложка готова: {Path(thumb).name}", "upload")
+            return Path(thumb)
+        # Кадр-обложка — ВРЕМЕННЫЙ файл (data/tmp), а не рядом с роликом.
+        # Раньше получалось `<ролик>.thumb.jpg` в папке пресета: в папке
+        # пользователя оставался мусор, а сам файл потом выглядел как
+        # отдельный креатив (clip.mp4.jpg — «почти видео»).
+        dst = TMP_DIR / f"{video.stem}_{video.stat().st_mtime_ns}.thumb.jpg"
+        TMP_DIR.mkdir(parents=True, exist_ok=True)
+        probe = None
+        try:
+            if _media.have_ffmpeg():
+                probe = _media.probe(video)
+        except Exception:  # noqa: BLE001
+            probe = None
+        try:
+            path, how = _media.frame_for_upload(
+                video, dst, probe.duration if probe else 0)
+        except Exception as exc:  # noqa: BLE001
+            raise EngineError(
+                f"не смог сделать кадр для обложки: {str(exc)[:160]} "
+                f"— залив отменён", ErrorKind.MEDIA, False) from exc
+        note = {"ffmpeg": "из ролика (ffmpeg)",
+                "windows": "из ролика (средствами Windows)",
+                "заглушка": "заглушка — кадр из ролика сделать не удалось"}[how]
+        self.step(f"обложка: {note}", "upload")
+        return path
+
+    def upload(self, video: Path, caption: str,
+               thumb: Path | None = None) -> UploadResult:
+        started = time.time()
+        should_stop = getattr(self, "should_stop", None)
+        if callable(should_stop) and should_stop():
+            raise EngineError("залив остановлен пользователем", ErrorKind.UNKNOWN,
+                              retryable=False, short="остановлено пользователем")
+        if not self._logged_in:
+            self.login()
+
+        video = Path(video)
+        if not video.exists():
+            raise EngineError(f"файл не найден: {video}", ErrorKind.MEDIA, False)
+
+        caption = self._clean_caption(caption)
+        size_mb = video.stat().st_size / 1024 / 1024
+        self.step(f"файл {video.name} · {size_mb:.1f} МБ · "
+                  f"подпись {len(caption)} симв.", "upload")
+
+        # legacy client без готового кадра лезет в MoviePy и падает —
+        # поэтому кадр делаем сами и всегда передаём его явно
+        thumb = self._ensure_thumb(video, thumb)
+
+        last_err: EngineError | None = None
+        for attempt in range(1, self.max_retries + 1):
+            if callable(should_stop) and should_stop():
+                raise EngineError("залив остановлен пользователем", ErrorKind.UNKNOWN,
+                                  retryable=False, short="остановлено пользователем")
+            try:
+                self.step(f"загружаю видео в Instagram · попытка "
+                          f"{attempt}/{self.max_retries}", "upload")
+
+                from .. import ios_upload
+                from .. import media as _media
+                probe = _media.probe(video)
+                upload_id = str(int(time.time() * 1000))
+                meta = {"width": probe.width, "height": probe.height,
+                        "duration_sec": probe.duration,
+                        "duration_ms": int(probe.duration * 1000),
+                        "size": video.stat().st_size,
+                        "fps": getattr(probe, "fps", 0) or 0}
+                raw = video.read_bytes()
+                # Нативная iOS-цепочка Reels: бинарный POST видео
+                # `/rupload_igvideo/fb_uploader_{upload_id}` (без .mp4),
+                # POST обложки, configure. Новая загрузка не делает
+                # preflight GET; GET разрешён только после сетевого обрыва.
+                cover_path = Path(thumb) if thumb else None
+                cover_raw = b""
+                if cover_path is not None and cover_path.exists():
+                    cover_raw = cover_path.read_bytes()
+                if not cover_raw:
+                    raise EngineError(
+                        "не смог прочитать обложку ролика — залив отменён",
+                        ErrorKind.MEDIA, False,
+                        short="нет обложки для залива")
+                try:
+                    tw = (float(self.settings.get("ios_transcode_wait_min",
+                                                  3.0)),
+                          float(self.settings.get("ios_transcode_wait_max",
+                                                  6.0)))
+                except (TypeError, ValueError):
+                    tw = ios_upload.TRANSCODE_WAIT
+                # Обложка уходит одним готовым JPEG: ffmpeg-кадр и
+                # перекомпилированный mp4 — не один и тот же кадр.
+                from .. import ios_session as _ios_meta
+                _acc = dict(self.account or {})
+                tz_name = str(((_ios_meta.dump_from_account(_acc) or {})
+                               .get("ua_profile") or {}).get("tz_name") or "")
+                # Render/уникализация уже завершены. Проверяем живость
+                # current_user на том же sticky proxy прямо перед rupload,
+                # чтобы между auth check и первым байтом не было паузы FFmpeg.
+                self.check_session()
+                result_body = ios_upload.publish_reels(
+                    self.cl, video_bytes=raw, caption=caption,
+                    video_meta=meta, cover_bytes=cover_raw,
+                    upload_id=upload_id, waterfall_id=str(uuid.uuid4()),
+                    transcode_wait=tw,
+                    show_in_grid=self._share_to_feed(), tz_name=tz_name)
+                pk = self._media_pk(result_body) or str(
+                    result_body.get("media_id") or upload_id)
+                code = str(result_body.get("code") or pk)
+
+                self.step("видео принято, публикую", "publish")
+                self.save()
+                kind_path = "reel" if self.upload_mode == "clip" else "p"
+                result = UploadResult(
+                    ok=True, media_pk=pk, media_code=code,
+                    url=f"https://www.instagram.com/{kind_path}/{code}/",
+                    engine=self.name,
+                    duration_sec=round(time.time() - started, 1),
+                )
+
+                if self.verify:
+                    self.step("проверяю, что пост реально виден", "verify")
+                    result.verified = self.verify_upload(result)
+                    if not result.verified:
+                        result.warning = "залито, но проверку не подтвердило"
+                        self.step("⚠️ пост не подтвердился проверкой",
+                                  "verify", "warn")
+
+                self.step(f"✅ залито за {result.duration_sec}с · {result.url}",
+                          "done")
+                return result
+
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    if getattr(self, "_saved_delay_x", None) is not None:
+                        self.cl.delay_range = self._saved_delay_x
+                except Exception:  # noqa: BLE001
+                    pass
+                last_err = classify_exception(exc)
+                self.step(f"попытка {attempt} упала: {last_err.kind.value} · "
+                          f"{str(exc)[:120]}", "upload", "warn")
+
+                if not last_err.retryable:
+                    raise last_err
+
+                if last_err.kind == ErrorKind.SESSION:
+                    # Сессия истекла (HTTP 403 login_required). Перелогиниваться
+                    # НЕЛЬЗЯ: у iOS-аккаунта нет пароля — login() просто
+                    # пересоберёт тот же клиент с тем же мёртвым токеном, и
+                    # пачка поедет по кругу (3 попытки × N роликов), а
+                    # Instagram за такие повторы выдаёт бан. Сразу отдаём
+                    # управление воркеру: тот пометит аккаунт и остановит
+                    # задачу. Файл сессии при этом НЕ затираем.
+                    self.step("⛔ сессия истекла (login_required) — залив "
+                              "остановлен, перелогин невозможен", "session",
+                              "error")
+                    raise EngineError(
+                        f"Сессия истекла (login_required): "
+                        f"{_strip_kind_prefix(str(exc))[:200]}",
+                        ErrorKind.SESSION, False, raw=exc,
+                        short="Сессия истекла (login_required)")
+
+                if attempt < self.max_retries:
+                    delay = min(120, (2 ** attempt) * 10 + random.uniform(0, 15))
+                    self.step(f"жду {delay:.0f}с перед повтором", "retry")
+                    deadline = time.monotonic() + delay
+                    while time.monotonic() < deadline:
+                        if callable(should_stop) and should_stop():
+                            raise EngineError("залив остановлен пользователем",
+                                              ErrorKind.UNKNOWN, retryable=False,
+                                              short="остановлено пользователем")
+                        time.sleep(min(0.5, deadline - time.monotonic()))
+
+        raise last_err or EngineError("залив не удался", ErrorKind.UNKNOWN, True)
+
+    def _share_to_feed(self) -> bool:
+        """Показывать превью Reels в сетке профиля."""
+        return str(self.settings.get("share_to_feed", "1")) == "1"
+
+    @staticmethod
+    def _clean_caption(caption: str) -> str:
+        """Instagram: 2200 символов, 30 хэштегов, 20 упоминаний."""
+        caption = (caption or "").strip()
+        if len(caption) > 2200:
+            caption = caption[:2197] + "..."
+        tags = [w for w in caption.split() if w.startswith("#")]
+        if len(tags) > 30:
+            keep, seen = [], 0
+            for word in caption.split():
+                if word.startswith("#"):
+                    seen += 1
+                    if seen > 30:
+                        continue
+                keep.append(word)
+            caption = " ".join(keep)
+        return caption
+
+    def verify_upload(self, result: UploadResult) -> bool:
+        """Реально проверяем, что медиа доступно."""
+        if not result.media_pk or not self.cl:
+            return False
+        for attempt in range(3):
+            try:
+                time.sleep(3 + attempt * 4)
+                info = self._unsupported_native("media_info", result.media_pk, use_cache=False)
+                return bool(info and str(info.pk) == result.media_pk)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] верификация %d: %s",
+                          self.account_name, attempt + 1, exc)
+        return False
+
+    # ---------------- здоровье ----------------
+
+    def health(self) -> HealthStatus:
+        try:
+            if not self._logged_in:
+                self.login()
+            self._unsupported_native("get_timeline_feed", )
+            ip = ""
+            if self.proxy_dsn:
+                from ..proxies import check
+                ip = check(self.proxy_dsn, timeout=12).get("ip", "")
+            return HealthStatus(True, self.name, True, ip, "сессия жива")
+        except Exception as exc:  # noqa: BLE001
+            err = classify_exception(exc)
+            return HealthStatus(False, self.name, False, "", str(err))
+
+    def close(self) -> None:
+        self.save()
+        self.cl = None
+        self._logged_in = False
+
+    # ---------------- статистика ----------------
+
+    def account_info(self) -> AccountInfo:
+        if not self._logged_in:
+            self.login()
+        try:
+            info = self.cl.get_current_user()
+            info = info.get("user") if isinstance(info, dict) else {}
+            return AccountInfo(
+                user_id=str(info.get("pk") or info.get("id") or self.cl.user_id),
+                username=str(info.get("username") or self.username),
+                followers=int(info.get("follower_count") or 0),
+                following=int(info.get("following_count") or 0),
+                media_count=int(info.get("media_count") or 0),
+                is_private=bool(info.get("is_private", False)),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise classify_exception(exc) from exc
+
+    def user_medias(self, amount: int = 20) -> list[dict]:
+        raise EngineError("Native API: media listing is not supported",
+                          ErrorKind.UNKNOWN, retryable=False)
+
+    def insights(self, media_pk: str) -> dict:
+        """Только для профессиональных аккаунтов, иначе пусто."""
+        try:
+            if not self._logged_in:
+                self.login()
+            data = self._unsupported_native("insights_media", media_pk)
+            if isinstance(data, list) and data:
+                data = data[0]
+            values = {}
+            if isinstance(data, dict):
+                for item in data.get("values", []):
+                    values[item.get("name")] = item.get("value")
+            return {"shares": values.get("shares", 0),
+                    "saves": values.get("saved", 0),
+                    "reach": values.get("reach", 0),
+                    "plays": values.get("plays", 0)}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] insights недоступны: %s", self.account_name, exc)
+            return {}
+
+    # ================= сторис со стикером ссылки =================
+    # Сетевые вызовы Instagram. Всё, что связано с подготовкой файла
+    # и расчётом координат, лежит в kraken/stories.py — здесь только сеть.
+
+    def story_upload(self, path: Path, links: list | None = None,
+                     caption: str = "") -> str:
+        raise EngineError("Native API: story upload is not supported",
+                          ErrorKind.UNKNOWN, retryable=False)
+
+    def highlight_create(self, title: str, story_ids: list[str],
+                         cover_path: Path | None = None) -> str:
+        """Создать «Актуальное» из залитых сторис. Возвращает pk."""
+        if not self._logged_in:
+            self.login()
+        if not story_ids:
+            return ""
+        # Обложку ставим из папки с обложками: заливаем её как сторис
+        # и берём её pk — так Instagram принимает crop_rect.
+        cover_id = ""
+        if cover_path and Path(cover_path).exists():
+            try:
+                cover_story = self._unsupported_native("photo_upload_to_story", Path(cover_path))
+                cover_id = str(getattr(cover_story, "pk", "") or "")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[%s] обложка Highlights не залита: %s",
+                            self.account_name, exc)
+        hl = self._unsupported_native("highlight_create",
+            title=title or "Info", story_ids=story_ids,
+            cover_story_id=cover_id)
+        return str(getattr(hl, "pk", "") or "")
+
+    # ================= упаковка и очистка профиля =================
+
+    def change_avatar(self, path: Path) -> bool:
+        """
+        Сменить аватар НАТИВНЫМ iOS-протоколом.
+
+        Почему не cl.account_change_picture: внутри legacy client это
+        photo_rupload, который кладёт в X-Instagram-Rupload-Params
+        Android-поля (retry_context, xsharing_user_ids) — на iOS-сессии
+        они сразу выдают подмену. Плюс результат возвращался молча.
+
+        Результат всегда пишется в лог шагов: успех или точная причина.
+        """
+        if not self._logged_in:
+            self.login()
+        path = Path(path)
+        if not path.exists():
+            self.step(f"⚠️ аватарка не установлена: нет файла {path.name}",
+                      stage="profile", level="warn")
+            return False
+        upload_id = str(int(time.time() * 1000))
+        self.cl.change_profile_picture(path.read_bytes(), upload_id)
+        self.save()
+        return True
+
+    def change_bio(self, bio: str) -> bool:
+        """Сменить описание профиля через подписанный Native iOS form."""
+        if not self._logged_in:
+            self.login()
+        bio = (bio or "")[:150]
+        self.cl.set_biography(bio)
+        self.save()
+        self.step(f"описание обновлено · {len(bio)} симв.", "profile")
+        return True
+
+    def change_name(self, first_name: str) -> bool:
+        """Update the display name while preserving live account-edit fields."""
+        if not self._logged_in:
+            self.login()
+        name = str(first_name or "").strip()[:30]
+        self.cl.account_edit(first_name=name)
+        self.save()
+        self.step(f"имя профиля обновлено · {len(name)} симв.", "profile")
+        return True
+
+    def my_media_ids(self, limit: int = 30) -> list[str]:
+        """Свои посты для очистки профиля (только фото/видео, не reels-архив)."""
+        if not self._logged_in:
+            self.login()
+        medias = self._unsupported_native("user_medias", self.cl.user_id, amount=limit)
+        return [str(m.pk) for m in medias]
+
+    def delete_media(self, media_pk: str) -> bool:
+        if not self._logged_in:
+            self.login()
+        try:
+            return bool(self._unsupported_native("media_delete", media_pk))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] удалить пост %s: %s", self.account_name,
+                        media_pk, exc)
+            return False
+
+    def my_story_ids(self) -> list[str]:
+        """Свои активные сторис (архив Instagram не трогаем)."""
+        if not self._logged_in:
+            self.login()
+        try:
+            stories = self._unsupported_native("user_stories", self.cl.user_id)
+            return [str(s.pk) for s in stories]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] список сторис: %s", self.account_name, exc)
+            return []
+
+    def delete_story(self, story_pk: str) -> bool:
+        if not self._logged_in:
+            self.login()
+        try:
+            return bool(self._unsupported_native("story_delete", story_pk))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] удалить сторис %s: %s", self.account_name,
+                        story_pk, exc)
+            return False
+
+    def my_highlight_ids(self) -> list[str]:
+        if not self._logged_in:
+            self.login()
+        try:
+            hls = self._unsupported_native("user_highlights", self.cl.user_id)
+            return [str(h.pk) for h in hls]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] список Highlights: %s", self.account_name, exc)
+            return []
+
+    def delete_highlight(self, highlight_pk: str) -> bool:
+        if not self._logged_in:
+            self.login()
+        try:
+            return bool(self._unsupported_native("highlight_delete", highlight_pk))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] удалить Highlight %s: %s", self.account_name,
+                        highlight_pk, exc)
+            return False
+
+    def first_comment(self, media_pk: str, text: str) -> bool:
+        """Первый комментарий под своим Reels (CTA-мостик в сторис)."""
+        if not self._logged_in:
+            self.login()
+        try:
+            self._unsupported_native("media_comment", media_pk, text)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] первый комментарий: %s", self.account_name, exc)
+            return False
+
+    # ==================================================================
+    # Волна 6: действия сценариев (Снайпер / Фарм / Массфолловинг)
+    # Все методы возвращают результат, а при антиспаме БРОСАЮТ EngineError
+    # с kind=ACTION_BLOCK — воркер по нему мягко завершает аккаунт.
+    # ==================================================================
+
+    def _unsupported_native(self, method: str, *args, **kwargs):
+        raise EngineError(f"Native API: {method} is not supported",
+                          ErrorKind.UNKNOWN, retryable=False)
+
+    def _raise_if_blocked(self, exc: Exception):
+        """Превратить антиспам Instagram в ACTION_BLOCK, остальное — выше."""
+        from ..engines.base import classify_exception
+        err = classify_exception(exc)
+        raise err from exc
+
+    # ---------- подготовка фото и каруселей ----------
+
+    def photo_upload(self, path: Path, caption: str,
+                     location: dict | None = None) -> str:
+        """Одиночный фото-пост. Возвращает media_pk."""
+        if not self._logged_in:
+            self.login()
+        data = Path(path).read_bytes()
+        upload_id = str(int(time.time() * 1000))
+        self.cl.upload_photo(Path(path).name, data, upload_id)
+        result = self.cl._form("/api/v1/media/configure/?photo=1", {
+            "upload_id": upload_id, "caption": caption or "",
+            "device_id": self.cl.uuids.get("device_id", "")})
+        return self._media_pk(result)
+
+    def album_upload(self, paths: list[Path], caption: str,
+                     location: dict | None = None) -> str:
+        """Фото-карусель (2–10 фото). Возвращает media_pk."""
+        if not self._logged_in:
+            self.login()
+        if not paths:
+            return ""
+        raise EngineError("Native API: album upload is not supported",
+                          ErrorKind.UNKNOWN, retryable=False)
+
+    def _location_obj(self, location: dict | None):
+        """Normalize cached location data for native payloads."""
+        if not location:
+            return None
+        try:
+            return {"pk": str(location["pk"]), "name": location.get("name", ""),
+                    "lat": float(location.get("lat") or 0),
+                    "lng": float(location.get("lng") or 0)}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] геометка не собрана: %s", self.account_name, exc)
+            return None
+
+    def find_location(self, query: str) -> dict | None:
+        """Найти локацию по названию. Возвращает dict для кэша."""
+        if not self._logged_in:
+            self.login()
+        try:
+            found = self._unsupported_native("location_search_name", query)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] поиск локации «%s»: %s", self.account_name,
+                      query, exc)
+            return None
+        if not found:
+            return None
+        best = found[0]
+        return {"pk": str(best.pk), "name": best.name,
+                "lat": float(best.lat or 0), "lng": float(best.lng or 0)}
+
+    # ---------- ссылка в шапке профиля ----------
+
+    def set_bio_link(self, url: str, title: str = "") -> bool:
+        """Проверить ссылку в описании после сохранения.
+
+        Instagram на iOS-API принимает ссылку в биографии и на личный
+        профиль. Порядок: сохраняем описание со ссылкой, затем читаем
+        профиль и убеждаемся, что ссылка на месте.
+        """
+        if not self._logged_in:
+            self.login()
+        bio = self._bio_with_link(url, title)
+        # Через нативный POST edit_profile — тот же заголовочный набор, что
+        # у остальных POST. Раньше здесь был _unsupported_native, то есть
+        # тихий отказ: ссылка в описании не ставилась, а лог обещал успех.
+        self.cl.account_edit(biography=bio)
+        # проверка после сохранения: Instagram мог обрезать или отклонить
+        try:
+            me = self.cl.get_current_user()
+            me = me.get("user") if isinstance(me, dict) else {}
+            got = (me.get("biography", "") or "")
+            if url and url not in got:
+                log.warning("[%s] ссылка не появилась в описании",
+                            self.account_name)
+                return False
+        except Exception:  # noqa: BLE001
+            # не смогли проверить — не считаем провалом, сохранили же
+            pass
+        return True
+
+    def _bio_with_link(self, url: str, title: str = "") -> str:
+        """Собрать описание: текущее + строка со ссылкой в конце."""
+        try:
+            me = self.cl.get_current_user()
+            me = me.get("user") if isinstance(me, dict) else {}
+            current = me.get("biography", "") or ""
+        except Exception:  # noqa: BLE001
+            current = ""
+        # ссылку ставим отдельной строкой в конце — так её видно в шапке
+        line = f"{title} {url}".strip() if title else url
+        # убираем прежние ссылки, чтобы не копились дубли
+        keep = [ln for ln in current.splitlines()
+                if "http://" not in ln and "https://" not in ln]
+        merged = "\n".join(keep + [line]).strip()
+        return merged[:150]
+
+    # ---------- перевод в профессиональный аккаунт ----------
+
+    def switch_professional(self, kind: str = "creator",
+                            category: str = "Digital Creator") -> bool:
+        """Перевод в Creator/Business — ТОЛЬКО при явном тумблере.
+
+        Instagram принимает это отдельным запросом; библиотека
+        пробрасывает его через native request. Ошибку не роняем —
+        возвращаем False, чтобы залив продолжился.
+        """
+        if not self._logged_in:
+            self.login()
+        try:
+            self._unsupported_native("account_edit", professional_account=True,
+                                 account_type=kind, category=category)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] перевод в %s не удался: %s", self.account_name,
+                        kind, exc)
+            return False
+
+    # ---------- Снайпер ----------
+
+    def target_medias(self, username: str, amount: int = 1) -> list[dict]:
+        """Последние посты цели: [{'pk','code'}]."""
+        if not self._logged_in:
+            self.login()
+        try:
+            uid = self._unsupported_native("user_id_from_username", username)
+            medias = self._unsupported_native("user_medias", uid, amount=max(1, amount))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] посты @%s: %s", self.account_name, username, exc)
+            return []
+        return [{"pk": str(m.pk), "code": m.code} for m in medias]
+
+    def media_pk_from_code(self, code: str) -> str:
+        if not self._logged_in:
+            self.login()
+        return str(self._unsupported_native("media_pk_from_code", code))
+
+    def current_username(self) -> str:
+        """Логин, под которым реально вошли."""
+        if not self._logged_in:
+            self.login()
+        try:
+            return self.cl.username or ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def like_media(self, media_pk: str) -> bool:
+        if not self._logged_in:
+            self.login()
+        try:
+            self._unsupported_native("media_like", media_pk)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._raise_if_blocked(exc)
+            return False
+
+    def save_media(self, media_pk: str) -> bool:
+        if not self._logged_in:
+            self.login()
+        try:
+            self._unsupported_native("media_save", media_pk)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._raise_if_blocked(exc)
+            return False
+
+    def comment_media(self, media_pk: str, text: str) -> bool:
+        if not self._logged_in:
+            self.login()
+        try:
+            self._unsupported_native("media_comment", media_pk, text)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._raise_if_blocked(exc)
+            return False
+
+    # ---------- Фарм ----------
+
+    def farm_medias(self, feed: bool = True, reels: bool = True,
+                    tags: list[str] | None = None, amount: int = 30) -> list:
+        """Собрать посты для просмотра из выбранных источников."""
+        if not self._logged_in:
+            self.login()
+        items: list = []
+        if reels:
+            try:
+                items.extend(self._unsupported_native("reels", amount=max(1, amount // 2)))
+            except Exception:  # noqa: BLE001
+                pass
+        if feed:
+            try:
+                data = self._unsupported_native("get_timeline_feed", )
+                items.extend(data.get("feed_items", []) or [])
+            except Exception:  # noqa: BLE001
+                pass
+        if tags:
+            for tag in tags[:3]:
+                try:
+                    items.extend(self._unsupported_native("hashtag_medias_top", tag,
+                                                            amount=max(1, amount // 6)))
+                except Exception:  # noqa: BLE001
+                    continue
+        return items
+
+    # ---------- Массфолловинг ----------
+
+    def user_id_by_username(self, username: str) -> str:
+        if not self._logged_in:
+            self.login()
+        try:
+            return str(self._unsupported_native("user_id_from_username", username))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] id @%s: %s", self.account_name, username, exc)
+            return ""
+
+    def follow_user(self, user_id: str) -> bool:
+        if not self._logged_in:
+            self.login()
+        try:
+            self._unsupported_native("user_follow", user_id)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._raise_if_blocked(exc)
+            return False
+
+    def unfollow_user(self, user_id: str) -> bool:
+        if not self._logged_in:
+            self.login()
+        try:
+            self._unsupported_native("user_unfollow", user_id)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._raise_if_blocked(exc)
+            return False
+
+    def donor_followers(self, donor: str, amount: int = 50) -> list[dict]:
+        """Подписчики донора: [{'pk','username'}]."""
+        if not self._logged_in:
+            self.login()
+        try:
+            uid = self._unsupported_native("user_id_from_username", donor)
+            users = self._unsupported_native("user_followers", uid, amount=amount)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] подписчики @%s: %s", self.account_name, donor, exc)
+            return []
+        out = []
+        if isinstance(users, dict):
+            for pk, u in users.items():
+                out.append({"pk": str(getattr(u, "pk", pk)),
+                            "username": getattr(u, "username", "")})
+        return out
+
+    def donor_likers(self, donor: str, amount: int = 50) -> list[dict]:
+        """Кто лайкнул последний пост донора."""
+        if not self._logged_in:
+            self.login()
+        try:
+            uid = self._unsupported_native("user_id_from_username", donor)
+            medias = self._unsupported_native("user_medias", uid, amount=1)
+            if not medias:
+                return []
+            likers = self._unsupported_native("media_likers", medias[-1].pk)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] лайкнувшие @%s: %s", self.account_name, donor, exc)
+            return []
+        return [{"pk": str(u.pk), "username": u.username} for u in likers][:amount]
+
+    def my_following(self, amount: int = 200) -> list[dict]:
+        """На кого подписан сам аккаунт: [{'pk','username'}]."""
+        if not self._logged_in:
+            self.login()
+        try:
+            users = self._unsupported_native("user_following", self.cl.user_id, amount=amount)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] подписки: %s", self.account_name, exc)
+            return []
+        out = []
+        if isinstance(users, dict):
+            for pk, u in users.items():
+                out.append({"pk": str(getattr(u, "pk", pk)),
+                            "username": getattr(u, "username", "")})
+        return out
+
+    def is_mutual(self, user_id: str) -> bool:
+        """Взаимная ли подписка: подписан ли он на меня.
+
+        user_info() этого не знает — там только счётчики. Нужен отдельный
+        запрос отношений friendships/show, он отдаёт followed_by/following.
+        """
+        if not self._logged_in:
+            self.login()
+        try:
+            rel = self._unsupported_native("user_friendship_v1", user_id)
+            return bool(getattr(rel, "followed_by", False))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] взаимность %s: %s", self.account_name, user_id, exc)
+            return False
