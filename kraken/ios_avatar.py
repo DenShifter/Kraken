@@ -32,6 +32,7 @@ import random
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlencode
 
 from . import ios_session as ios
 from . import ios_upload, tls
@@ -133,6 +134,23 @@ def upload_photo(session, path: Path, *, token: str = "",
     }
     app_id = str(app_id or "").strip() or ios.APP_ID_IOS
     headers["X-IG-App-ID"] = app_id
+    source_headers = getattr(session, "headers", {}) or {}
+    for key in ("Authorization", "X-IG-WWW-Claim", "ig-u-rur"):
+        value = source_headers.get(key)
+        if value:
+            headers[key] = str(value)
+    if token:
+        bearer = str(token).strip()
+        headers["Authorization"] = (bearer if bearer.lower().startswith("bearer ")
+                                     else "Bearer " + bearer)
+    rur = headers.get("ig-u-rur", "")
+    if rur:
+        headers["ig-u-rur"] = ios.clean_cookie_value(rur)
+
+    # A legacy session can already contain browser cookies. Remove sessionid
+    # before the photo request; the IGT bearer is the native auth mechanism.
+    jar = getattr(session, "cookies", None)
+    ios.prune_cookie_jar(jar, ios.NATIVE_COOKIE_ALLOWLIST)
 
     url = f"https://i.instagram.com/rupload_igphoto/{name}"
     if dump:
@@ -150,7 +168,7 @@ def upload_photo(session, path: Path, *, token: str = "",
     return upload_id
 
 
-def upload_photo_via_client(client, path: Path, *,
+def upload_photo_via_client(client, path: Path, *, token: str = "",
                             on_step=None, dump: bool = True) -> str:
     """
     Шаг 1 для аватара через ТУ ЖЕ сессию, что льёт Reels.
@@ -207,7 +225,7 @@ def upload_photo_via_client(client, path: Path, *,
     session = getattr(client, "private", None)
     if session is None or not hasattr(session, "post"):
         raise RuntimeError("нет приватной сессии")
-    return upload_photo(session, path, token="", account=None,
+    return upload_photo(session, path, token=token, account=None,
                         app_id=str(getattr(client, "app_id", "") or ""),
                         dump=dump)
 
@@ -244,11 +262,28 @@ def set_profile_picture(client, path: Path, *, token: str = "",
     if not app_id:
         app_id = ios.APP_ID_IOS
 
+    # NativeIosClient owns both requests: rupload_igphoto (media_type=1,
+    # Bearer/routing headers, technical-cookie allowlist) and the signed,
+    # URL-encoded change_profile_picture form with the same upload_id.
+    if isinstance(client, tls.NativeIosClient):
+        try:
+            data, _mime = _image_bytes(path)
+            upload_id = str(int(time.time() * 1000))
+            client.change_profile_picture(data, upload_id)
+            out["upload_id"] = upload_id
+            out["ok"] = True
+            say(f"✅ аватарка установлена: {path.name}", "info")
+            return out
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = f"change_profile_picture: {exc}"
+            say(f"⚠️ аватарка не установлена: {out['error'][:160]}", "warn")
+            return out
+
     try:
         # Грузим нативной сессией клиента — тем же путём, что работает
         # для обложки Reels. Свой «ручной» rupload остался резервом.
         upload_id = upload_photo_via_client(
-            client, path, on_step=say, dump=dump)
+            client, path, token=token, on_step=say, dump=dump)
         out["upload_id"] = upload_id
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"загрузка фото: {exc}"
@@ -292,23 +327,37 @@ def set_profile_picture(client, path: Path, *, token: str = "",
         log.debug("аватарка: uuids не собраны: %s", exc)
 
     try:
-        # native request формирует Authorization из authorization_data и
-        # применяет base_headers. Прямой private.post теряет Bearer.
+        jar = getattr(session, "cookies", None)
+        ios.prune_cookie_jar(jar, ios.NATIVE_COOKIE_ALLOWLIST)
+        # Last payload scrub is shared with the native signed-form path.
+        try:
+            from .ios_upload import scrub_payload
+            body = scrub_payload(body)
+        except Exception:  # noqa: BLE001
+            pass
+        # Native request forms signed_body + urlencode. Direct fallback does
+        # the same explicitly instead of sending a plain Python dict.
         request = getattr(client, "native request", None)
         if callable(request):
             resp = request("accounts/change_profile_picture/", data=body,
                            with_signature=True)
         else:
             auth = getattr(client, "authorization_data", {}) or {}
-            bearer = auth.get("authorization") or auth.get("Authorization")
+            bearer = (auth.get("authorization") or auth.get("Authorization")
+                      or (getattr(session, "headers", {}) or {}).get("Authorization"))
             headers = dict(getattr(session, "headers", {}) or {})
             if bearer:
-                headers["Authorization"] = str(bearer)
+                bearer = str(bearer).strip()
+                headers["Authorization"] = (bearer if bearer.lower().startswith("bearer ")
+                                             else "Bearer " + bearer)
             headers.update({"X-IG-App-ID": app_id,
                             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+            signed_body = "SIGNATURE." + json.dumps(
+                body, ensure_ascii=False, separators=(",", ":"))
+            form = urlencode({"signed_body": signed_body})
             resp = session.post(
                 "https://i.instagram.com/api/v1/accounts/change_profile_picture/",
-                data=body, headers=headers, timeout=60)
+                data=form, headers=headers, timeout=60)
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"change_profile_picture: {exc}"
         say(f"⚠️ аватарка не установлена: {out['error'][:160]}", "warn")

@@ -353,6 +353,11 @@ _SET_HEADER_MAP = {
 }
 
 
+def _normalize_ig_rur(value) -> str:
+    """Normalize Instagram's quoted/escaped RUR routing cookie/header."""
+    return str(value or "").strip().strip('"').replace(r"\054", ",")
+
+
 def sync_session_headers(client_or_session, response) -> dict[str, str]:
     """Переносит динамические ig-set-* заголовки ответа в private.headers."""
     session = getattr(client_or_session, "private", client_or_session)
@@ -368,6 +373,8 @@ def sync_session_headers(client_or_session, response) -> dict[str, str]:
             continue
         if dest == "Authorization" and not value.lower().startswith("bearer"):
             continue
+        if dest.lower() == "ig-u-rur":
+            value = _normalize_ig_rur(value)
         target[dest] = value
         changes[dest] = value
     return changes
@@ -1936,13 +1943,16 @@ class NativeIosClient:
             except Exception:  # noqa: BLE001
                 old = {}
             old.update(meta)
-            if isinstance(native_cookie_patch, dict):
-                try:
-                    from . import ios_session as _ios_session
+            try:
+                from . import ios_session as _ios_session
+                cookie_source = (native_cookie_patch
+                                 if isinstance(native_cookie_patch, dict)
+                                 else old.get("_dump_cookies"))
+                if isinstance(native_cookie_patch, dict) or "_dump_cookies" in old:
                     old["_dump_cookies"] = _ios_session.native_cookies(
-                        {"cookies": native_cookie_patch})
-                except Exception:  # noqa: BLE001
-                    old["_dump_cookies"] = {}
+                        {"cookies": cookie_source or {}})
+            except Exception:  # noqa: BLE001
+                old["_dump_cookies"] = {}
             fields["ios_meta_json"] = json.dumps(old, ensure_ascii=False)
         if not fields:
             return
@@ -1952,7 +1962,24 @@ class NativeIosClient:
         except Exception as exc:  # noqa: BLE001
             log.debug("состояние аккаунта %s не сохранено: %s", aid, exc)
 
+    _NATIVE_COOKIE_ALLOWLIST = frozenset({
+        "mid", "csrftoken", "rur", "ds_user_id"})
+
+    def _prune_native_cookies(self):
+        """Keep only technical cookies; the IGT bearer replaces sessionid."""
+        jar = getattr(getattr(self, "private", None), "cookies", None)
+        if jar is None:
+            return
+        try:
+            from . import ios_session as _ios_session
+            _ios_session.prune_cookie_jar(jar, self._NATIVE_COOKIE_ALLOWLIST)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("native cookie jar pruning failed: %s", exc)
+
     def _sync(self, response):
+        # IosSession processes Set-Cookie before this response hook. Remove
+        # sessionid/browser cookies before the next request can transmit them.
+        self._prune_native_cookies()
         changes = sync_session_headers(self, response)
         for key, value in changes.items():
             # Keep the request-level headers in step with IosSession.headers.
@@ -1971,6 +1998,24 @@ class NativeIosClient:
             from . import ios_session as _ios_session
             native_cookie_state = _ios_session.native_cookies(
                 {"cookies": self.private.cookies.get_dict()})
+            cookie_rur = _normalize_ig_rur(native_cookie_state.get("rur"))
+            current_rur = _normalize_ig_rur(self.headers.get("ig-u-rur"))
+            set_cookie = ""
+            for name, value in dict(response.headers or {}).items():
+                if str(name).lower() == "set-cookie":
+                    set_cookie += ";" + str(value or "")
+            cookie_rur_refreshed = bool(re.search(
+                r"(?:^|[,;])\s*rur\s*=", set_cookie, re.IGNORECASE))
+            # A response-issued routing header outranks a stale RUR cookie.
+            # Refresh from the cookie only when no live header exists, or
+            # this response explicitly delivered a new rur Set-Cookie.
+            if (cookie_rur and "ig-u-rur" not in changes
+                    and (not current_rur or cookie_rur_refreshed)):
+                self.private.headers["ig-u-rur"] = cookie_rur
+                self.headers["ig-u-rur"] = cookie_rur
+                self.state["ig-u-rur"] = cookie_rur
+                changes["ig-u-rur"] = cookie_rur
+                self._on_state_update({"ig-u-rur": cookie_rur})
             saved_cookie_state = _ios_session.native_cookies(
                 {"cookies": self.state.get("cookies") or {}})
             if native_cookie_state != saved_cookie_state:
@@ -1985,8 +2030,23 @@ class NativeIosClient:
             self._save_state()
 
     def request(self, method, path, **kwargs):
+        self._prune_native_cookies()
         headers = CaseInsensitiveDict(self.headers)
         headers.update(kwargs.pop("headers", {}) or {})
+        # Caller-supplied Cookie headers follow the same strict allowlist as
+        # the jar; in particular, never leak sessionid alongside IGT:2.
+        for key in list(headers):
+            if str(key).lower() != "cookie":
+                continue
+            safe_parts = []
+            for part in str(headers.get(key) or "").split(";"):
+                name, sep, value = part.partition("=")
+                if (sep and name.strip().lower() in self._NATIVE_COOKIE_ALLOWLIST):
+                    safe_parts.append(f"{name.strip()}={value.strip()}")
+            if safe_parts:
+                headers[key] = "; ".join(safe_parts)
+            else:
+                headers.pop(key, None)
         # Авторизация — ГАРАНТИРОВАНА на каждом запросе (и GET, и POST:
         # set_biography, rupload_igphoto, rupload_igvideo,
         # media/configure_to_clips). Если её забыли собрать в заголовках,
@@ -2052,9 +2112,9 @@ class NativeIosClient:
         html_error = _html_error(response)
         if html_error:
             raise NativeHttpError(response, html_error)
-        # Keep the same-account native cookie jar alongside IGT:2. Instagram
-        # may require ds_user_id/sessionid cookies even when Authorization is
-        # present; stripping them after current_user breaks subsequent rupload.
+        # IGT:2 is the native authentication credential. Keep only the
+        # technical-cookie allowlist; _sync prunes sessionid/browser cookies
+        # before the next API or rupload request.
         self._sync(response)
         # 202 у configure_to_clips означает, что обработка медиа ещё не
         # завершена. Передаём его как response-bearing exception, чтобы
@@ -2213,6 +2273,8 @@ class NativeIosClient:
             if (state_key == "authorization"
                     and not value.lower().startswith("bearer ")):
                 continue
+            if state_key == "rur":
+                value = _normalize_ig_rur(value)
             saved[state_key] = value
             self.state[state_key] = value
             self.headers[header_name] = value
@@ -2252,6 +2314,12 @@ class NativeIosClient:
         # `application/json` здесь давал 403 login_required при живом
         # current_user: GET проходил, а следующий POST отвергался.
         payload = dict(payload or {})
+        # Last safety boundary for all signed Native API forms.
+        try:
+            from .ios_upload import scrub_payload
+            payload = scrub_payload(payload)
+        except Exception:  # noqa: BLE001
+            pass
         # `_uid` — обязательное поле тела: без него Instagram считает
         # запрос «от нового клиента» и отвечает login_required, даже когда
         # заголовки и подпись верны. Значение — ds_user_id из токена.
@@ -2437,6 +2505,10 @@ class NativeIosClient:
         resume_headers["Content-Length"] = str(len(media_bytes) - offset)
         if segmented:
             resume_headers["Segment-Start-Offset"] = str(offset)
+            if offset > 0:
+                resume_headers["Segment-Type"] = "3"
+            else:
+                resume_headers.pop("Segment-Type", None)
         response = self.request("POST", url,
                                 data=media_bytes[offset:],
                                 headers=resume_headers)
@@ -2454,7 +2526,6 @@ class NativeIosClient:
                   "upload_id": str(upload_id),
                   "upload_media_height": str(m.get("height") or 0),
                   "upload_media_width": str(m.get("width") or 0),
-                  "xsharing_user_ids": "[]",
                   "image_compression": self._image_compression_params()}
         entity_name = str(entity_name)
         url = f"/rupload_igphoto/{entity_name}"
@@ -2488,7 +2559,7 @@ class NativeIosClient:
                   "upload_media_height": str(m.get("height") or 0),
                   "upload_media_width": str(m.get("width") or 0),
                   "upload_media_duration_ms": str(ms),
-                  "xsharing_user_ids": "[]",
+                  "is_clips_video": "1",
                   "image_compression": self._image_compression_params(),
                   "extract_audio_chunk": "0"}
         rupload_params = json.dumps(params, separators=(",", ":"))
@@ -2500,7 +2571,6 @@ class NativeIosClient:
             "X-Entity-Length": str(len(video_bytes)),
             "Offset": "0",
             "Segment-Start-Offset": "0",
-            "Segment-Type": "3",
             "X_FB_VIDEO_WATERFALL_ID": str(waterfall_id or upload_id),
             "X-Instagram-Rupload-Params": rupload_params,
             "Content-Type": "application/octet-stream",
@@ -2673,41 +2743,96 @@ class NativeIosClient:
             pass
         return self._form("/api/v1/media/configure_to_story/", payload)
 
+    def _current_edit_fields(self) -> dict[str, str]:
+        """Fetch the live profile fields required by edit_profile forms."""
+        response = self.get_current_user()  # GET current_user/?edit=true
+        user = response.get("user") if isinstance(response, dict) else {}
+        user = user if isinstance(user, dict) else {}
+        return {key: str(user[key])
+                for key in ("first_name", "username", "email", "phone_number")
+                if key in user and user[key] is not None}
+
     def account_edit(self, **fields):
         u = dict(self.uuids)
-        payload = dict(fields or {})
+        payload = self._current_edit_fields()
+        payload.update(dict(fields or {}))
         payload.setdefault("_uid", str(self.user_id or u.get("ds_user_id") or ""))
         payload.setdefault("_uuid", str(u.get("device_id") or ""))
         payload.setdefault("device_id", str(u.get("phone_id") or u.get("device_id") or ""))
         return self._form("/api/v1/accounts/edit_profile/", payload)
 
     def set_biography(self, biography):
-        """
-        Сменить «О себе».
-
-        Тело — то же, что отправляет приложение, а не один `raw_text`:
-        без `_uid`/`_uuid`/`device_id` Instagram отвечает 403
-        `login_required`, хотя заголовки и подпись верны. Именно это и
-        отличало рабочий GET от нерабочего POST.
-        """
+        """Update biography using a freshly hydrated, signed iOS profile form."""
         u = dict(self.uuids)
-        payload = {
+        payload = self._current_edit_fields()
+        payload.update({
             "raw_text": biography,
             "_uid": str(self.user_id or u.get("ds_user_id") or ""),
             "_uuid": str(u.get("device_id") or ""),
             "device_id": str(u.get("phone_id") or u.get("device_id") or ""),
-        }
+        })
         return self._form("/api/v1/accounts/set_biography/", payload)
 
+    def upload_avatar(self, image_bytes, upload_id, *, width=0, height=0):
+        """Upload one profile photo with the native iOS media_type=1 flow."""
+        upload_id = str(upload_id or int(time.time() * 1000))
+        entity_name = f"{upload_id}_0_{uuid.uuid4().hex[:12]}"
+        params = {
+            "media_type": "1",
+            "upload_id": upload_id,
+            "upload_media_height": str(int(height or 0)),
+            "upload_media_width": str(int(width or 0)),
+            "image_compression": self._image_compression_params(),
+        }
+        url = f"/rupload_igphoto/{entity_name}"
+        headers = self._rupload_headers({
+            "Offset": "0",
+            "X-Entity-Type": "image/jpeg",
+            "X-Entity-Length": str(len(image_bytes)),
+            "X-Entity-Name": entity_name,
+            "X_FB_PHOTO_WATERFALL_ID": str(uuid.uuid4()),
+            "X-Instagram-Rupload-Params": json.dumps(
+                params, separators=(",", ":")),
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(image_bytes)),
+        })
+        return self._rupload_post_with_resume(
+            url, image_bytes, headers, segmented=False)
+
     def change_profile_picture(self, image_bytes, upload_id):
-        self.upload_photo("profile_picture", image_bytes, upload_id)
+        """Upload the avatar, then bind the same upload_id to the profile."""
+        upload_id = str(upload_id or int(time.time() * 1000))
+        try:
+            from PIL import Image
+            import io as _io
+            with Image.open(_io.BytesIO(image_bytes)) as image:
+                width, height = image.size
+        except Exception:  # noqa: BLE001
+            width = height = 0
+        upload_result = self.upload_avatar(
+            image_bytes, upload_id, width=width, height=height)
+        if (isinstance(upload_result, dict)
+                and str(upload_result.get("status") or "").lower() == "fail"):
+            raise RuntimeError(f"rupload_igphoto rejected avatar: {upload_result}")
         u = dict(self.uuids)
-        return self._form("/api/v1/accounts/change_profile_picture/", {
-            "upload_id": str(upload_id),
+        payload = {
+            "use_fbuploader": "true",
+            "upload_id": upload_id,
             "_uid": str(self.user_id or u.get("ds_user_id") or ""),
             "_uuid": str(u.get("device_id") or ""),
             "device_id": str(u.get("phone_id") or u.get("device_id") or ""),
-        })
+        }
+        try:
+            from .ios_upload import scrub_payload
+            payload = scrub_payload(payload)
+        except Exception:  # noqa: BLE001
+            pass
+        result = self._form("/api/v1/accounts/change_profile_picture/", payload)
+        if (isinstance(result, dict)
+                and str(result.get("status") or "").lower() == "fail"):
+            raise RuntimeError("Instagram rejected avatar change: "
+                               + str(result.get("message") or result)[:200])
+        return result
 
 
 # ────────────────────────────────────────────────────────────────

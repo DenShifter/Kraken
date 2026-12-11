@@ -944,13 +944,86 @@ def clean_cookie_value(value: object) -> str:
     return "".join(ch for ch in text if ord(ch) < 128 and ch not in "\r\n")
 
 
-def native_cookies(dump: dict | None, account: dict | None = None) -> dict[str, str]:
-    """Return the allowlisted cookie state belonging to an iOS IGT session.
+NATIVE_COOKIE_ALLOWLIST = frozenset({
+    "mid", "csrftoken", "rur", "ds_user_id"})
 
-    The IGT:2 payload is the authoritative source for ``sessionid`` and
-    ``ds_user_id``. Native dump/session cookies may add ``mid``, ``csrftoken``
-    and routing ``rur``. A generic legacy ``account.cookies`` column is kept
-    auxiliary-only: its web sessionid/csrftoken must never override IGT auth.
+
+def prune_cookie_jar(jar, allowlist=NATIVE_COOKIE_ALLOWLIST) -> None:
+    """Remove cookies outside an allowlist from requests/curl cookie jars.
+
+    curl_cffi's ``Cookies`` iterates cookie *names* and exposes the actual
+    CookieJar as ``.jar``; requests CookieJar iterates Cookie objects itself.
+    Support both so browser cookies/sessionid cannot slip through merely
+    because the transport uses a different cookie container interface.
+    """
+    if jar is None:
+        return
+    allowed = {str(name).strip().lower() for name in (allowlist or ())}
+    source = getattr(jar, "jar", None) or jar
+    try:
+        entries = list(source)
+    except Exception:  # noqa: BLE001
+        entries = []
+    cookies = [item for item in entries if hasattr(item, "name")]
+    for cookie in cookies:
+        name = str(getattr(cookie, "name", "") or "").strip().lower()
+        if not name or name in allowed:
+            continue
+        domain = str(getattr(cookie, "domain", "") or "")
+        path = str(getattr(cookie, "path", "/") or "/")
+        try:
+            source.clear(domain, path, cookie.name)
+            continue
+        except Exception:  # noqa: BLE001
+            pass
+        delete = getattr(jar, "delete", None)
+        if callable(delete):
+            try:
+                delete(cookie.name, domain=domain, path=path)
+            except Exception:  # noqa: BLE001
+                try:
+                    delete(cookie.name)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    # Dict-like and curl Cookies fallback for containers without iterable
+    # Cookie objects. Delete by name, including every domain variant when the
+    # API supports it.
+    if cookies:
+        return
+    try:
+        values = jar.get_dict()
+    except Exception:  # noqa: BLE001
+        values = jar if isinstance(jar, dict) else {}
+    if not isinstance(values, dict):
+        return
+    for name in list(values):
+        if str(name).strip().lower() in allowed:
+            continue
+        delete = getattr(jar, "delete", None)
+        if callable(delete):
+            try:
+                delete(name)
+                continue
+            except Exception:  # noqa: BLE001
+                pass
+        pop = getattr(jar, "pop", None)
+        if callable(pop):
+            try:
+                pop(name, None)
+                continue
+            except Exception:  # noqa: BLE001
+                pass
+        if isinstance(jar, dict):
+            jar.pop(name, None)
+
+
+def native_cookies(dump: dict | None, account: dict | None = None) -> dict[str, str]:
+    """Return only technical cookies for an iOS IGT bearer session.
+
+    The IGT:2 token is sent in ``Authorization`` and is the sole auth
+    credential. ``sessionid`` must never enter the native cookie jar; retain
+    only ``mid``, ``csrftoken``, ``rur`` and ``ds_user_id``.
     """
     out: dict[str, str] = {}
     dump = dump if isinstance(dump, dict) else {}
@@ -980,12 +1053,10 @@ def native_cookies(dump: dict | None, account: dict | None = None) -> dict[str, 
         }
         for raw_name, raw_value in source.items():
             name = aliases.get(raw_name, raw_name)
-            if auxiliary_only:
-                allowed = {"mid", "ig_did", "datr", "rur"}
-            else:
-                allowed = {"sessionid", "ds_user_id", "mid", "csrftoken",
-                           "rur", "ig_did", "datr"}
-            if name not in allowed:
+            # account.cookies is auxiliary-only, but all sources share the
+            # strict native allowlist; no sessionid (or browser telemetry)
+            # may be emitted beside the IGT:2 Authorization header.
+            if name not in NATIVE_COOKIE_ALLOWLIST:
                 continue
             value = clean_cookie_value(raw_value)
             if value:

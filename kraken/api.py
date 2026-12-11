@@ -1306,6 +1306,8 @@ def _launch_config(cfg: dict, ready: dict | None = None,
                    f"старт конфигурации «{cfg.get('name')}»: "
                    f"пресет «{ready['preset']}», аккаунтов {ready['accounts_live']}, "
                    f"прокси: {ready['proxy_list'] or '9proxy'}")
+    store.task_log(tid, "info",
+                   "1 задание на 1 аккаунт (прогрев + профиль + N публикаций)")
     store.log(None, "info", f"задание #{tid} запущено")
 
     # привязываем задание к воркеру: все шаги пойдут в его лог,
@@ -1379,6 +1381,8 @@ def _task_runner(tid: int, cfg: dict, account_ids: list[int],
                                     creative_ids=creative_ids,
                                     preset_id=preset_id,
                                     force_now=force_now)
+        store.task_log(tid, "info",
+                       "1 задание на 1 аккаунт (прогрев + профиль + N публикаций)")
         created = int(res.get("created") or 0)
         store.update_task(tid, total_count=created or len(account_ids))
         if not created:
@@ -3906,9 +3910,10 @@ class PresetIn(BaseModel):
     warmup_like: int = 50
     warmup_pause_min: int = 3
     warmup_pause_max: int = 8
-    # карточка «Прогрев» (К5): где греть, чем, сколько смотреть
-    warmup_source: str = "feed"      # feed (лента) | tags (по хэштегам)
-    warmup_tags: str = ""            # теги через запятую, только для tags
+    # карточка «Прогрев»: единый нативный iOS Reels-сценарий
+    warmup_mode: str = "reels"
+    warmup_source: str = "reels"
+    warmup_tags: str = ""
     warmup_posts_min: int = 3
     warmup_posts_max: int = 7
     warmup_view_min: int = 4
@@ -3943,6 +3948,8 @@ class PresetIn(BaseModel):
     avatar_on: int = 0
     avatar_folder: str = ""
     avatar_delete_used: int = 0
+    profile_name_on: int = 0
+    profile_name_template: str = ""
     bio_mode: str = "template"       # template | csv
     bio_template: str = ""
     # ---------- первый комментарий (CTA) ----------
@@ -4106,9 +4113,9 @@ def _preset_fields(body: PresetIn) -> dict:
         "warmup_like": max(0, min(100, int(body.warmup_like or 0))),
         "warmup_pause_min": max(1, int(body.warmup_pause_min or 3)),
         "warmup_pause_max": max(1, int(body.warmup_pause_max or 8)),
-        # карточка «Прогрев» (К5)
-        "warmup_source": (body.warmup_source if body.warmup_source in
-                          ("feed", "tags") else "feed"),
+        # карточка «Прогрев»: native Reels / clips-discover only.
+        "warmup_mode": "reels",
+        "warmup_source": "reels",
         "warmup_tags": (body.warmup_tags or "").strip(),
         "warmup_posts_min": _wpmin,
         "warmup_posts_max": _wpmax,
@@ -4147,6 +4154,8 @@ def _preset_fields(body: PresetIn) -> dict:
         "avatar_on": 1 if body.avatar_on else 0,
         "avatar_folder": (body.avatar_folder or "").strip(),
         "avatar_delete_used": 1 if body.avatar_delete_used else 0,
+        "profile_name_on": 1 if body.profile_name_on else 0,
+        "profile_name_template": (body.profile_name_template or "").strip()[:30],
         "bio_mode": body.bio_mode if body.bio_mode in
                     ("template", "csv") else "template",
         "bio_template": (body.bio_template or "").strip()[:150],

@@ -1426,9 +1426,9 @@ class ApiEngine(BaseEngine):
                         "fps": getattr(probe, "fps", 0) or 0}
                 raw = video.read_bytes()
                 # Нативная iOS-цепочка Reels: бинарный POST видео
-                # `/rupload_igvideo/{upload_id}.mp4`, POST обложки, configure.
-                # Новая загрузка не делает preflight GET; GET разрешён лишь
-                # как resume fallback при сетевом обрыве.
+                # `/rupload_igvideo/fb_uploader_{upload_id}` (без .mp4),
+                # POST обложки, configure. Новая загрузка не делает
+                # preflight GET; GET разрешён только после сетевого обрыва.
                 cover_path = Path(thumb) if thumb else None
                 cover_raw = b""
                 if cover_path is not None and cover_path.exists():
@@ -1687,18 +1687,23 @@ class ApiEngine(BaseEngine):
         return True
 
     def change_bio(self, bio: str) -> bool:
-        """Сменить описание профиля.
-
-        ВАЖНО: account_edit меняет только текстовые поля профиля.
-        Никакого перевода в Creator/Business и никаких ссылок в шапке —
-        ссылки живут в стикере сторис, а не в bio.
-        """
+        """Сменить описание профиля через подписанный Native iOS form."""
         if not self._logged_in:
             self.login()
-        bio = (bio or "")[:150]     # лимит Instagram на описание
+        bio = (bio or "")[:150]
         self.cl.set_biography(bio)
         self.save()
         self.step(f"описание обновлено · {len(bio)} симв.", "profile")
+        return True
+
+    def change_name(self, first_name: str) -> bool:
+        """Update the display name while preserving live account-edit fields."""
+        if not self._logged_in:
+            self.login()
+        name = str(first_name or "").strip()[:30]
+        self.cl.account_edit(first_name=name)
+        self.save()
+        self.step(f"имя профиля обновлено · {len(name)} симв.", "profile")
         return True
 
     def my_media_ids(self, limit: int = 30) -> list[str]:

@@ -2479,13 +2479,13 @@ const PR_DEFAULTS = {
   name: '', video_folder: '', photo_folder: '', story_folder: '',
   story_cover_folder: '', avatar_folder: '', bg_folder: '', overlay_folder: '',
   cover_folder: '', photo_folder_unused: '',
-  caption: '', bio_template: '', bio_link_title: '', bio_link_urls: '',
+  caption: '', bio_template: '', profile_name_template: '', bio_link_title: '', bio_link_urls: '',
   cta_text: '', sn_targets: '', sn_posts: '',
   story_highlight_name: '', story_link_text: '', story_links: '',
   warmup_tags: '', farm_tags: '', farm_comment_texts: '', sn_texts: '',
   fl_donors: '', fl_targets: '', fl_whitelist: '', geo_locations: '',
   pro_category: '', uniq_mode: '', uniq_policy: '', media_type: 'reels',
-  preset_type: 'content', post_format: 'reels', warmup_source: 'feed',
+  preset_type: 'content', post_format: 'reels', warmup_mode: 'reels', warmup_source: 'reels',
   bio_mode: '', bio_link_source: '', sn_mode: '', fl_mode: '',
   fl_unfollow_mode: '', fl_source: '', tags_mode: '', tags_position: '',
   story_order: '', carousel_order: 'random', pro_type: '', overlay_pos: '',
@@ -2497,9 +2497,9 @@ const PR_DEFAULTS = {
   overlay_scale: 30, overlay_opacity: 80, overlay_x: 50, overlay_y: 50,
   uniq_rotate: 100, uniq_speed: 100, uniq_color: 0, uniq_noise: 0,
   uniq_meta: 0, uniq_audio: 0,
-  warmup_posts: 0, warmup_posts_min: 0, warmup_posts_max: 0,
+  warmup_posts: 0, warmup_posts_min: 3, warmup_posts_max: 7,
   warmup_pause_min: 0, warmup_pause_max: 0,
-  warmup_view_min: 0, warmup_view_max: 0,
+  warmup_view_min: 4, warmup_view_max: 10,
   farm_posts_min: 0, farm_posts_max: 0, farm_pause_min: 0, farm_pause_max: 0,
   farm_view_min: 0, farm_view_max: 0,
   sn_count_min: 0, sn_count_max: 0, sn_posts_per_target: 0,
@@ -2515,7 +2515,8 @@ const PR_DEFAULTS = {
   bg_on: 0, overlay_on: 0, deep_uniq: 0, uniq_on: 0, photo_uniq: 0,
   story_uniq: 0, shuffle_files: 0, show_in_grid: 0, post_save: 0,
   post_share: 0, cta_on: 0, clean_on: 0, clean_posts: 0, clean_stories: 0,
-  warmup_on: 0, warmup_like: 0, farm_feed: 1, farm_reels: 1, farm_like: 0,
+  profile_name_on: 0,
+  warmup_on: 1, warmup_like: 50, farm_feed: 1, farm_reels: 1, farm_like: 0,
   farm_comment: 0, farm_save: 0, farm_view_min_unused: 0, farm_tags_on: 0,
   sn_like_on: 0, sn_nodup_farm: 0, stories_on: 0, story_link_on: 0,
   story_highlight_on: 0, bio_link_on: 0, pro_on: 0, geo_on: 0,
@@ -3164,29 +3165,17 @@ function renderPresetPanel(p){
      <div class="collapse-in" style="padding-top:14px">
       <div class="grid2">
         <div class="field-block">
-          <label>Где греть</label>
-           <select id="pr-warm-mode" onchange="prSaveField(${p.id},'warmup_mode',this.value)">
-             <option value="mixed" ${(p.warmup_mode||'mixed')==='mixed'?'selected':''}>Лента + Reels + сторис</option>
-             <option value="reels" ${p.warmup_mode==='reels'?'selected':''}>Reels</option>
-             <option value="feed" ${p.warmup_mode==='feed'?'selected':''}>Лента</option>
-             <option value="tags" ${p.warmup_mode==='tags'?'selected':''}>Explore / теги</option>
-           </select>
-           <label style="margin-top:8px">Источник</label>
-           <select id="pr-warm-source" onchange="prWarmSource(this.value,${p.id})">
-             <option value="feed" ${(p.warmup_source||'feed')==='feed'?'selected':''}>Лента</option>
-             <option value="tags" ${p.warmup_source==='tags'?'selected':''}>По хэштегам</option>
+          <label>Источник прогрева</label>
+          <select id="pr-warm-mode" onchange="prSaveField(${p.id},'warmup_mode','reels');prSaveField(${p.id},'warmup_source','reels')">
+            <option value="reels" selected>Reels · нативный iOS clips/discover</option>
           </select>
-          <div class="sub" id="pr-warm-hint" style="margin-top:5px">
-            ${p.warmup_source==='tags'?'Аккаунт листает посты конкретных тегов — безопаснее для узкой тематики.':'Лента — рекомендации Instagram. Универсальный вариант.'}
+          <div class="sub" style="margin-top:5px">
+            Просмотры отправляются через POST /api/v1/clips/discover/ и фиксируются write_seen_state.
           </div>
         </div>
-        <div class="field-block" id="pr-warm-tags-wrap"
-             style="display:${p.warmup_source==='tags'?'block':'none'}">
-          <label>Теги через запятую</label>
-          <input id="pr-warm-tags" value="${prEsc(p.warmup_tags||'')}"
-                 placeholder="reels, мемы, путешествия"
-                 onchange="prSaveField(${p.id},'warmup_tags',this.value)">
-          <div class="sub" style="margin-top:5px">Берутся первые три — по ним идёт смешивание тематик.</div>
+        <div class="field-block">
+          <label>Параметры просмотра Reels</label>
+          <div class="sub">Число просмотров, длительность и шанс лайка настраиваются ниже.</div>
         </div>
       </div>
 
@@ -3481,6 +3470,22 @@ function renderPresetPanel(p){
               <span class="track"></span>
             </label>
           </div>
+        </div>
+
+        <div class="tgl-line" style="margin-top:14px">
+          <div><div class="tt">Изменить имя профиля</div>
+            <div class="td">Значение попадёт в поле first_name; остальные поля аккаунта сохраняются.</div></div>
+          <label class="tgl">
+            <input type="checkbox" ${p.profile_name_on?'checked':''}
+                   onchange="prSaveField(${p.id},'profile_name_on',this.checked?1:0)">
+            <span class="track"></span>
+          </label>
+        </div>
+        <div class="field-block" style="margin-top:8px;max-width:520px">
+          <label>Новое имя профиля</label>
+          <input type="text" maxlength="30" value="${prEsc(p.profile_name_template||'')}"
+                 placeholder="Имя и фамилия"
+                 onchange="prSaveField(${p.id},'profile_name_template',this.value)">
         </div>
 
         <hr class="sep">
@@ -3957,8 +3962,9 @@ function prPayloadFrom(p){
     shuffle_files: p.shuffle_files, show_in_grid: p.show_in_grid,
     warmup_posts: p.warmup_posts, warmup_like: p.warmup_like,
     warmup_pause_min: p.warmup_pause_min, warmup_pause_max: p.warmup_pause_max,
-    // карточка «Прогрев» (К5)
-    warmup_source: p.warmup_source || 'feed',
+    // карточка «Прогрев»: нативный Reels / clips-discover
+    warmup_mode: p.warmup_mode || 'reels',
+    warmup_source: p.warmup_source || 'reels',
     warmup_tags: p.warmup_tags || '',
     warmup_posts_min: p.warmup_posts_min ?? 3,
     warmup_posts_max: p.warmup_posts_max ?? 7,
@@ -3986,6 +3992,8 @@ function prPayloadFrom(p){
     clean_stories: p.clean_stories,
     avatar_on: p.avatar_on, avatar_folder: p.avatar_folder || '',
     avatar_delete_used: p.avatar_delete_used,
+    profile_name_on: p.profile_name_on || 0,
+    profile_name_template: p.profile_name_template || '',
     bio_mode: p.bio_mode || 'template', bio_template: p.bio_template || '',
     // первый комментарий
     cta_on: p.cta_on, cta_text: p.cta_text || '',

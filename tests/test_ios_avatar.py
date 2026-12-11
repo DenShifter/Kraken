@@ -12,6 +12,7 @@
 import json
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -35,6 +36,19 @@ class FakeResp:
         return self._payload
 
 
+class FakeCookie:
+    def __init__(self, name, value):
+        self.name, self.value = name, value
+        self.domain, self.path = ".instagram.com", "/"
+
+
+class FakeCookieJar(list):
+    def clear(self, domain, path, name):
+        self[:] = [cookie for cookie in self
+                   if not (cookie.domain == domain and cookie.path == path
+                           and cookie.name == name)]
+
+
 class FakeSession:
     """Запоминает всё, что уходит в сеть."""
 
@@ -42,6 +56,18 @@ class FakeSession:
         self.calls = []
         self.status = status
         self.payload = payload if payload is not None else {"status": "ok"}
+        self.headers = {
+            "Authorization": "Bearer IGT:2:avatar-test",
+            "X-IG-WWW-Claim": "hmac.avatar-claim",
+            "ig-u-rur": "RVA,AVATAR",
+        }
+        self.cookies = FakeCookieJar([
+            FakeCookie("sessionid", "must-not-send"),
+            FakeCookie("mid", "MID-AVATAR"),
+            FakeCookie("csrftoken", "CSRF-AVATAR"),
+            FakeCookie("rur", "RVA,AVATAR"),
+            FakeCookie("ds_user_id", "5522113344"),
+        ])
 
     def post(self, url, **kw):
         self.calls.append({"url": url, "kw": kw})
@@ -52,6 +78,8 @@ class FakeClient:
     def __init__(self, session):
         self.private = session
         self.app_id = "124024574287414"
+        self.authorization_data = {"authorization":
+                                   "Bearer IGT:2:avatar-test"}
         self._kraken_ios_uuids = {"uuid": "U-1", "device_id": "D-2"}
 
 
@@ -96,6 +124,17 @@ chk("X_Entity-Type = image/jpeg", hdrs.get("X-Entity-Type") == "image/jpeg",
     str(hdrs.get("X-Entity-Type")))
 chk("X_FB_PHOTO_WATERFALL_ID есть", bool(hdrs.get("X_FB_PHOTO_WATERFALL_ID")))
 chk("Offset = 0", hdrs.get("Offset") == "0")
+chk("rupload использует Bearer IGT:2",
+    hdrs.get("Authorization") == "Bearer IGT:2:avatar-test",
+    str(hdrs.get("Authorization")))
+chk("rupload передаёт актуальный claim и RUR",
+    hdrs.get("X-IG-WWW-Claim") == "hmac.avatar-claim"
+    and hdrs.get("ig-u-rur") == "RVA,AVATAR",
+    f"{hdrs.get('X-IG-WWW-Claim')} / {hdrs.get('ig-u-rur')}")
+chk("sessionid не отправлен и удалён из cookie jar",
+    "sessionid" not in {cookie.name for cookie in sess.cookies}
+    and "Cookie" not in hdrs,
+    str([cookie.name for cookie in sess.cookies]))
 
 # Android-заголовков нет в наборе заголовков загрузки
 chk("нет X-IG-Android-ID в заголовках загрузки",
@@ -111,7 +150,18 @@ print("=" * 74)
 ch = sess.calls[1]
 chk("второй запрос — change_profile_picture",
     "/api/v1/accounts/change_profile_picture/" in ch["url"], ch["url"])
-body = ch["kw"]["data"]
+raw_form = ch["kw"]["data"]
+form = parse_qs(raw_form, keep_blank_values=True)
+signed_body = form.get("signed_body", [""])[0]
+body = json.loads(signed_body.split(".", 1)[1])
+chk("тело signed_body закодировано как URL-form",
+    raw_form.startswith("signed_body=SIGNATURE.")
+    and "%7B" in raw_form and "%22" in raw_form,
+    raw_form[:90])
+chk("change_profile_picture использует Bearer и без sessionid",
+    ch["kw"]["headers"].get("Authorization") == "Bearer IGT:2:avatar-test"
+    and "sessionid" not in {cookie.name for cookie in sess.cookies}
+    and "Cookie" not in ch["kw"]["headers"])
 chk("upload_id в теле", body.get("upload_id") == res["upload_id"], str(body))
 chk("родной _uuid в теле", body.get("_uuid") == "U-1", str(body))
 chk("родной device_id в теле", body.get("device_id") == "D-2", str(body))

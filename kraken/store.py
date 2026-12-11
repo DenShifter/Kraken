@@ -1,6 +1,7 @@
 """SQLite: аккаунты, прокси, креативы, задания, статистика, события."""
 from __future__ import annotations
 
+import json
 import logging
 import random
 import sqlite3
@@ -119,7 +120,12 @@ CREATE TABLE IF NOT EXISTS creatives (
 CREATE TABLE IF NOT EXISTS jobs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    creative_id  INTEGER NOT NULL REFERENCES creatives(id) ON DELETE CASCADE,
+    -- Keep completed job history when a used creative is removed. The batch
+    -- payload below is the authoritative list for multi-post jobs.
+    creative_id  INTEGER REFERENCES creatives(id) ON DELETE SET NULL,
+    creative_ids TEXT DEFAULT '[]',
+    total_count  INTEGER DEFAULT 1,
+    completed_count INTEGER DEFAULT 0,
     status       TEXT DEFAULT 'pending',
     attempts     INTEGER DEFAULT 0,
     scheduled_at REAL,
@@ -779,6 +785,9 @@ class Store:
                      "verified": "INTEGER DEFAULT 0",
                      "preset_id": "INTEGER DEFAULT 0",
                      "task_id": "INTEGER DEFAULT 0",
+                     "creative_ids": "TEXT DEFAULT '[]'",
+                     "total_count": "INTEGER DEFAULT 1",
+                     "completed_count": "INTEGER DEFAULT 0",
             # force_now: ручной запуск без ожидания (см. CREATE TABLE)
             "force_now": "INTEGER DEFAULT 0"},
             "media_stats": {"engine": "TEXT DEFAULT ''"},
@@ -941,8 +950,8 @@ class Store:
                         "uniq_color": "INTEGER DEFAULT 1",
                         "uniq_mode": "TEXT DEFAULT 'builtin'",
                         # прогрев по референсу: где греть, сколько смотреть
-                         "warmup_source": "TEXT DEFAULT 'feed'",
-                         "warmup_mode": "TEXT DEFAULT 'mixed'",
+                         "warmup_source": "TEXT DEFAULT 'reels'",
+                         "warmup_mode": "TEXT DEFAULT 'reels'",
                          "warmup_stories": "INTEGER DEFAULT 1",
                          "warmup_inter_post": "INTEGER DEFAULT 1",
                         "warmup_tags": "TEXT DEFAULT ''",
@@ -974,6 +983,8 @@ class Store:
                         "avatar_on": "INTEGER DEFAULT 0",
                         "avatar_folder": "TEXT DEFAULT ''",
                         "avatar_delete_used": "INTEGER DEFAULT 0",
+                        "profile_name_on": "INTEGER DEFAULT 0",
+                        "profile_name_template": "TEXT DEFAULT ''",
                         "bio_mode": "TEXT DEFAULT 'template'",
                         "bio_template": "TEXT DEFAULT ''",
                         # ---------- первый комментарий (Волна 5) ----------
@@ -1181,35 +1192,37 @@ class Store:
         # иначе проверка «Есть в списке ...» нечего находить.
         self._drop_name_unique()
 
-        # --- снять UNIQUE(account_id, creative_id) с jobs ---
-        # Без этого один ролик нельзя поставить на аккаунт дважды,
-        # и пачка из 20 постов молча превращалась в 1 пост.
-        # ВАЖНО: не через ALTER TABLE RENAME — он переписывает ссылки
-        # в других таблицах (media_stats.job_id смотрел на "jobs_old").
+        # --- jobs: сохранить историю батчей и убрать связь creative_id CASCADE ---
+        # Один account-level job содержит список креативов в creative_ids.
+        # Удаление использованного креатива не должно удалять историю job;
+        # миграцию делаем с сохранением внешних ссылок media_stats.job_id.
         row = self.conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'"
         ).fetchone()
-        if row and row[0] and "UNIQUE (account_id, creative_id)" in row[0]:
+        jobs_ddl = str(row[0] or "") if row else ""
+        jobs_info = {r[1]: r for r in self.conn.execute(
+            "PRAGMA table_info(jobs)")}
+        jobs_fks = [dict(r) for r in self.conn.execute(
+            "PRAGMA foreign_key_list(jobs)")]
+        creative_fk = next((fk for fk in jobs_fks
+                            if fk.get("from") == "creative_id"), {})
+        rebuild_jobs = bool(row and row[0]) and (
+            "UNIQUE (account_id, creative_id)" in jobs_ddl
+            or bool(jobs_info.get("creative_id")
+                    and int(jobs_info["creative_id"]["notnull"] or 0))
+            or str(creative_fk.get("on_delete") or "").upper() != "SET NULL")
+        if rebuild_jobs:
             cols = [r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")]
-            #####################################################################
-            # ВАЖНО: набор колонок jobs_new должен ПОЛНОСТЬЮ совпадать с тем,
-            # что мы копируем ниже (`INSERT INTO jobs_new ({collist})`).
-            #
-            # Здесь не хватало preset_id и task_id. На любой базе, где эти
-            # колонки уже добавлены более поздними миграциями, пересоздание
-            # таблицы падало с
-            #     table jobs_new has no column named preset_id
-            # и миграция обрывалась на середине: jobs_new оставался мусором,
-            # а старая таблица с UNIQUE-ограничением продолжала жить —
-            # из-за чего пачка из 20 постов на аккаунт снова упиралась в
-            # «уже есть задание на этот креатив».
-            #####################################################################
-            have = set(cols)
+            # Keep this DDL aligned with `supported` below. Older databases
+            # may not have every newly introduced field yet.
             self.conn.execute(
                 "CREATE TABLE jobs_new ("
                 " id           INTEGER PRIMARY KEY AUTOINCREMENT,"
                 " account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,"
-                " creative_id  INTEGER NOT NULL REFERENCES creatives(id) ON DELETE CASCADE,"
+                " creative_id  INTEGER REFERENCES creatives(id) ON DELETE SET NULL,"
+                " creative_ids TEXT DEFAULT '[]',"
+                " total_count  INTEGER DEFAULT 1,"
+                " completed_count INTEGER DEFAULT 0,"
                 " status       TEXT DEFAULT 'pending',"
                 " attempts     INTEGER DEFAULT 0,"
                 " scheduled_at REAL,"
@@ -1226,11 +1239,14 @@ class Store:
                 " error        TEXT,"
                 " created_at   REAL)")
 
-            # Если в старой таблице какой-то из этих колонок нет — копируем
-            # только общие. Так INSERT не упадёт и на очень старых базах.
-            copy_cols = [c for c in cols if c in
-                         (have | {"preset_id", "task_id"})]
-            collist = ", ".join(copy_cols)
+            supported = {"id", "account_id", "creative_id", "creative_ids",
+                         "total_count", "completed_count", "status",
+                         "attempts", "scheduled_at", "started_at",
+                         "published_at", "media_pk", "media_code", "engine",
+                         "upload_sec", "verified", "preset_id", "task_id",
+                         "force_now", "error", "created_at"}
+            copy_cols = [c for c in cols if c in supported]
+            collist = ", ".join(f'"{c}"' for c in copy_cols)
             self.conn.execute(
                 f"INSERT INTO jobs_new ({collist}) SELECT {collist} FROM jobs")
             self.conn.execute("DROP TABLE jobs")
@@ -1238,9 +1254,20 @@ class Store:
             self.conn.execute("ALTER TABLE jobs_new RENAME TO jobs")
             self.conn.execute("PRAGMA legacy_alter_table = OFF")
             self.conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)")
+                "CREATE INDEX IF NOT EXISTS idx_jobs_status"
+                " ON jobs(status, scheduled_at)")
             self.conn.commit()
-            log.info("миграция: с jobs снят UNIQUE(account_id, creative_id)")
+            log.info("миграция jobs: восстановлена схема account-level batch")
+
+        # Старые опубликованные jobs представляли ровно один пост.
+        self.conn.execute(
+            "UPDATE jobs SET creative_ids='[]' WHERE COALESCE(creative_ids,'')='' ")
+        self.conn.execute(
+            "UPDATE jobs SET total_count=1 WHERE COALESCE(total_count,0)<1")
+        self.conn.execute(
+            "UPDATE jobs SET completed_count=1 WHERE status='published'"
+            " AND COALESCE(completed_count,0)=0")
+        self.conn.commit()
 
         # добить битые внешние ключи на "jobs_old" (следы прежней миграции)
         for (name, sql) in self.conn.execute(
@@ -2645,71 +2672,78 @@ class Store:
 
     # ---------------- jobs ----------------
 
-    def add_job(self, account_id: int, creative_id: int,
+    def add_job(self, account_id: int, creative_id: int | None,
                 scheduled_at: float | None = None,
                 preset_id: int = 0,
                 task_id: int = 0,
-                force_now: bool = False) -> int | None:
-        """
-        Ставит задание в очередь.
+                force_now: bool = False,
+                creative_ids: list[int] | None = None,
+                total_count: int | None = None) -> int | None:
+        """Create one queue row for an account, optionally containing a batch.
 
-        preset_id хранится в самом задании: при параллельном заливе
-        несколькими пресетами каждый ролик знает свой пресет — общее
-        поле worker.active_preset для этого не годится (race condition).
+        ``creative_ids`` preserves the ordered N-post plan in one job row;
+        ``creative_id`` remains the legacy/display pointer to the first item.
+        A missing list denotes a legacy/manual single-post job.
         """
-        # ═══ П.5: ЗАПРЕТ ДУБЛИРУЮЩИХ ЗАДАЧ НА АККАУНТ ═══
-        # На живом прогоне задача #4 работала на zoey155346.bennett, а
-        # рядом появлялись #94, #95, #97, #98, #99, #101, #104 — тоже на
-        # него. Каждая следующая видела «аккаунт занят», стояла в
-        # отложенном старте и засоряла лог активной задачи.
-        #
-        # ВАЖНО: внутри ОДНОЙ пачки на аккаунт ставится много заданий
-        # (20 постов — это 20 jobs), и это нормально. Дубль — это НОВАЯ
-        # пачка на аккаунт, у которого ещё есть незавершённая работа.
-        # Отличаем по task_id: задания одного запуска делят task_id.
-        if task_id:
+        batch_ids = None
+        if creative_ids is not None:
             try:
-                dup = self._one(
-                    "SELECT id, task_id FROM jobs WHERE account_id = ?"
-                    " AND status IN ('running', 'pending')"
-                    " AND COALESCE(task_id, 0) != ? LIMIT 1",
-                    (int(account_id), int(task_id)))
-                if dup:
-                    log.debug("задание не создано: у аккаунта %s уже есть "
-                              "задание #%s из задачи #%s",
-                              account_id, dup["id"], dup["task_id"])
-                    return None
-            except Exception as exc:  # noqa: BLE001
-                log.debug("проверка дубля задания: %s", exc)
+                batch_ids = [int(value) for value in creative_ids]
+            except (TypeError, ValueError):
+                return None
+            if not batch_ids:
+                return None
+            if creative_id is None:
+                creative_id = batch_ids[0]
+            if int(creative_id) != batch_ids[0]:
+                # The list order is authoritative; keep the compatibility FK
+                # pointing at its first creative.
+                creative_id = batch_ids[0]
 
-        # jobs.account_id / creative_id — обязательные FK. Аккаунт или
-        # креатив могли удалить, пока задание лежало в очереди: вставка
-        # падала бы на FOREIGN KEY и терялась вся пачка. Такое задание
-        # просто не создаём — оно всё равно неисполнимо.
         account_id = self._fk_id(account_id)
         creative_id = self._fk_id(creative_id)
-        if account_id is None or creative_id is None or \
-                not self._parent_exists("accounts", account_id) or \
-                not self._parent_exists("creatives", creative_id):
-            log.warning("задание не создано: нет аккаунта %s или креатива %s",
-                        account_id, creative_id)
+        if account_id is None or not self._parent_exists("accounts", account_id):
+            log.warning("задание не создано: нет аккаунта %s", account_id)
+            return None
+        if creative_id is not None and not self._parent_exists("creatives", creative_id):
+            log.warning("задание не создано: нет креатива %s", creative_id)
+            return None
+        if batch_ids is not None and any(
+                not self._parent_exists("creatives", cid) for cid in batch_ids):
+            log.warning("пакет не создан: один из креативов уже удалён")
+            return None
+        if creative_id is None:
             return None
 
+        # Exactly one active job per account in a task/run. This also blocks
+        # accidental duplicate scheduling if the launch callback fires twice.
+        if task_id:
+            dup = self._one(
+                "SELECT id, task_id FROM jobs WHERE account_id = ?"
+                " AND status IN ('running', 'pending') LIMIT 1",
+                (account_id,))
+            if dup:
+                log.debug("job не создан: у аккаунта %s уже есть активное "
+                          "задание #%s (task #%s)",
+                          account_id, dup["id"], dup["task_id"])
+                return None
+
+        ids_json = (json.dumps(batch_ids, separators=(",", ":"))
+                    if batch_ids is not None else "[]")
+        count = max(1, int(total_count or len(batch_ids or []) or 1))
         try:
-            # task_id: к какому запуску относится задание. Без него
-            # карточка задания не могла сверить счётчики с реальными
-            # статусами — в шапке висело «Успешно 0» при залитых постах.
             cur = self._exec(
-                "INSERT INTO jobs (account_id, creative_id, scheduled_at,"
-                " preset_id, task_id, force_now, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (account_id, creative_id, scheduled_at or time.time(),
+                "INSERT INTO jobs (account_id, creative_id, creative_ids,"
+                " total_count, completed_count, scheduled_at, preset_id,"
+                " task_id, force_now, created_at)"
+                " VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                (account_id, creative_id, ids_json, count,
+                 scheduled_at if scheduled_at is not None else time.time(),
                  int(preset_id or 0), int(task_id or 0),
                  1 if force_now else 0, time.time()),
             )
             return int(cur.lastrowid)
         except sqlite3.IntegrityError:
-            # незакрытая транзакция заблокировала бы запись во всей базе
             self.conn.rollback()
             return None
 
@@ -2729,12 +2763,39 @@ class Store:
             " LEFT JOIN creatives c ON c.id = j.creative_id"
             " WHERE j.id = ?", (jid,))
 
+    @staticmethod
+    def job_creative_ids(job: dict | None) -> list[int]:
+        """Ordered creative IDs for a batch job, with legacy single-job fallback."""
+        row = dict(job or {})
+        raw = row.get("creative_ids")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                raw = json.loads(raw)
+            except (TypeError, ValueError):
+                raw = []
+        ids = []
+        if isinstance(raw, (list, tuple)):
+            for value in raw:
+                try:
+                    cid = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if cid > 0:
+                    ids.append(cid)
+        if ids:
+            return ids
+        try:
+            cid = int(row.get("creative_id") or 0)
+        except (TypeError, ValueError):
+            cid = 0
+        return [cid] if cid > 0 else []
+
     def jobs(self, status: str | None = None, limit: int = 200) -> list[dict]:
         sql = (
             "SELECT j.*, a.name AS account_name, a.username, a.engine AS acc_engine,"
             " c.filename, c.caption FROM jobs j"
             " JOIN accounts a ON a.id = j.account_id"
-            " JOIN creatives c ON c.id = j.creative_id"
+            " LEFT JOIN creatives c ON c.id = j.creative_id"
         )
         params: tuple = ()
         if status:
@@ -2750,11 +2811,12 @@ class Store:
         """
         rows = self._all(
             "SELECT j.account_id, a.username, a.status,"
-            " SUM(CASE WHEN j.status='published' THEN 1 ELSE 0 END) AS done,"
+            " SUM(COALESCE(j.completed_count,0)) AS done,"
             " SUM(CASE WHEN j.status='pending' THEN 1 ELSE 0 END) AS waiting,"
             " SUM(CASE WHEN j.status='running' THEN 1 ELSE 0 END) AS active,"
             " SUM(CASE WHEN j.status='failed' THEN 1 ELSE 0 END) AS failed,"
-            " COUNT(*) AS total, MAX(j.published_at) AS last_at"
+            " SUM(COALESCE(j.total_count,1)) AS total,"
+            " MAX(j.published_at) AS last_at"
             " FROM jobs j JOIN accounts a ON a.id = j.account_id"
             " WHERE j.status IN ('pending','running','published','failed')"
             " GROUP BY j.account_id ORDER BY active DESC, waiting DESC, last_at DESC")
@@ -2774,9 +2836,9 @@ class Store:
     def pending_jobs(self, account_id: int) -> list[dict]:
         """Ожидающие задания аккаунта по порядку — это и есть его пачка."""
         return self._all(
-            "SELECT j.* FROM jobs j JOIN creatives c ON c.id = j.creative_id"
+            "SELECT j.* FROM jobs j"
             " WHERE j.account_id = ? AND j.status = 'pending'"
-            " ORDER BY c.id, j.scheduled_at, j.id", (account_id,))
+            " ORDER BY j.scheduled_at, j.id", (account_id,))
 
     def _settings_timezone(self):
         """Вернуть `settings[timezone]`; неверное/пустое значение → UTC."""
@@ -2847,9 +2909,10 @@ class Store:
         # settings[timezone]. Force-now намеренно исключён: кнопка
         # «запустить сейчас» должна выбирать job независимо от расписания.
         today_rows = self._all(
-            "SELECT account_id, COUNT(*) AS n FROM jobs"
-            " WHERE status='published' AND published_at>=?"
-            " GROUP BY account_id", (day_start,))
+            "SELECT account_id, SUM(COALESCE(completed_count,0)) AS n FROM jobs"
+            " WHERE COALESCE(published_at,0)>=?"
+            " AND COALESCE(completed_count,0)>0 GROUP BY account_id",
+            (day_start,))
         today_by_account = {int(r["account_id"]): int(r["n"] or 0)
                             for r in today_rows}
 
@@ -2859,7 +2922,8 @@ class Store:
         published_rows = self._all(
             "SELECT account_id, COALESCE(task_id,0) AS task_id,"
             " MAX(COALESCE(published_at,0)) AS last_at FROM jobs"
-            " WHERE status='published' GROUP BY account_id, COALESCE(task_id,0)")
+            " WHERE COALESCE(completed_count,0)>0"
+            " GROUP BY account_id, COALESCE(task_id,0)")
         published_by_account: dict[int, dict[int, float]] = {}
         for row in published_rows:
             aid = int(row["account_id"])
@@ -2927,23 +2991,53 @@ class Store:
             self.conn.commit()
             return cur.rowcount > 0
 
+    def record_job_post(self, jid: int, *, media_pk: str = "",
+                         media_code: str = "", engine: str = "",
+                         upload_sec: float = 0, verified: int = 0) -> int:
+        """Persist one successful publication inside an account-level job."""
+        now = time.time()
+        self._exec(
+            "UPDATE jobs SET completed_count=COALESCE(completed_count,0)+1,"
+            " media_pk=COALESCE(NULLIF(?,''),media_pk),"
+            " media_code=COALESCE(NULLIF(?,''),media_code),"
+            " engine=COALESCE(NULLIF(?,''),engine),"
+            " upload_sec=COALESCE(upload_sec,0)+?,"
+            " verified=MAX(COALESCE(verified,0),?), published_at=?"
+            " WHERE id=? AND status='running'",
+            (media_pk, media_code, engine, float(upload_sec or 0),
+             int(bool(verified)), now, int(jid)))
+        row = self.job(jid)
+        if row:
+            self.update_account(row["account_id"], last_post=now)
+            return int(row.get("completed_count") or 0)
+        return 0
+
     def finish_job(self, jid: int, status: str, *, media_pk: str = "",
                    media_code: str = "", error: str = "", engine: str = "",
                    upload_sec: float = 0, verified: int = 0) -> None:
+        now = time.time()
         self._exec(
-            "UPDATE jobs SET status = ?, media_pk = ?, media_code = ?,"
+            "UPDATE jobs SET status = ?,"
+            " media_pk = COALESCE(NULLIF(?,''), media_pk),"
+            " media_code = COALESCE(NULLIF(?,''), media_code),"
             " error = ?, engine = COALESCE(NULLIF(?,''), engine),"
-            " upload_sec = ?, verified = ?, published_at = ? WHERE id = ?",
+            " upload_sec = CASE WHEN ? > 0 THEN ? ELSE upload_sec END,"
+            " verified = MAX(COALESCE(verified,0), ?),"
+            " completed_count = CASE WHEN ?='published'"
+            "   AND COALESCE(completed_count,0)=0 THEN 1 ELSE completed_count END,"
+            " total_count = CASE WHEN ?='published' AND COALESCE(total_count,0)<1"
+            "   THEN 1 ELSE total_count END,"
+            " published_at = CASE WHEN ?='published'"
+            "   THEN COALESCE(published_at, ?) ELSE published_at END"
+            " WHERE id = ?",
             (status, media_pk, media_code, error[:1000], engine,
-             upload_sec, verified,
-             time.time() if status == "published" else None, jid),
+             float(upload_sec or 0), float(upload_sec or 0),
+             int(bool(verified)), status, status, status, now, int(jid)),
         )
         if status == "published":
-            # локальную переменную не зовём job: рядом есть метод Store.job,
-            # pyflakes считал это переопределением
             row = self.job(jid)
             if row:
-                self.update_account(row["account_id"], last_post=time.time())
+                self.update_account(row["account_id"], last_post=now)
 
     def bump_job(self, jid: int, max_attempts: int) -> str:
         job = self.job(jid) or {}
@@ -3123,15 +3217,17 @@ class Store:
             (account_login, media_code, time.time(), sha256))
 
     def published_since(self, aid: int, ts: float) -> int:
+        """Number of individual posts completed on/after ``ts``."""
         row = self._one(
-            "SELECT COUNT(*) AS c FROM jobs WHERE account_id = ?"
-            " AND status = 'published' AND published_at >= ?", (aid, ts))
-        return int(row["c"]) if row else 0
+            "SELECT SUM(COALESCE(completed_count,0)) AS c FROM jobs"
+            " WHERE account_id = ? AND COALESCE(published_at,0) >= ?",
+            (aid, ts))
+        return int(row["c"] or 0) if row else 0
 
     def last_post_ts(self, aid: int) -> float:
         row = self._one(
             "SELECT MAX(published_at) AS t FROM jobs"
-            " WHERE account_id = ? AND status = 'published'", (aid,))
+            " WHERE account_id = ? AND COALESCE(completed_count,0)>0", (aid,))
         return float(row["t"] or 0) if row else 0.0
 
     def reset_stuck_jobs(self) -> int:
@@ -3423,11 +3519,12 @@ class Store:
         не было — запрос падал с «no such column», и весь блок статистики
         по аккаунтам не отрисовывался. Считаем на лету из двух реальных
         источников:
-          • published_jobs — задания со статусом published;
+          • published_jobs — число публикаций, зафиксированных в заданиях
+            (completed_count; одна account-level job может содержать пачку);
           • published_history — фактически опубликованные посты (туда
             попадает и то, что залито вне заданий).
-        Берём большее из двух: если задание опубликовано, но история ещё
-        не записана, число не должно «прыгать назад».
+        Берём большее из двух: если job закрыта, но история ещё не записана,
+        число не должно «прыгать назад».
         """
         # LOWER() с обеих сторон: в published_history account_login
         # пишется как ввёл пользователь («Zoe_Bennett»), а username в
@@ -3436,7 +3533,9 @@ class Store:
         # появлялся даже после десятков постов.
         return self._all(
             "SELECT a.id, a.name, a.username, a.exhausted,"
-            " COALESCE((SELECT COUNT(*) FROM jobs j"
+            " COALESCE((SELECT SUM(CASE"
+            "             WHEN COALESCE(j.completed_count,0)>0"
+            "             THEN j.completed_count ELSE 1 END) FROM jobs j"
             "           WHERE j.account_id = a.id"
             "             AND j.status IN ('published','done')), 0)"
             "   AS published_jobs,"
@@ -3445,7 +3544,9 @@ class Store:
             "             AND COALESCE(ph.is_post,1)=1), 0)"
             "   AS published_history,"
             " MAX("
-            "   COALESCE((SELECT COUNT(*) FROM jobs j2"
+            "   COALESCE((SELECT SUM(CASE"
+            "               WHEN COALESCE(j2.completed_count,0)>0"
+            "               THEN j2.completed_count ELSE 1 END) FROM jobs j2"
             "             WHERE j2.account_id = a.id"
             "               AND j2.status IN ('published','done')), 0),"
             "   COALESCE((SELECT COUNT(*) FROM published_history ph2"

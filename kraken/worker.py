@@ -561,44 +561,51 @@ class Runner:
 
     def _warmup_settings(self, preset_id: int | None,
                          settings: dict) -> dict:
-        """Подмешивает в настройки движка параметры прогрева из пресета."""
+        """Resolve one canonical Reels warmup config for the account job."""
         settings = self._config_settings(settings)
-        if not self.store.sbool("warmup_enabled"):
-            return settings
+        # The worker owns the one canonical warmup phase. Disable ApiEngine's
+        # best-effort login warmup so enabled jobs do not warm twice and a
+        # disabled preset cannot be bypassed during login.
+        settings["api_warmup_session"] = "0"
         pr = self.store.preset(preset_id) if preset_id else None
-        if not pr:
-            return settings
-        # ═══ П.1: ЗАЛИВ И ПРОГРЕВ — РАЗНЫЕ РЕЖИМЫ ═══
-        # В KODA прогрев — это ОТДЕЛЬНЫЙ пресет типа «Прогрев / Фарм».
-        # Пресет «Залив» (content) прогрева не делает вообще, даже если
-        # в базе от старого пресета остался warmup_on=1.
-        #
-        # Что было на живом прогоне zoey155346.bennett: пресет залива
-        # с остаточным warmup_on=1 дёргал /feed/timeline/,
-        # /feed/reels_tray/, /discover/explore/, /feed/reels_media/ —
-        # четыре эндпоинта, которых в iOS API нет (ClientNotFoundError),
-        # падал в Android timeline, пропускал лайки («у поста нет pk»)
-        # и сразу после этого лил видео. Аккаунт получал ровно тот
-        # набор подозрительных запросов, которого не бывает в KODA.
-        ptype = str(pr.get("preset_type") or "content").strip().lower()
-        if ptype != "farm":
-            log.info("прогрев пропущен: пресет №%s типа «%s» — прогрев "
-                     "работает только в отдельном пресете «Прогрев / "
-                     "Фарм» (farm)", preset_id, ptype)
-            return settings
-        if not pr.get("warmup_on"):
-            return settings
         out = dict(settings)
+        if not self.store.sbool("warmup_enabled"):
+            out["_warmup"] = {
+                "enabled": False,
+                "skip_reason": "глобальный переключатель warmup_enabled выключен",
+            }
+            return out
+        if pr and not bool(pr.get("warmup_on")):
+            out["_warmup"] = {
+                "enabled": False,
+                "skip_reason": f"в пресете #{preset_id} выключен warmup_on",
+            }
+            return out
+
+        # Preset fields and the launch form use the same canonical names.
+        # If a launch has no preset, keep warmup enabled with safe defaults;
+        # a missing preset is not a silent reason to skip the user's global
+        # warmup switch.
+        def value(key, default):
+            raw = (pr or {}).get(key, default)
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return int(default)
+
+        pmin = max(0, min(50, value("warmup_posts_min", 3)))
+        pmax = max(pmin, min(50, value("warmup_posts_max", 7)))
+        vmin = max(1, min(120, value("warmup_view_min", 4)))
+        vmax = max(vmin, min(120, value("warmup_view_max", 10)))
         out["_warmup"] = {
-            "warmup_mode": pr.get("warmup_mode") or "mixed",
-            "warmup_stories": bool(pr.get("warmup_stories", 1)),
-            "warmup_source": pr.get("warmup_source") or "feed",
-            "warmup_tags": pr.get("warmup_tags") or "",
-            "warmup_posts_min": pr.get("warmup_posts_min") or 3,
-            "warmup_posts_max": pr.get("warmup_posts_max") or 7,
-            "warmup_view_min": pr.get("warmup_view_min") or 4,
-            "warmup_view_max": pr.get("warmup_view_max") or 10,
-            "warmup_like": pr.get("warmup_like") or 50,
+            "enabled": True,
+            "warmup_mode": "reels",
+            "warmup_source": "reels",
+            "warmup_posts_min": pmin,
+            "warmup_posts_max": pmax,
+            "warmup_view_min": vmin,
+            "warmup_view_max": vmax,
+            "warmup_like": max(0, min(100, value("warmup_like", 50))),
         }
         return out
 
@@ -770,19 +777,9 @@ class Runner:
                     jitter = 1          # чтобы не было строго одинаковых сдвигов
         skip_dup = self.store.sbool("skip_duplicate_creative")
 
-        # Чистим прошлый запуск: старые невыполненные задания — мусор,
-        # из-за них «20 не удалось» и «льём 40» вместо 20.
-        stale = self.store._all(
-            "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('pending','running')")
-        stale_n = int(stale[0]["n"]) if stale else 0
-        if stale_n:
-            self.store._exec(
-                "DELETE FROM jobs WHERE status IN ('pending','running')")
-
-        created, plan, warnings = 0, [], []
-        if stale_n:
-            warnings.append(
-                f"убрал {stale_n} старых заданий от прошлого запуска")
+        # Не удаляем чужие ожидающие задания: у каждого аккаунта должна
+        # оставаться одна очередь/одна batch-job, а повторы блокирует add_job.
+        created, total_posts, plan, warnings = 0, 0, [], []
         # ═══ РУЧНОЙ ЗАПУСК: СНЯТЬ СЕТЕВЫЕ ПАУЗЫ ═══
         # force_now = «Запустить сейчас (без ожидания)». Пользователь
         # нажал кнопку — значит ждать назначенное время и отсиживать
@@ -832,9 +829,10 @@ class Runner:
             done_ids = set()
             if skip_dup:
                 done_ids = {
-                    j["creative_id"] for j in self.store.jobs(limit=5000)
+                    cid for j in self.store.jobs(limit=5000)
                     if j["account_id"] == acc["id"]
                     and j["status"] in ("published", "pending", "running")
+                    for cid in self.store.job_creative_ids(j)
                 }
 
             if pick == "same":
@@ -914,31 +912,34 @@ class Runner:
                 warnings.append(f"{acc['username']}: нечего лить")
                 continue
 
-            offset = 0.0
-            acc_created = 0
-            for creative in picks:
-                # «Запустить сейчас» = без отложенного старта: первое
-                # задание пачки получает время «сейчас», остальные — только
-                # межпостовые паузы (они нужны всегда: 20 постов в одну
-                # секунду = мгновенный лимит).
-                when = (time.time() if force_now and offset == 0
-                        else cursor + offset)
-                jid = self.store.add_job(acc["id"], creative["id"], when,
-                                         preset_id=pid,
-                                         task_id=self.current_task_id or 0,
-                                         force_now=force_now)
-                if jid:
-                    created += 1
-                    acc_created += 1
-                offset += gap + random.randint(0, max(1, jitter))
+            # Один job на аккаунт: ordered creative_ids задаёт публикации,
+            # а воркер выполнит весь цикл на одной подтверждённой сессии.
+            ids = [int(creative["id"]) for creative in picks]
+            when = time.time() if force_now else cursor
+            jid = self.store.add_job(
+                acc["id"], ids[0], when, preset_id=pid,
+                task_id=self.current_task_id or 0, force_now=force_now,
+                creative_ids=ids, total_count=len(ids))
+            if jid:
+                created += 1
+                total_posts += len(ids)
+            else:
+                warnings.append(
+                    f"{acc['username']}: задание уже существует или креатив удалён")
 
-            plan.append({"account": acc["username"], "videos": acc_created,
-                         "start": cursor, "engine": "api",
-                         "wave": wave + 1})
+            plan.append({"account": acc["username"], "videos": len(ids),
+                         "jobs": 1 if jid else 0, "start": when,
+                         "engine": "api", "wave": wave + 1})
 
-            # внутри волны аккаунты идут параллельно: старт у всех общий,
-            # ждём только самый долгий из них
-            wave_span = max(wave_span, offset)
+            # Следующая волна планируется после оценочного времени цикла,
+            # но публикации внутри текущего цикла идут только по одному job.
+            if pr:
+                pmin = max(0, int(pr.get("pause_min") or 0))
+                pmax = max(pmin, int(pr.get("pause_max") or pmin))
+                cycle_span = max(0, len(ids) - 1) * pmax
+            else:
+                cycle_span = max(0, len(ids) - 1) * (gap + max(0, jitter))
+            wave_span = max(wave_span, float(cycle_span))
             at_wave_end = ((pos + 1) % parallel == 0) or (pos == len(accounts) - 1)
             if at_wave_end:
                 cursor += wave_span + acc_gap
@@ -946,11 +947,11 @@ class Runner:
                 wave_span = 0.0
 
         self.store.log(None, "info",
-                       f"пачка: {created} заданий на {len(plan)} аккаунтов")
-        return {"created": created, "mode": mode, "plan": plan,
+                       "1 задание на 1 аккаунт (прогрев + профиль + N публикаций)")
+        return {"created": created, "total_posts": total_posts,
+                "jobs_per_account": 1, "mode": mode, "plan": plan,
                 "warnings": warnings, "parallel": parallel,
-                "waves": wave,
-                "finish_estimate": cursor,
+                "waves": wave, "finish_estimate": cursor,
                 "needed_creatives": (len(accounts) * (size or self.store.sint("batch_size", 20))
                                      if mode == "unique" else None)}
 
@@ -1625,31 +1626,10 @@ class Runner:
         self._process_account_job_locked(job, acc)
 
     def _process_account_job_locked(self, job: dict, acc: dict) -> None:
-        # текущее (уже захваченное) задание + всё остальное, что ждёт
-        # этого аккаунта — это одна пачка, её и льём за один вход
-        # Queue cooldown and daily quota apply between individual jobs too.
-        # A session batch used to consume every pending item for this account
-        # immediately, bypassing next_job() entirely. With throttling enabled,
-        # process only the claimed item; remaining jobs return through the
-        # scheduler, which applies the account deadline before claiming them.
-        cooldown = str(self.store.setting("account_cooldown_seconds", "7200-14400") or "7200-14400")
-        try:
-            cooldown_enabled = any(int(part.strip()) > 0
-                                   for part in cooldown.split("-"))
-        except (TypeError, ValueError):
-            cooldown_enabled = True
-        try:
-            quota_enabled = int(self.store.setting(
-                "max_tasks_per_account_per_day", "2") or 2) > 0
-        except (TypeError, ValueError):
-            quota_enabled = True
-        # П.5: пачка собирается только при ВЫКЛЮЧЕННЫХ кулдауне/квоте.
-        # Включаешь троттлинг — задания идут по одному через next_job(), и
-        # остаток не загребается в тот же вход.
-        rest = ([] if cooldown_enabled or quota_enabled else
-                [j for j in self.store.pending_jobs(acc["id"])
-                 if j["id"] != job["id"]])
-        jobs = [job] + rest
+        # Одна job уже содержит весь упорядоченный список N публикаций.
+        # Нельзя дополнять её соседними legacy jobs: это нарушило бы
+        # гарантию «одна очередь на аккаунт» и объединило разные запуски.
+        jobs = [job]
         # Пачка этого входа — в поток-локальный контекст: _handle_error
         # сможет погасить её остаток при login_required/чекпоинте/бане
         # ДО планирования таймера задержки.
@@ -1694,14 +1674,10 @@ class Runner:
             self._run_scenario(acc, job, preset, ptype)
             return
 
-        mode = self.store.setting("batch_upload_mode", "session")
-        if mode == "session":
-            self._run_session(acc, jobs, claimed_id=job["id"])
-        else:
-            # jobs — локальная переменная этой функции; _run_single её не
-            # видит, поэтому передаём явно. Без аргумента падало с
-            # NameError: name 'jobs' is not defined на первом же ролике.
-            self._run_single(job, acc, jobs)
+        # One account job owns the complete N-publication cycle. Always keep
+        # one engine/session from login through warmup, profile and last post;
+        # the legacy batch_upload_mode="single" switch cannot split it.
+        self._run_session(acc, jobs, claimed_id=job["id"])
 
     # ---------- сценарии: снайпер / фарм / массфолловинг ----------
 
@@ -1794,16 +1770,27 @@ class Runner:
     def _run_session(self, acc: dict, jobs: list[dict],
                      claimed_id: int | None = None) -> None:
         aid = acc["id"]
-        # порядок = порядок файлов в библиотеке (как они лежат в папке)
-        order = {}
-        for idx, c in enumerate(reversed(self.store.creatives())):
-            order[c["id"]] = idx
-        jobs = sorted(jobs, key=lambda j: (order.get(j["creative_id"], 10**6),
-                                           j.get("scheduled_at") or 0, j["id"]))
-        # Пачка, которую везём в этом входе (после сортировки) — её и
-        # гасит _handle_error при бане/чекпоинте/истёкшей сессии.
+        # Legacy databases may still have several single-post rows. New
+        # account-level jobs carry an ordered creative_ids list and must not
+        # be sorted: that order is the requested publication sequence.
+        if len(jobs) > 1:
+            order = {c["id"]: idx for idx, c in
+                     enumerate(reversed(self.store.creatives()))}
+            jobs = sorted(jobs, key=lambda j: (
+                order.get(j.get("creative_id"), 10**6),
+                j.get("scheduled_at") or 0, j["id"]))
         self._batch_jobs = list(jobs)
-        total = len(jobs)
+        post_items = []
+        total = 0
+        already_done = 0
+        for item in jobs:
+            creative_ids = self.store.job_creative_ids(item)
+            completed = max(0, int(item.get("completed_count") or 0))
+            already_done += completed
+            for post_number, creative_id in enumerate(creative_ids, 1):
+                total += 1
+                if post_number > completed:
+                    post_items.append((item, int(creative_id), post_number))
         posted = failed = 0
         engine = None
         preset0 = self._preset_for(jobs[0] if jobs else None)
@@ -1892,35 +1879,53 @@ class Runner:
             # Фаза 2: нативный iOS warmup полностью завершается до профиля
             # и до подготовки первого медиа.
             warm = settings.get("_warmup") or {}
-            if warm and getattr(engine, "platform", "") == "ios":
+            if warm.get("enabled") and getattr(engine, "platform", "") == "ios":
                 started_warm = time.time()
                 self.store.step(aid,
-                    "[Фаза 1/3 · Прогрев] начинаю нативный iOS-прогрев аккаунта...",
+                    "[Фаза 1/3 · Прогрев] начинаю нативный iOS-прогрев Reels "
+                    f"(просмотры {warm.get('warmup_posts_min', 3)}.."
+                    f"{warm.get('warmup_posts_max', 7)}, пауза просмотра "
+                    f"{warm.get('warmup_view_min', 4)}.."
+                    f"{warm.get('warmup_view_max', 10)} с, лайк "
+                    f"{warm.get('warmup_like', 50)}%)",
                     stage="warmup")
                 try:
                     warm_engine = IosWarmupEngine(engine.cl, warm, report)
                     warm_engine.should_stop = getattr(engine, "should_stop", None)
                     result_warm = warm_engine.run("startup")
                 except Exception as exc:
-                    self.store.step(aid, f"[Фаза 2/4] прогрев не пройден: {exc}",
+                    self.store.step(aid, f"прогрев остановлен с ошибкой: {exc}",
                                     stage="warmup", level="error")
                     raise
                 self.store.step(aid,
-                    "[Фаза 1/3 · Прогрев] завершён (лента: %s, сторис: %s, reels: %s, "
-                    "лайков: %s, комментов: %s · за %.1fs) — перехожу дальше" %
-                    (result_warm.get("feed", 0), result_warm.get("stories", 0),
-                     result_warm.get("reels", 0), result_warm.get("likes", 0),
-                     result_warm.get("comments", 0), time.time() - started_warm),
+                    "[Фаза 1/3 · Прогрев] завершён · "
+                    f"загружено Reels {result_warm.get('feed', 0)}, "
+                    f"просмотрено {result_warm.get('reels', 0)}, "
+                    f"отмечено seen {result_warm.get('seen', 0)}, "
+                    f"лайков {result_warm.get('likes', 0)} "
+                    f"· за {time.time() - started_warm:.1f}с",
                     stage="warmup")
                 if not interruptible_wait(random.uniform(10, 25), getattr(engine, "should_stop", None)):
                     raise EngineError("залив остановлен пользователем", ErrorKind.UNKNOWN,
                                       retryable=False, short="остановлено пользователем")
+            elif not warm.get("enabled"):
+                reason = str(warm.get("skip_reason") or
+                             "конфигурация прогрева не сформирована")
+                self.store.step(aid, f"прогрев пропущен: {reason}",
+                                stage="warmup", level="warn")
+            else:
+                reason = (f"выбранный движок {getattr(engine, 'platform', 'unknown')} "
+                          "не поддерживает нативный iOS clips/discover")
+                self.store.step(aid, f"прогрев пропущен: {reason}",
+                                stage="warmup", level="warn")
 
             # ---- упаковка и очистка профиля (до залива) ----
             if preset0:
-                if preset0.get("clean_on") or preset0.get("avatar_on") or \
-                        (preset0.get("bio_mode") == "csv") or \
-                        preset0.get("bio_template"):
+                if (preset0.get("clean_on") or preset0.get("avatar_on")
+                        or preset0.get("profile_name_on")
+                        or preset0.get("bio_mode") == "csv"
+                        or preset0.get("bio_template")
+                        or preset0.get("bio_link_on")):
                     self._profile_prepare(engine, acc, preset0,
                                           jobs[0]["id"] if jobs else 0)
                     # перечитаем аккаунт: _profile_prepare мог обновить
@@ -1941,77 +1946,108 @@ class Runner:
             # отличать остановку пользователем от бана/чекпоинта.
             stopped = ""
             stop_reason = ""
-            idx = 0
-            for idx, item in enumerate(jobs, 1):
+            retry_wait = False
+            user_stopped = False
+            idx = already_done
+            for item, creative_id, post_number in post_items:
+                idx = post_number
                 if self._job_should_stop(item):
                     self.store.step(aid, "залив остановлен пользователем",
                                     stage="stop", level="warn")
+                    user_stopped = True
                     break
-                # первое задание уже захвачено вызывающим кодом
                 current = self.store.job(item["id"])
                 if not current or current.get("status") in ("cancelled", "stopped"):
                     continue
-                if item["id"] != claimed_id and not self.store.claim_job(item["id"]):
+                if item["id"] == claimed_id:
+                    if current.get("status") != "running":
+                        continue
+                elif current.get("status") != "pending" or not self.store.claim_job(item["id"]):
                     continue
-                creative = self.store.creative(item["creative_id"])
+                creative = self.store.creative(creative_id)
                 if not creative:
-                    self.store.finish_job(item["id"], "failed",
-                                          error="креатив удалён")
+                    error = f"креатив {creative_id} удалён"
+                    self.store.finish_job(item["id"], "failed", error=error)
+                    self.store.update_account(
+                        aid, cooldown_until=time.time() +
+                        max(1, self.store.sint("cooldown_minutes", 180)) * 60)
                     failed += 1
-                    continue
+                    retry_wait = True
+                    stop_reason = error
+                    break
+                current_item = dict(item)
+                current_item["creative_id"] = creative_id
                 try:
-                    uploaded = self._post_one(engine, acc, creative,
-                                              item["id"], idx, total, kind,
-                                              job=item)
+                    uploaded = self._post_one(
+                        engine, acc, creative, item["id"], idx, total, kind,
+                        job=current_item, finalize_job=False)
                     if uploaded:
                         posted += 1
                 except Exception as exc:  # noqa: BLE001
                     failed += 1
-                    self._handle_error(item, acc, exc, kind)
+                    self._handle_error(current_item, acc, exc, kind)
                     if getattr(exc, "kind", None) in (ErrorKind.AUTH,
                                                       ErrorKind.CHALLENGE,
                                                       ErrorKind.SESSION):
-                        # П.4: аккаунт забанен или требует чекпоинт —
-                        # дальше лить бессмысленно и ВРЕДНО (каждая
-                        # попытка на забаненном аккаунте усугубляет).
-                        # Запоминаем причину, чтобы не поставить в конце
-                        # «план выполнен → Отработан».
-                        # именно .value, а не str(kind): у ErrorKind
-                        # __str__ даёт «ErrorKind.SESSION», и сравнение
-                        # с ErrorKind.AUTH.value молча промахивалось —
-                        # бан подписывался как «Чекпоинт».
                         stopped = str(getattr(getattr(exc, "kind", None),
                                               "value", "") or "")
                         stop_reason = str(exc)[:300]
-                        break
-                    if not getattr(exc, "retryable", True):
-                        continue
+                    else:
+                        # A failed publication is the retry cursor. Keep the
+                        # completed_count and resume this same creative after
+                        # the scheduler's retry/cooldown, never skip ahead.
+                        retry_wait = True
+                    break
                 self.store.set_status(aid, "working",
                                       f"залив · {kind} · {idx}/{total}")
                 if idx < total:
-                    gap = self.store.sint("batch_gap_seconds", 45)
-                    jitter = self.store.sint("batch_gap_jitter", 20)
-                    # ПАУЗА БЕРЁТСЯ ИЗ ПРЕСЕТА, если она там задана.
-                    # Раньше здесь читался только глобальный batch_gap_seconds,
-                    # и пауза пресета (50-280 с) не применялась: 20 роликов
-                    # уходили раз в 45 секунд — Instagram читает это как бота.
                     _pr = self.store.preset(int(_pid)) if _pid else None
-                    if _pr:
-                        p_min = int(_pr.get("pause_min") or 0)
-                        p_max = int(_pr.get("pause_max") or 0)
-                        if p_max > 0:
-                            gap = max(0, min(p_min, p_max))
-                            jitter = max(1, abs(p_max - p_min))
-                    if gap <= 0 and jitter <= 1:
-                        pass          # паузы выключены явно (тест/отладка)
-                    pause = gap + random.uniform(0, max(1, jitter))
+                    p_min = max(0, int((_pr or {}).get("pause_min") or 0))
+                    p_max = max(p_min, int((_pr or {}).get("pause_max") or 0))
+                    if _pr and p_max > 0:
+                        pause = random.uniform(p_min, p_max)
+                    else:
+                        gap = max(0, self.store.sint("batch_gap_seconds", 45))
+                        jitter = max(0, self.store.sint("batch_gap_jitter", 20))
+                        pause = gap + random.uniform(0, jitter)
                     self.store.step(aid, f"пауза {pause:.0f}с перед следующим",
                                     stage="gap")
                     if not interruptible_wait(pause, getattr(engine, "should_stop", None)):
-                        raise EngineError("залив остановлен пользователем", ErrorKind.UNKNOWN,
-                                          retryable=False, short="остановлено пользователем")
+                        user_stopped = True
+                        self.store.step(aid, "остановлено во время паузы",
+                                        stage="stop", level="warn")
+                        break
 
-            # ---- ОДИН выход на всю пачку ----
+            # ---- Один вход и выход на всю account-level job ----
+            if retry_wait:
+                current = self.store.job(jobs[0]["id"]) if jobs else None
+                state = (current or {}).get("status") or "failed"
+                if state == "running":
+                    self.store._exec(
+                        "UPDATE jobs SET status='pending', scheduled_at=? WHERE id=?",
+                        (time.time() + 60, jobs[0]["id"]))
+                    state = "pending"
+                detail = stop_reason or (current or {}).get("error") or "публикация не прошла"
+                self.store.step(
+                    aid, f"цикл поставлен на паузу после {idx}/{total}: "
+                         f"{detail[:180]}", stage="retry",
+                    level="warn" if state == "pending" else "error",
+                    job_id=jobs[0]["id"] if jobs else None)
+                self.store.set_status(
+                    aid, "ok" if state == "pending" else "error",
+                    f"batch retry {idx}/{total}: {detail[:200]}")
+                self._task_count(aid, posted=posted, failed=failed)
+                return
+
+            if user_stopped:
+                for item in jobs:
+                    current = self.store.job(item["id"])
+                    if current and current.get("status") == "running":
+                        self.store.finish_job(
+                            item["id"], "stopped", error="остановлено пользователем")
+                self._task_count(aid, posted=posted, failed=failed)
+                return
+
             if stopped:
                 # П.4: аккаунт забанен/чекпоинт/сессия истекла — НЕ ставим
                 # «Отработан» и гасим остаток пачки.
@@ -2047,15 +2083,25 @@ class Runner:
                 except Exception as exc:  # noqa: BLE001
                     log.debug("снятие остатка пачки: %s", exc)
             else:
+                for item in jobs:
+                    current = self.store.job(item["id"])
+                    expected = len(self.store.job_creative_ids(item))
+                    if (current and current.get("status") == "running"
+                            and int(current.get("completed_count") or 0) >= expected):
+                        self.store.finish_job(item["id"], "published", engine=kind)
+                complete_count = sum(
+                    int((self.store.job(item["id"]) or {}).get("completed_count") or 0)
+                    for item in jobs)
                 self.store.step(
-                    aid, f"готово · залито {posted} из {total}"
+                    aid, f"готово · залито {complete_count} из {total}"
                          + (f" · ошибок {failed}" if failed else ""),
                     stage="done")
-                # план по пресету выполнен -> бейдж «Отработан»
-                self._maybe_mark_exhausted(acc, preset0, posted)
+                # план по пресету выполнен только после последней публикации
+                if complete_count >= total:
+                    self._maybe_mark_exhausted(acc, preset0, complete_count)
                 self.store.set_status(
-                    aid, "ok" if not failed else "error",
-                    f"пачка: {posted}/{total}")
+                    aid, "ok" if complete_count >= total and not failed else "error",
+                    f"пачка: {complete_count}/{total}")
             self._task_count(aid, posted=posted, failed=failed)
 
         except Exception as exc:  # noqa: BLE001
@@ -2120,7 +2166,8 @@ class Runner:
 
     def _post_one(self, engine, acc: dict, creative: dict, jid: int,
                   idx: int, total: int, kind: str,
-                  job: dict | None = None) -> bool:
+                  job: dict | None = None,
+                  finalize_job: bool = True) -> bool:
         """Подготовить файл, собрать подпись и залить один ролик."""
         aid = acc["id"]
 
@@ -2133,10 +2180,14 @@ class Runner:
             self.store.step(aid, f"[{idx}/{total}] режим «только сторис» — "
                                  f"Reels пропущен", stage="story", job_id=jid)
             self._publish_stories(engine, acc, _p, jid, idx, total)
-            # задание считаем выполненным: контент отработан в сторис
-            self.store.finish_job(jid, "published", engine=kind,
-                                  media_pk="", media_code="", upload_sec=0,
-                                  verified=1)
+            # В account-level batch отмечаем одну завершённую публикацию,
+            # но сам job закрываем только после всех N элементов.
+            if finalize_job:
+                self.store.finish_job(jid, "published", engine=kind,
+                                      media_pk="", media_code="", upload_sec=0,
+                                      verified=1)
+            else:
+                self.store.record_job_post(jid, engine=kind, verified=1)
             self.store.set_status(aid, "ok", "сторис опубликованы")
             return True
 
@@ -2184,10 +2235,17 @@ class Runner:
                                                  loc, aid, jid, idx, total)
             else:
                 result = engine.upload(video, caption, thumb)
-            self.store.finish_job(
-                jid, "published", media_pk=result.media_pk,
-                media_code=result.media_code, engine=result.engine or kind,
-                upload_sec=result.duration_sec, verified=int(result.verified))
+            if finalize_job:
+                self.store.finish_job(
+                    jid, "published", media_pk=result.media_pk,
+                    media_code=result.media_code, engine=result.engine or kind,
+                    upload_sec=result.duration_sec, verified=int(result.verified))
+            else:
+                self.store.record_job_post(
+                    jid, media_pk=result.media_pk, media_code=result.media_code,
+                    engine=result.engine or kind,
+                    upload_sec=result.duration_sec,
+                    verified=int(result.verified))
             # запоминаем SHA-256 ГОТОВОГО файла: по нему не дадим залить
             # эту же копию на этот же аккаунт второй раз
             try:
@@ -3142,12 +3200,12 @@ class Runner:
         Порядок важен: сначала чистим старое, потом ставим новое —
         иначе удаление постов может зацепить только что залитое.
         """
-        if not preset or not preset.get("clean_on"):
+        if not preset:
             return
         aid = acc["id"]
 
         # ---- 1. очистка старых постов ----
-        if preset.get("clean_posts"):
+        if preset.get("clean_on") and preset.get("clean_posts"):
             limit = max(0, int(preset.get("clean_posts_limit") or 30))
             try:
                 pks = engine.my_media_ids(limit=limit)
@@ -3171,7 +3229,7 @@ class Runner:
                                 stage="clean", level="warn", job_id=jid)
 
         # ---- 2. очистка сторис и Highlights ----
-        if preset.get("clean_stories"):
+        if preset.get("clean_on") and preset.get("clean_stories"):
             try:
                 hls = engine.my_highlight_ids()
                 for pk in hls:
@@ -3248,7 +3306,35 @@ class Runner:
                     self.store.step(aid, f"аватар не сменён: {str(exc)[:120]}",
                                     stage="profile", level="warn", job_id=jid)
 
-        # ---- 4. био ----
+        # ---- 4. имя профиля ----
+        if preset.get("profile_name_on"):
+            name_template = (preset.get("profile_name_template") or "").strip()
+            if name_template:
+                display_name = captions.render(
+                    name_template, account=acc.get("username") or acc.get("name") or "",
+                    index=0, filename="",
+                    use_spintax=self.store.sbool("caption_spintax"))[:30]
+                try:
+                    change_name = getattr(engine, "change_name", None)
+                    if callable(change_name):
+                        ok_name = change_name(display_name)
+                        self.store.step(
+                            aid, ("имя профиля обновлено" if ok_name is not False
+                                  else "имя профиля не подтверждено")
+                                 + f": {display_name}",
+                            stage="profile",
+                            level="info" if ok_name is not False else "warn",
+                            job_id=jid)
+                    else:
+                        self.store.step(aid,
+                            "смена имени не поддерживается выбранным движком",
+                            stage="profile", level="warn", job_id=jid)
+                except Exception as exc:  # noqa: BLE001
+                    self._reraise_fatal(exc)
+                    self.store.step(aid, f"имя не изменено: {str(exc)[:120]}",
+                                    stage="profile", level="warn", job_id=jid)
+
+        # ---- 5. био ----
         mode = preset.get("bio_mode") or "template"
         bio = ""
         row = None
@@ -3407,6 +3493,7 @@ class Runner:
         # не возвращаем в очередь (пачка уже погашена вызывающим кодом),
         # файл сессии не трогаем.
         if ekind == ErrorKind.SESSION:
+            self._protect_account_cooldown(acc["id"], text)
             self.store.log(acc["id"], "error",
                            f"[{kind}] вход: сессия истекла (login_required)")
             self.store.step(acc["id"],
@@ -3700,6 +3787,20 @@ class Runner:
         if kind in self._FATAL_KINDS:
             raise
 
+    def _protect_account_cooldown(self, account_id: int, reason: str = "") -> None:
+        """Persist the configured account protection deadline after terminal errors."""
+        try:
+            minutes = max(1, self.store.sint("cooldown_minutes", 180))
+            until = time.time() + minutes * 60
+            current = self.store.account(int(account_id)) or {}
+            until = max(until, float(current.get("cooldown_until") or 0))
+            self.store.update_account(int(account_id), cooldown_until=until)
+            self.store.log(int(account_id), "warn",
+                           f"защитная пауза {minutes} мин: "
+                           f"{str(reason or 'ошибка задания')[:180]}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cooldown protection for account %s: %s", account_id, exc)
+
     def _handle_error(self, job: dict, acc: dict, exc: Exception,
                       kind: str) -> None:
         ekind = getattr(exc, "kind", ErrorKind.UNKNOWN)
@@ -3725,6 +3826,7 @@ class Runner:
                 acc, f"сессия истекла (login_required): {text[:200]}",
                 skip_ids=[job.get("id")])
             self.store.finish_job(job["id"], "failed", error=text, engine=kind)
+            self._protect_account_cooldown(acc["id"], text)
             self.store.set_status(
                 acc["id"], "login_required",
                 f"Сессия истекла (login_required): {text[:200]}")
@@ -3759,6 +3861,7 @@ class Runner:
                      f": {text[:200]}",
                 skip_ids=[job.get("id")])
             self.store.finish_job(job["id"], "failed", error=text, engine=kind)
+            self._protect_account_cooldown(acc["id"], text)
             # ═══ П.4: ТОЧНЫЙ СТАТУС, А НЕ «challenge» НА ВСЁ ═══
             # Раньше ЛЮБАЯ AUTH-ошибка ставила статус «challenge» и
             # выключала аккаунт (enabled=0). Из-за этого забаненный
@@ -3799,7 +3902,10 @@ class Runner:
             return
 
         if ekind == ErrorKind.THROTTLE:
-            self.store.bump_job(job["id"], self.store.sint("max_attempts", 3))
+            status = self.store.bump_job(
+                job["id"], self.store.sint("max_attempts", 3))
+            if status == "failed":
+                self.store.finish_job(job["id"], "failed", error=text, engine=kind)
             mins = self.store.sint("cooldown_minutes", 180)
             self.store.cooldown(acc["id"], mins)
             self._task_mark("limit", acc, text)
@@ -3819,9 +3925,16 @@ class Runner:
         # битый поток, а не мёртвые куки. Задание пробуем ещё раз, аккаунт
         # НЕ наказываем: ни статуса error, ни дневных ошибок, ни кулдауна.
         if ekind == ErrorKind.PARSE:
-            self.store.bump_job(job["id"], self.store.sint("max_attempts", 3))
-            self.store.set_status(acc["id"], "ok",
-                                  f"разбор ответа: {text[:200]}")
+            status = self.store.bump_job(
+                job["id"], self.store.sint("max_attempts", 3))
+            if status == "failed":
+                self.store.finish_job(job["id"], "failed", error=text, engine=kind)
+                self._protect_account_cooldown(acc["id"], text)
+                self.store.set_status(acc["id"], "error",
+                                      f"повторы исчерпаны: {text[:180]}")
+            else:
+                self.store.set_status(acc["id"], "ok",
+                                      f"разбор ответа: {text[:200]}")
             self.store.log(acc["id"], "warn",
                            "ответ 200 не разобран (сжатие/битый поток) — "
                            "аккаунт жив, куки не трогаю")
@@ -3844,8 +3957,14 @@ class Runner:
                     old_engine.close()
                 except Exception as exc:  # noqa: BLE001
                     log.debug("закрытие engine перед proxy rotation: %s", exc)
-            self.store.bump_job(job["id"],
-                               self.store.sint("max_attempts", 3))
+            status = self.store.bump_job(
+                job["id"], self.store.sint("max_attempts", 3))
+            if status == "failed":
+                self.store.finish_job(job["id"], "failed", error=text, engine=kind)
+                self._protect_account_cooldown(acc["id"], text)
+                self.store.set_status(acc["id"], "error",
+                                      f"повторы прокси исчерпаны: {text[:160]}")
+                return
             self.store.set_status(acc["id"], "ok",
                                   f"прокси 407: {text[:180]}")
             self.store.log(acc["id"], "warn",
@@ -3890,7 +4009,14 @@ class Runner:
         # ни статуса «error», ни дневных ошибок, ни кулдауна.
         # Иначе один мёртвый прокси помечал живой аккаунт баненным.
         if ekind == ErrorKind.NETWORK:
-            self.store.bump_job(job["id"], self.store.sint("max_attempts", 3))
+            status = self.store.bump_job(
+                job["id"], self.store.sint("max_attempts", 3))
+            if status == "failed":
+                self.store.finish_job(job["id"], "failed", error=text, engine=kind)
+                self._protect_account_cooldown(acc["id"], text)
+                self.store.set_status(acc["id"], "error",
+                                      f"повторы сети исчерпаны: {text[:160]}")
+                return
             self.store.set_status(acc["id"], "ok",
                                   f"сеть/прокси: {text[:200]}")
             self.store.log(acc["id"], "warn",
@@ -3908,6 +4034,8 @@ class Runner:
         status = self.store.bump_job(job["id"],
                                      self.store.sint("max_attempts", 3))
         self.store.finish_job(job["id"], status, error=text, engine=kind)
+        if status == "failed":
+            self._protect_account_cooldown(acc["id"], text)
         count = self.store.add_error(acc["id"])
         self.store.set_status(acc["id"], "error", text[:300])
         if count >= self.store.sint("max_daily_errors", 3):

@@ -1164,12 +1164,13 @@ def upload_video_native(cl, upload_id: str, video_bytes: bytes,
                         video_meta: dict,
                         waterfall_id: str = "") -> dict:
     """
-    Шаг 1 — бинарный `POST /rupload_igvideo/{upload_id}.mp4`.
+    Шаг 1 — binary POST `/rupload_igvideo/fb_uploader_{upload_id}`.
 
-    URL и `X-Entity-Name` получают одно и то же имя посимвольно. Тело —
-    полные сырые байты `.mp4`; resume GET возможен только после обрыва.
+    URL and `X-Entity-Name` use the same entity without a file extension.
+    The body is the full raw MP4 byte stream; resume GET is only a fallback
+    after a transport interruption.
     """
-    entity = f"{upload_id}.mp4"
+    entity = f"fb_uploader_{upload_id}"
     wf = str(waterfall_id or "").strip()
     if not wf:
         wf = str((getattr(cl, "uuids", {}) or {}).get("waterfall_id")

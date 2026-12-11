@@ -343,13 +343,13 @@ def _check_native_client(account: dict) -> None:
         assert _header(headers, "X-IG-WWW-Claim") == "hmac.FRESH-FILE", headers
         assert _header(headers, "ig-u-rur") == "RVA,FILE", headers
         cookie_jar = client.private.cookies.get_dict()
-        assert cookie_jar.get("ig_did") == "IGDID-SMOKE", cookie_jar
+        assert "ig_did" not in cookie_jar, cookie_jar
         assert cookie_jar.get("mid") == "MID-SMOKE-1", cookie_jar
-        assert cookie_jar.get("sessionid") == \
-            "5522113344%3Asmoke-session", cookie_jar
+        assert "sessionid" not in cookie_jar, cookie_jar
         assert cookie_jar.get("csrftoken") == "CSRF-SMOKE", cookie_jar
         assert cookie_jar.get("rur") == "RVA,1", cookie_jar
         assert cookie_jar.get("ds_user_id") == "5522113344", cookie_jar
+        assert set(cookie_jar) <= {"mid", "csrftoken", "rur", "ds_user_id"}, cookie_jar
         for key, value in headers.items():
             assert value is not None and str(value).strip(), (key, value)
             assert "android" not in str(key).lower(), (key, value)
@@ -383,6 +383,9 @@ def _check_native_client(account: dict) -> None:
         response_recorder = Recorder(StateResponse())
         client.private._session.request = response_recorder
         client.get_current_user()
+        live_cookies = client.private.cookies.get_dict()
+        assert "sessionid" not in live_cookies and "ig_did" not in live_cookies, live_cookies
+        assert set(live_cookies) <= {"mid", "csrftoken", "rur", "ds_user_id"}, live_cookies
         saved = api.store.account(int(account["id"]))
         saved_meta = _load(saved["ios_meta_json"])
         fresh_token = _token("5522113344", "fresh-response")
@@ -394,15 +397,20 @@ def _check_native_client(account: dict) -> None:
         assert saved_meta["shbid"] == "SHBID-RESPONSE", saved_meta
         assert saved_meta["shbts"] == "SHBTS-RESPONSE", saved_meta
         assert saved_meta["direct_region_hint"] == "DEU-RESPONSE", saved_meta
-        assert saved_meta["_dump_cookies"]["ig_did"] == "IGDID-REFRESHED", saved_meta
+        assert set(saved_meta.get("_dump_cookies", {})) <= {
+            "mid", "csrftoken", "rur", "ds_user_id"}, saved_meta
+        assert "ig_did" not in saved_meta.get("_dump_cookies", {}), saved_meta
+        assert "sessionid" not in saved_meta.get("_dump_cookies", {}), saved_meta
         file_state = _load(session_file.read_text(encoding="utf-8"))
         assert file_state["authorization"] == fresh_token, file_state
-        assert file_state["cookies"]["ig_did"] == "IGDID-REFRESHED", file_state
+        assert set(file_state.get("cookies", {})) <= {
+            "mid", "csrftoken", "rur", "ds_user_id"}, file_state
+        assert "sessionid" not in file_state.get("cookies", {}), file_state
         restored_cookie_client = tls.NativeIosClient(
             session_file, account=saved,
             proxy="socks5://user:pass@127.0.0.1:1080")
         try:
-            assert restored_cookie_client.private.cookies.get("ig_did") == "IGDID-REFRESHED"
+            assert "ig_did" not in restored_cookie_client.private.cookies.get_dict()
         finally:
             restored_cookie_client.private.close()
         assert _header(dict(client.headers), "Authorization") == fresh_token
@@ -439,7 +447,7 @@ def _check_native_client(account: dict) -> None:
             assert _header(rupload_state, name) == value, (name, rupload_state)
         diag_line = client._diag_line(
             "POST", "/rupload_igvideo/diag.mp4", rupload_state, BadResponse())
-        assert "has_cookie_sessionid=True" in diag_line, diag_line
+        assert "has_cookie_sessionid=False" in diag_line, diag_line
         assert "has_www_claim=True" in diag_line, diag_line
         assert "ig-u-rur=RVA,RESPONSE" in diag_line, diag_line
         assert "hmac.FRESH-RESPONSE" not in diag_line, diag_line
@@ -772,7 +780,7 @@ def _check_rupload_headers(account: dict) -> None:
     meta = {"width": 1080, "height": 1920,
             "duration_sec": 8.25, "duration_ms": 8250}
     try:
-        client.upload_video("RU-HEADER-TEST-1.mp4", b"video-bytes",
+        client.upload_video("fb_uploader_RU-HEADER-TEST-1", b"video-bytes",
                             upload_id, "waterfall-test", meta)
         client.upload_photo("RU-HEADER-TEST-1_0_cover", b"jpeg-bytes",
                             upload_id, meta)
@@ -787,12 +795,14 @@ def _check_rupload_headers(account: dict) -> None:
     assert [call["method"] for call in photo_calls] == ["POST"], photo_calls
     assert video_calls[0]["url"].rsplit("/", 1)[-1] == _header(
         video_calls[0]["kwargs"].get("headers", {}), "X-Entity-Name")
-    assert video_calls[0]["url"].endswith("/RU-HEADER-TEST-1.mp4")
+    assert video_calls[0]["url"].endswith(
+        "/fb_uploader_RU-HEADER-TEST-1")
+    assert not video_calls[0]["url"].endswith(".mp4")
     assert photo_calls[0]["url"].rsplit("/", 1)[-1] == _header(
         photo_calls[0]["kwargs"].get("headers", {}), "X-Entity-Name")
 
     common = {"media_type", "upload_id", "upload_media_width",
-              "upload_media_height", "xsharing_user_ids", "image_compression"}
+              "upload_media_height", "image_compression"}
     for label, calls in (("video", video_calls), ("photo", photo_calls)):
         for call in calls:
             raw = _header(call["kwargs"].get("headers", {}),
@@ -804,7 +814,7 @@ def _check_rupload_headers(account: dict) -> None:
             assert params["media_type"] == "2", params
             assert params["upload_media_width"] == "1080", params
             assert params["upload_media_height"] == "1920", params
-            assert params["xsharing_user_ids"] == "[]", params
+            assert "xsharing_user_ids" not in params, params
             compression = json.loads(params["image_compression"])
             assert compression.get("lib_name") == "ios", compression
             headers = call["kwargs"].get("headers", {})
@@ -829,6 +839,11 @@ def _check_rupload_headers(account: dict) -> None:
                 assert _header(headers, name) == value, (name, headers)
             if label == "video":
                 assert params.get("upload_media_duration_ms") == "8250", params
+                assert params.get("is_clips_video") == "1", params
+                headers = call["kwargs"].get("headers", {})
+                assert not _header(headers, "Segment-Type"), headers
+            else:
+                assert "is_clips_video" not in params, params
 
     class ResumeResponse:
         def __init__(self, offset=None):
@@ -981,21 +996,23 @@ def _check_queue_and_store() -> None:
         task_id = store.create_task(0, "three-posts", total=3)
         store.update_task(task_id, status="running")
         old = time.time() - 60
-        job_ids = [store.add_job(
-            account_id, creative_id, scheduled_at=old + i,
-            task_id=task_id) for i in range(3)]
-        assert all(job_ids), job_ids
+        job_id = store.add_job(
+            account_id, creative_id, scheduled_at=old,
+            task_id=task_id, creative_ids=[creative_id] * 3, total_count=3)
+        assert job_id
 
         first = store.next_job()
-        assert first and first["id"] == job_ids[0], first
-        store.finish_job(first["id"], "published", media_code="first")
-        second = store.next_job()
-        assert second and second["id"] == job_ids[1], second
-        assert second["scheduled_at"] < time.time() + 1, second
-        store.finish_job(second["id"], "published", media_code="second")
-        third = store.next_job()
-        assert third and third["id"] == job_ids[2], third
-        store.finish_job(third["id"], "published", media_code="third")
+        assert first and first["id"] == job_id, first
+        assert store.job_creative_ids(first) == [creative_id] * 3, first
+        assert store.claim_job(job_id)
+        for number in range(1, 4):
+            assert store.record_job_post(
+                job_id, media_pk=f"MEDIA-{number}",
+                media_code=f"post-{number}") == number
+        store.finish_job(job_id, "published", media_code="post-3")
+        completed = store.job(job_id)
+        assert completed["completed_count"] == 3
+        assert completed["total_count"] == 3 and completed["status"] == "published"
 
         # A distinct task is held by the configured cooldown; a force_now
         # job from that task is immediately selectable and remains unchanged.
@@ -1008,12 +1025,12 @@ def _check_queue_and_store() -> None:
         delayed = store.job(delayed_id)
         assert delayed and delayed["scheduled_at"] > time.time() + 7190, delayed
         force_at = time.time() + 100000
-        forced_id = store.add_job(
-            account_id, creative_id, scheduled_at=force_at,
-            task_id=other_task, force_now=True)
+        store._exec(
+            "UPDATE jobs SET scheduled_at=?, force_now=1 WHERE id=?",
+            (force_at, delayed_id))
         picked = store.next_job()
-        forced = store.job(forced_id)
-        assert picked and picked["id"] == forced_id, picked
+        forced = store.job(delayed_id)
+        assert picked and picked["id"] == delayed_id, picked
         assert forced and forced["force_now"] == 1, forced
         assert forced["scheduled_at"] == force_at, forced
 
@@ -1041,20 +1058,25 @@ def _check_queue_and_store() -> None:
             store.set_setting("max_tasks_per_account_per_day", "3")
             day_start, next_day_start = store._day_bounds(fixed_now)
             assert next_day_start - day_start == 23 * 3600, (day_start, next_day_start)
+            quota_job_id = store.add_job(
+                manual_account, creative_id, scheduled_at=fixed_now - 1,
+                task_id=0)
+            assert quota_job_id, quota_job_id
             for index in range(3):
                 store._exec(
                     "INSERT INTO jobs(account_id,creative_id,status,published_at,"
-                    "created_at,task_id) VALUES(?,?, 'published',?,?,?)",
-                    (account_id, creative_id, fixed_now - index, fixed_now, task_id))
+                    "created_at,task_id,completed_count) "
+                    "VALUES(?,?, 'published',?,?,?,1)",
+                    (manual_account, creative_id, fixed_now - index, fixed_now, 0))
             store._exec("UPDATE jobs SET scheduled_at=? WHERE id=?",
-                        (fixed_now - 1, delayed_id))
+                        (fixed_now - 1, quota_job_id))
             picked_after_quota = store.next_job(
-                exclude_accounts={manual_account})
-            assert picked_after_quota and picked_after_quota["id"] == forced_id, picked_after_quota
-            delayed_after_quota = store.job(delayed_id)
-            forced_after_quota = store.job(forced_id)
-            assert delayed_after_quota and abs(
-                delayed_after_quota["scheduled_at"] - next_day_start) < 1, delayed_after_quota
+                exclude_accounts={account_id})
+            assert picked_after_quota is None, picked_after_quota
+            quota_after = store.job(quota_job_id)
+            forced_after_quota = store.job(delayed_id)
+            assert quota_after and abs(
+                quota_after["scheduled_at"] - next_day_start) < 1, quota_after
             assert forced_after_quota and forced_after_quota["force_now"] == 1, forced_after_quota
             assert forced_after_quota["scheduled_at"] == force_at, forced_after_quota
         finally:
@@ -1062,7 +1084,7 @@ def _check_queue_and_store() -> None:
         store._exec(
             "DELETE FROM jobs WHERE account_id=? AND status='published' "
             "AND published_at BETWEEN ? AND ?",
-            (account_id, fixed_now - 3, fixed_now))
+            (manual_account, fixed_now - 3, fixed_now))
 
         # Public UPSERT contract: token alone resets stale login_required.
         store.update_account(

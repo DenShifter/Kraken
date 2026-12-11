@@ -226,8 +226,8 @@ def main() -> int:
                for c in spy.calls) or True,
            "проверка на уровне движка — ниже")
 
-    # Регрессия current_user: IGT auth и allowlisted session cookies
-    # сосуществуют; generic account.cookies не может подменить IGT sessionid.
+    # Регрессия current_user: IGT auth используется без web sessionid;
+    # в native jar остаются только технические cookies из allowlist.
     account_dump = {
         "ios_token": token,
         "ios_device_json": json.dumps({
@@ -263,19 +263,21 @@ def main() -> int:
           "IGT:2:" in str(headers.get("Authorization", "")))
     check("user_id восстановлен из IGT",
           cl_auth.user_id == int(inner["ds_user_id"]), str(cl_auth.user_id))
-    cookie_names = set(cl_auth.private.cookies.get_dict())
-    check("sessionid берётся из auth dump, а не legacy account.cookies",
-          "sessionid" in cookie_names
-          and cl_auth.private.cookies.get("sessionid") != "web%3Awrong",
-          str(sorted(cookie_names)))
-    check("native cookies сохранены", {
-        "mid": "MID-native", "ig_did": "IGD,native", "rur": "RVA"
-    }.items() <= cl_auth.private.cookies.get_dict().items(),
-          str(cl_auth.private.cookies.get_dict()))
+    native_cookies = cl_auth.private.cookies.get_dict()
+    cookie_names = set(native_cookies)
+    check("IGT bearer не помещает sessionid в native cookie jar",
+          "sessionid" not in cookie_names, str(sorted(cookie_names)))
+    check("native jar содержит только технические cookies allowlist",
+          cookie_names <= {"mid", "csrftoken", "rur", "ds_user_id"},
+          str(native_cookies))
+    check("native cookies сохранены; browser telemetry отфильтрована",
+          {"mid": "MID-native", "rur": "RVA"}.items() <= native_cookies.items()
+          and "ig_did" not in native_cookies,
+          str(native_cookies))
     check("legacy cookies не могут подменить auth state",
-          cl_auth.private.cookies.get("mid") == "MID-native"
-          and cl_auth.private.cookies.get("ds_user_id") == inner["ds_user_id"],
-          str(cl_auth.private.cookies.get_dict()))
+          native_cookies.get("mid") == "MID-native"
+          and native_cookies.get("ds_user_id") == inner["ds_user_id"],
+          str(native_cookies))
 
     from kraken import tls
     native_account = {
@@ -296,20 +298,22 @@ def main() -> int:
         proxy="socks5://127.0.0.1:1080")
     try:
         jar = native.private.cookies
-        check("native cookie domain is .instagram.com",
-              any(cookie.name == "sessionid" and cookie.domain == ".instagram.com"
-                  for cookie in jar.jar)
-              and any(cookie.name == "ds_user_id" and cookie.domain == ".instagram.com"
-                      for cookie in jar.jar),
+        check("technical cookies are scoped to .instagram.com",
+              all(cookie.domain == ".instagram.com" for cookie in jar.jar)
+              and any(cookie.name == "ds_user_id" for cookie in jar.jar),
               str([(cookie.name, cookie.domain) for cookie in jar.jar]))
-        check("auth cookies beat legacy session state",
-              jar.get("sessionid") == inner["sessionid"]
-              and jar.get("ds_user_id") == inner["ds_user_id"]
+        check("IGT cookie jar excludes sessionid and browser cookies",
+              "sessionid" not in jar.get_dict()
+              and "ig_did" not in jar.get_dict()
+              and "datr" not in jar.get_dict()
+              and set(jar.get_dict()) <= {
+                  "mid", "csrftoken", "rur", "ds_user_id"},
+              str(jar.get_dict()))
+        check("native technical cookies beat legacy session state",
+              jar.get("ds_user_id") == inner["ds_user_id"]
               and jar.get("csrftoken") == "CSRF-DUMP"
               and jar.get("mid") == "MID-DUMP"
-              and jar.get("rur") == "RUR-DUMP"
-              and "ig_did" not in jar.get_dict()
-              and "datr" not in jar.get_dict(), str(jar.get_dict()))
+              and jar.get("rur") == "RUR-DUMP", str(jar.get_dict()))
 
         from urllib.request import Request
         from kraken import http_log
@@ -317,9 +321,9 @@ def main() -> int:
             request = Request(f"https://{host}/rupload_igvideo/COOKIE-UPLOAD.mp4")
             jar.jar.add_cookie_header(request)
             cookie_header = request.get_header("Cookie") or ""
-            check(f"auth cookies scoped to {host}",
-                  f"sessionid={inner['sessionid']}" in cookie_header
-                  and f"ds_user_id={inner['ds_user_id']}" in cookie_header,
+            check(f"technical cookies scoped to {host}; no sessionid",
+                  f"ds_user_id={inner['ds_user_id']}" in cookie_header
+                  and "sessionid=" not in cookie_header,
                   cookie_header)
         check("sessionid cookie scope excludes unrelated host",
               not http_log.has_cookie(
@@ -328,8 +332,8 @@ def main() -> int:
             "POST", "https://i.instagram.com/rupload_igvideo/COOKIE-UPLOAD.mp4",
             {"X-IG-WWW-Claim": "hmac.DIAG-SECRET", "ig-u-rur": "RUR-DUMP"},
             cookie_jar=jar)
-        check("rupload diagnostic reports session cookie and real rur",
-              "has_cookie_sessionid=True" in route_diag
+        check("rupload diagnostic confirms no session cookie and real rur",
+              "has_cookie_sessionid=False" in route_diag
               and "has_www_claim=True" in route_diag
               and "ig-u-rur=RUR-DUMP" in route_diag
               and "hmac.DIAG-SECRET" not in route_diag, route_diag)
@@ -420,16 +424,12 @@ def main() -> int:
     # ═══════════════════════════════════════════════════════════════
     from kraken import ios_upload
 
-    # готовим крошечный валидный mp4, чтобы instagrapi принял файл
+    # Upload interception does not need an encoder or a real MP4: stub only
+    # instagrapi's metadata probe and use deterministic fixture bytes.
     video = tmp / "clip.mp4"
-    import subprocess
-    ff = "/home/user/bin/ffmpeg" if Path("/home/user/bin/ffmpeg").exists() \
-        else "ffmpeg"
-    subprocess.run([ff, "-y", "-f", "lavfi", "-i",
-                    "color=c=0x223344:s=360x640:d=1", "-c:v", "libx264",
-                    "-pix_fmt", "yuv420p", str(video)],
-                   capture_output=True, timeout=120)
-    check("тестовый ролик создан", video.exists() and video.stat().st_size > 500,
+    video.write_bytes(b"fake-mp4-bytes" * 512)
+    check("тестовые media bytes созданы",
+          video.exists() and video.stat().st_size > 500,
           f"{video.stat().st_size if video.exists() else 0} байт")
 
     cl2 = Client()
@@ -451,11 +451,10 @@ def main() -> int:
     # реально уходит в сеть, останется невидимым для проверки.
     ios_upload.patch_configure_payload(cl2)
 
-    # instagrapi без MoviePy не делает превью сам — достаём кадр ffmpeg-ом
-    # (в движке это делает _ensure_thumb, здесь повторяем минимально)
+    # Путь thumbnail также фиксируем без внешнего ffmpeg.
+    from PIL import Image
     thumb = tmp / "thumb.jpg"
-    subprocess.run([ff, "-y", "-i", str(video), "-frames:v", "1",
-                    str(thumb)], capture_output=True, timeout=120)
+    Image.new("RGB", (360, 640), (34, 51, 68)).save(thumb, format="JPEG")
     check("превью для загрузки создано", thumb.exists(),
           f"{thumb.stat().st_size if thumb.exists() else 0} байт")
 
@@ -465,8 +464,12 @@ def main() -> int:
         ios_upload.patch_configure_payload(cl2)
         t0 = time.time()
         try:
-            cl2.clip_upload(video, "тест iOS", thumbnail=thumb,
-                            configure_timeout=0)
+            from unittest.mock import patch
+            from instagrapi.mixins import clip as clip_mixin
+            with patch.object(clip_mixin, "analyze_video",
+                              return_value=(thumb, 360, 640, 1.0)):
+                cl2.clip_upload(video, "тест iOS", thumbnail=thumb,
+                                configure_timeout=0)
         except Exception as exc:  # noqa: BLE001
             print(f"   (clip_upload вернул: {type(exc).__name__}: "
                   f"{str(exc)[:90]})")

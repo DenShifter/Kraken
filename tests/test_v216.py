@@ -212,32 +212,37 @@ if cov:
 rec2 = Recorder()
 cl.private.request = rec2
 payload = b"\x00" * 4096
-cl.upload_video("1760000000000.mp4", payload, "1760000000000", "wf-1", META)
-up = rec2.find("/rupload_igvideo/1760000000000")
+cl.upload_video("fb_uploader_1760000000000", payload,
+                "1760000000000", "wf-1", META)
+up = rec2.find("/rupload_igvideo/fb_uploader_1760000000000")
 chk("видео: новый upload — один POST без preflight GET", len(up) == 1,
     f"{[c['method'] for c in up]}")
 if up:
     post = up[0]
     chk("видео: метод POST", post["method"] == "POST", post["method"])
-    chk("видео: URL совпадает с X-Entity-Name (.mp4)",
+    chk("видео: entity fb_uploader без .mp4 в URL и заголовке",
         post["url"].rsplit("/", 1)[-1] == hdr(post, "X-Entity-Name")
-        == "1760000000000.mp4",
+        == "fb_uploader_1760000000000"
+        and not post["url"].endswith(".mp4"),
         f"{post['url']} ; {hdr(post, 'X-Entity-Name')}")
     chk("POST: X-Entity-Type video/mp4",
         hdr(post, "X-Entity-Type") == "video/mp4", hdr(post, "X-Entity-Type"))
     chk("POST: X-Entity-Length = размер тела",
         hdr(post, "X-Entity-Length") == "4096", hdr(post, "X-Entity-Length"))
     chk("POST: Offset=0", hdr(post, "Offset") == "0", hdr(post, "Offset"))
+    chk("POST: Segment-Type отсутствует при Offset=0",
+        not hdr(post, "Segment-Type"), str(post["kw"].get("headers")))
     chk("POST: Authorization Bearer IGT:2",
         hdr(post, "Authorization").startswith("Bearer IGT:2:"))
     chk("POST: X-IG-Device-ID из дампа",
         hdr(post, "X-IG-Device-ID") == "DEV-1", hdr(post, "X-IG-Device-ID"))
     p = json.loads(hdr(post, "X-Instagram-Rupload-Params") or "{}")
-    chk("POST: params media_type=2 + duration + xsharing_user_ids",
+    chk("POST: params media_type=2, duration, clips-video; no Android fields",
         p.get("media_type") == "2"
         and p.get("upload_media_duration_ms") == "12500"
-        and p.get("xsharing_user_ids") == "[]"
-        and p.get("extract_audio_chunk") == "0", str(p)[:90])
+        and p.get("is_clips_video") == "1"
+        and "xsharing_user_ids" not in p
+        and p.get("extract_audio_chunk") == "0", str(p)[:120])
     chk("POST: тело — байты ролика, НЕ JSON",
         post["kw"].get("data") == payload, str(type(post["kw"].get("data"))))
     chk("POST: Content-Type application/octet-stream",
@@ -349,7 +354,16 @@ cl2.state.update({"mid": "MID-DUMP", "www_claim": "hmac.DUMP",
 cl2._build_headers()
 cl2.headers["X-Bloks-Version-Id"] = "BLOKS-1"
 
-rec4 = Recorder()
+def profile_response(method, url, **kwargs):
+    if "current_user" in url:
+        return FakeResp(200, {"status": "ok", "user": {
+            "pk": 5522113344, "first_name": "Live Name", "username": "t",
+            "email": "t@example.test", "phone_number": "+38160000000",
+        }})
+    return FakeResp(200, {"status": "ok"})
+
+
+rec4 = Recorder(profile_response)
 cl2.private.request = rec4
 
 
@@ -361,11 +375,17 @@ def post_call(fn, name):
         chk(f"{name}: вызов прошёл", False, f"{type(exc).__name__}: {exc}")
         return None
     calls = rec4.calls[before:]
-    chk(f"{name}: ровно один POST", len(calls) == 1,
+    posts = [call for call in calls if call["method"] == "POST"]
+    gets = [call for call in calls if call["method"] == "GET"]
+    chk(f"{name}: ровно один POST", len(posts) == 1,
         str([c["method"] for c in calls]))
-    if not calls:
+    if name in ("set_biography", "account_edit", "profile_name"):
+        chk(f"{name}: актуальные поля взяты из current_user",
+            len(gets) == 1 and "current_user/?edit=true" in gets[0]["url"],
+            str([c["url"] for c in calls]))
+    if not posts:
         return None
-    c = calls[0]
+    c = posts[0]
     chk(f"{name}: строгий form-urlencoded",
         hdr(c, "Content-Type")
         == "application/x-www-form-urlencoded; charset=UTF-8",
@@ -398,6 +418,13 @@ if body is not None:
         rec4.calls[-1]["url"])
     chk("set_biography: raw_text на месте",
         body.get("raw_text") == "привет", str(body.get("raw_text")))
+    chk("set_biography: live first_name/username/email/phone preserved",
+        {key: body.get(key) for key in (
+            "first_name", "username", "email", "phone_number")} == {
+                "first_name": "Live Name", "username": "t",
+                "email": "t@example.test", "phone_number": "+38160000000"},
+        str({key: body.get(key) for key in (
+            "first_name", "username", "email", "phone_number")}))
 body = post_call(lambda: cl2.configure_clips(
     "1760000000000", "подпись", META, cl2.uuids), "configure_to_clips")
 if body is not None:
@@ -413,6 +440,16 @@ if body is not None:
     chk("account_edit: _uid/_uuid/device_id на месте",
         str(body.get("_uid")) == "5522113344"
         and body.get("_uuid") and body.get("device_id"), str(body)[:120])
+body = post_call(lambda: cl2.account_edit(first_name="New Display Name"),
+                 "profile_name")
+if body is not None:
+    chk("profile_name: новое first_name заменяет только отображаемое имя",
+        body.get("first_name") == "New Display Name"
+        and body.get("username") == "t"
+        and body.get("email") == "t@example.test"
+        and body.get("phone_number") == "+38160000000",
+        str({key: body.get(key) for key in (
+            "first_name", "username", "email", "phone_number")}))
 
 # ═══════════════════════════════════════════════════════════════
 head("4. ПРИОРИТЕТ ЛОКАЛИ: KODA-ДАМП → ПРОКСИ → en_US")
@@ -518,18 +555,27 @@ eng = IosWarmupEngine(wc, warm_cfg(), on_step=lambda m, s, l: steps.append(
 res = eng.run("startup")
 chk("прогрев: результат ok", bool(res.get("ok")), str(res))
 chk("прогрев: просмотрено 2 рилса", res.get("reels") == 2, str(res.get("reels")))
-chk("прогрев: использован нативный _form (signed_body)",
-    len(wc.calls) == 1 and wc.calls[0][0] == "form",
-    str([c[0] for c in wc.calls]))
-chk("прогрев: _form получил clips/discover/",
-    wc.calls and wc.calls[0][1] == "clips/discover/",
-    str(wc.calls[0][1]) if wc.calls else "нет")
+chk("прогрев: discovery и write_seen_state через нативный _form",
+    len(wc.calls) == 3 and all(call[0] == "form" for call in wc.calls)
+    and [call[1] for call in wc.calls] == [
+        "clips/discover/", "clips/write_seen_state/",
+        "clips/write_seen_state/"],
+    str([c[1] for c in wc.calls]))
+chk("прогрев: POST clips/discover имеет точные iOS-поля",
+    wc.calls and wc.calls[0][2].get("container_module")
+    == "clips_viewer_clips_tab"
+    and wc.calls[0][2].get("seen_reels") == "[]",
+    str(wc.calls[0][2]) if wc.calls else "нет")
+chk("прогрев: write_seen_state отмечает оба просмотра",
+    res.get("seen") == 2 and all(
+        call[2].get("impressions") in ('["9001"]', '["9002"]')
+        for call in wc.calls[1:]), str(res.get("seen")))
 chk("прогрев: в логе есть старт",
     any("старт" in m for _, _, m in steps),
     next((m for _, _, m in steps if "старт" in m), "нет"))
 chk("прогрев: в логе есть число полученных рилсов",
-    any("получено рилсов 2" in m for _, _, m in steps),
-    next((m for _, _, m in steps if "получено рилсов" in m), "нет"))
+    any("получено Reels 2" in m for _, _, m in steps),
+    next((m for _, _, m in steps if "получено Reels" in m), "нет"))
 chk("прогрев: в логе есть число просмотренных",
     any("просмотрено 2" in m for _, _, m in steps),
     next((m for _, _, m in steps if "просмотрено" in m), "нет"))
@@ -577,90 +623,99 @@ runner = Runner(store, wtmp)
 aid = store.add_account(name="batch", username="batch", password="",
                         engine="api", platform="ios", ios_token=TOKEN,
                         proxy_id=None)
-cid = store.add_creative(filename="v.mp4", path=str(wtmp / "v.mp4"),
-                         file_hash="h1", duration=10)
+cids = [store.add_creative(filename=f"v{i}.mp4",
+                           path=str(wtmp / f"v{i}.mp4"),
+                           file_hash=f"h{i}", duration=10)
+        for i in range(3)]
 tid = store.create_task(0, "t", "now", 0, 3)
-jobs = []
-for i in range(3):
-    jid = store.add_job(aid, cid, scheduled_at=time.time(), preset_id=0,
-                        task_id=tid, force_now=True)
-    jobs.append(store.job(jid))
+jid = store.add_job(aid, cids[0], scheduled_at=time.time(), preset_id=0,
+                    task_id=tid, force_now=True,
+                    creative_ids=cids, total_count=len(cids))
+job = store.job(jid)
 acc = store.account(aid)
-chk("пачка из 3 заданий создана", len(jobs) == 3,
-    str([j["id"] for j in jobs]))
+chk("3 публикации хранятся в одной account-level job",
+    len(store.job_creative_ids(job)) == 3 and job["total_count"] == 3,
+    str(store.job_creative_ids(job)))
+duplicate = store.add_job(aid, cids[0], scheduled_at=time.time(),
+                          task_id=tid, creative_ids=cids, total_count=3)
+chk("дубликат job аккаунта в том же запуске отклонён", duplicate is None)
 
-runner._batch_jobs = list(jobs)
+runner._batch_jobs = [job]
 runner._batch_aborted = False
-before_cool = float(acc.get("cooldown_until") or 0)
 runner._handle_error(
-    jobs[0], acc,
+    job, acc,
     EngineError("Сессия истекла (login_required)",
                 ErrorKind.SESSION, False, short="login_required"), "api")
 
-after = {j["id"]: store.job(j["id"]) for j in jobs}
-chk("текущее задание закрыто failed",
-    after[jobs[0]["id"]]["status"] == "failed",
-    after[jobs[0]["id"]]["status"])
-chk("ОСТАЛОК пачки погашен (2 задания)",
-    all(after[j["id"]]["status"] == "failed" for j in jobs[1:]),
-    str([after[j["id"]]["status"] for j in jobs[1:]]))
+after = store.job(jid)
+chk("account-level job после критической ошибки закрыт failed",
+    after["status"] == "failed", after["status"])
+chk("план из N публикаций сохранён при остановке",
+    store.job_creative_ids(after) == cids and after["completed_count"] == 0,
+    str(store.job_creative_ids(after)))
 chk("признак отмены пачки выставлен", runner._batch_aborted is True)
 fresh = store.account(aid)
-chk("таймер задержки НЕ поставлен (cooldown_until без изменений)",
-    float(fresh.get("cooldown_until") or 0) == before_cool,
-    f"{before_cool} → {fresh.get('cooldown_until')}")
-chk("аккаунт выключен (enabled=0)", int(fresh.get("enabled") or 0) == 0,
-    str(fresh.get("enabled")))
-steps_rows = store._all(
-    "SELECT message FROM steps WHERE account_id=?", (aid,))
-chk("в лог записана отмена остатка пачки",
-    any("остаток пачки отменён" in str(r.get("message") or "")
-        for r in steps_rows),
-    str([r.get("message") for r in steps_rows])[:160])
+chk("критическая ошибка ставит cooldown_until",
+    float(fresh.get("cooldown_until") or 0) > time.time(),
+    str(fresh.get("cooldown_until")))
+chk("аккаунт выключен после login_required (enabled=0)",
+    int(fresh.get("enabled") or 0) == 0, str(fresh.get("enabled")))
 
 # тот же сценарий для чекпоинта
 store2 = Store(wtmp / "state2.db")
 runner2 = Runner(store2, wtmp / "w2")
 aid2 = store2.add_account(name="batch2", username="batch2", password="",
                           engine="api", platform="ios", ios_token=TOKEN)
-cid2 = store2.add_creative(filename="v.mp4", path=str(wtmp / "v.mp4"),
-                           file_hash="h2", duration=10)
+cids2 = [store2.add_creative(filename=f"v{i}.mp4",
+                            path=str(wtmp / f"v{i}.mp4"),
+                            file_hash=f"h2-{i}", duration=10)
+         for i in range(2)]
 tid2 = store2.create_task(0, "t", "now", 0, 2)
-jb = [store2.job(store2.add_job(aid2, cid2, scheduled_at=time.time(),
-                               preset_id=0, task_id=tid2, force_now=True))
-      for _ in range(2)]
-runner2._batch_jobs = list(jb)
+jid2 = store2.add_job(aid2, cids2[0], scheduled_at=time.time(),
+                      preset_id=0, task_id=tid2, force_now=True,
+                      creative_ids=cids2, total_count=2)
+job2 = store2.job(jid2)
+runner2._batch_jobs = [job2]
 runner2._batch_aborted = False
 runner2._handle_error(
-    jb[0], store2.account(aid2),
+    job2, store2.account(aid2),
     EngineError("checkpoint_required", ErrorKind.CHALLENGE, False,
                 short="checkpoint_required"), "api")
-after2 = {j["id"]: store2.job(j["id"]) for j in jb}
-chk("чекпоинт: остаток пачки погашен",
-    after2[jb[1]["id"]]["status"] == "failed",
-    after2[jb[1]["id"]]["status"])
-chk("чекпоинт: таймер задержки не поставлен",
-    float(store2.account(aid2).get("cooldown_until") or 0) == 0)
+after2 = store2.job(jid2)
+chk("чекпоинт: account-level batch закрыт",
+    after2["status"] == "failed"
+    and store2.job_creative_ids(after2) == cids2,
+    str(after2))
+chk("чекпоинт: аккаунт на cooldown_until",
+    float(store2.account(aid2).get("cooldown_until") or 0) > time.time(),
+    str(store2.account(aid2).get("cooldown_until")))
 
-# уже закрытые задания не перетираем
+# Ошибка после первого успешного поста сохраняет completed_count внутри
+# той же account-level job — повтор не должен публиковать уже готовый креатив.
 store3 = Store(wtmp / "state3.db")
 runner3 = Runner(store3, wtmp / "w3")
 aid3 = store3.add_account(name="batch3", username="batch3", password="",
                           engine="api", platform="ios", ios_token=TOKEN)
-cid3 = store3.add_creative(filename="v.mp4", path=str(wtmp / "v.mp4"),
-                           file_hash="h3", duration=10)
+cids3 = [store3.add_creative(filename=f"v{i}.mp4",
+                             path=str(wtmp / f"v{i}.mp4"),
+                             file_hash=f"h3-{i}", duration=10)
+         for i in range(3)]
 tid3 = store3.create_task(0, "t", "now", 0, 3)
-j3 = [store3.job(store3.add_job(aid3, cid3, scheduled_at=time.time(),
-                                preset_id=0, task_id=tid3, force_now=True))
-      for _ in range(3)]
-store3.finish_job(j3[1]["id"], "published", media_pk="PK", media_code="C")
-runner3._batch_jobs = list(j3)
+jid3 = store3.add_job(aid3, cids3[0], scheduled_at=time.time(),
+                      preset_id=0, task_id=tid3, force_now=True,
+                      creative_ids=cids3, total_count=3)
+job3 = store3.job(jid3)
+store3.claim_job(jid3)
+store3.record_job_post(jid3, media_pk="PK", media_code="C")
+runner3._batch_jobs = [job3]
 runner3._handle_error(
-    j3[0], store3.account(aid3),
+    job3, store3.account(aid3),
     EngineError("login_required", ErrorKind.SESSION, False), "api")
-mid = store3.job(j3[1]["id"])
-chk("успешный пост НЕ превращён в ошибку",
-    mid["status"] == "published", mid["status"])
+mid = store3.job(jid3)
+chk("успешный пост остаётся учтённым после фатальной ошибки",
+    mid["status"] == "failed" and mid["completed_count"] == 1
+    and store3.job_creative_ids(mid) == cids3,
+    str(mid))
 
 # ═══════════════════════════════════════════════════════════════
 print()
