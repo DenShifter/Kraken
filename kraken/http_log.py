@@ -353,7 +353,10 @@ def record(method: str, url: str, proxy: str = "", status: int = 0,
     else:
         line += " · has_auth=False"
     if context:
-        for key in ("has_cookie_sessionid", "has_www_claim"):
+        for key in ("has_cookie_sessionid", "has_www_claim",
+                    "has_rupload_offset", "has_rupload_entity_length",
+                    "has_rupload_entity_name", "has_rupload_entity_type",
+                    "has_rupload_expect"):
             if key in context:
                 line += f" · {key}={bool(context[key])}"
         if "ig-u-rur" in context:

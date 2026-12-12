@@ -2329,9 +2329,20 @@ class NativeIosClient:
         return build_native_api_url(cls.BASE_URL, path)
 
     def request(self, method, path, **kwargs):
+        method = str(method or "GET").upper()
         url = self.build_url(path)
         headers = CaseInsensitiveDict(self.headers)
         headers.update(kwargs.pop("headers", {}) or {})
+        # Normalize at the NativeIosClient boundary as well as in IosSession:
+        # callers may provide a plain dict containing both `ig-u-rur` and
+        # `IG-U-RUR`. Keep one lowercase wire key, with the later value winning.
+        headers = CaseInsensitiveDict({
+            str(key).strip().lower(): value
+            for key, value in headers.items() if str(key).strip()
+        })
+        endpoint_path = urlparse(url).path.lower()
+        is_rupload_post = (method == "POST" and endpoint_path.startswith(
+            ("/rupload_igvideo/", "/rupload_igphoto/")))
         for key in tuple(headers):
             if str(key).strip().lower() in _FORBIDDEN_HEADER_NAMES:
                 headers.pop(key, None)
@@ -2349,15 +2360,45 @@ class NativeIosClient:
                 headers[key] = "; ".join(safe_parts)
             else:
                 headers.pop(key, None)
+        if is_rupload_post:
+            # Native binary rupload contract. In particular, keep the empty
+            # Expect value: the generic blank-header cleanup below must not
+            # turn it back into libcurl's implicit `100-continue` behavior.
+            headers["expect"] = ""
+            headers["content-type"] = "application/octet-stream"
+            headers["x-fb-client-ip"] = "True"
+            headers["x-fb-server-cluster"] = "True"
         # Авторизация — ГАРАНТИРОВАНА на каждом запросе (и GET, и POST:
         # set_biography, rupload_igphoto, rupload_igvideo,
         # media/configure_to_clips). Если её забыли собрать в заголовках,
         # берём из state/account — иначе запрос уходит «пустым» и получает
         # 403 login_required при живом current_user.
-        auth = (str(headers.get("Authorization") or "").strip()
-                or str(self.state.get("authorization") or "").strip()
-                or str(self.account.get("ios_token") or "").strip())
-        if auth and not auth.lower().startswith("bearer "):
+        auth_candidates = (
+            str(headers.get("Authorization") or "").strip(),
+            str(self.state.get("authorization") or "").strip(),
+            str(self.account.get("ios_token") or "").strip(),
+        )
+        auth = next((value for value in auth_candidates if value), "")
+        if is_rupload_post:
+            def is_igt2(value):
+                text = str(value or "").strip()
+                if text.lower().startswith("bearer "):
+                    text = text[7:].strip()
+                return text.upper().startswith("IGT:2:")
+
+            native_auth = next((value for value in auth_candidates
+                                if is_igt2(value)), "")
+            if not native_auth:
+                raise RuntimeError(
+                    "Native rupload requires Bearer IGT:2 authorization")
+            # A caller override may be stale/non-native while state still has
+            # the account's live IGT:2 token; always send that native credential
+            # with the canonical Bearer scheme.
+            token = (native_auth[7:].strip()
+                     if native_auth.lower().startswith("bearer ")
+                     else native_auth)
+            auth = "Bearer " + token
+        elif auth and not auth.lower().startswith("bearer "):
             auth = "Bearer " + auth
         if auth:
             # Дубликаты в разном регистре (`authorization` vs `Authorization`)
@@ -2370,7 +2411,8 @@ class NativeIosClient:
         # Пустые значения не отправляем: пустой `x-ig-device-id=` — это
         # «новое устройство», а не «нет заголовка».
         for key in [k for k, v in headers.items()
-                    if v is None or not str(v).strip()]:
+                    if (v is None or not str(v).strip())
+                    and not (is_rupload_post and str(k).lower() == "expect")]:
             headers.pop(key, None)
         # Cookie policy is bound to the URL and the effective Authorization
         # after caller overrides/fallbacks have been resolved, not to stale
@@ -2519,11 +2561,31 @@ class NativeIosClient:
             and bool(part.partition("=")[2].strip())
             for part in cookie_header.split(";") if "=" in part)
         rur_value = str(headers.get("ig-u-rur") or "").strip()
+        rupload_field_names = {
+            "has_rupload_offset": "offset",
+            "has_rupload_entity_length": "x-entity-length",
+            "has_rupload_entity_name": "x-entity-name",
+            "has_rupload_entity_type": "x-entity-type",
+            "has_rupload_expect": "expect",
+        }
+        header_names = {str(key).strip().lower() for key in headers}
+        rupload_presence = {
+            flag: name in header_names
+            for flag, name in rupload_field_names.items()
+        } if is_rupload else {}
         diagnostic_context = ({
             "has_cookie_sessionid": cookie_sessionid,
             "has_www_claim": claim_present,
             "ig-u-rur": rur_value,
+            **rupload_presence,
         } if is_rupload else None)
+        rupload_presence_line = (
+            "rupload header presence["
+            + ", ".join(
+                f"{name}={rupload_presence[flag]}"
+                for flag, name in rupload_field_names.items())
+            + "]"
+        ) if is_rupload else ""
         try:
             from . import http_log
             outgoing = http_log.request_line(
@@ -2534,6 +2596,7 @@ class NativeIosClient:
         line = (
             f"HTTP {response.status_code} {method} {path} · "
             + (outgoing + " · " if outgoing else "")
+            + (rupload_presence_line + " · " if rupload_presence_line else "")
             + f"Accept-Language={headers.get('Accept-Language', '—')} · "
             f"X-IG-App-Locale={headers.get('X-IG-App-Locale', '—')} · "
             f"X-IG-Device-Locale={headers.get('X-IG-Device-Locale', '—')} · "
@@ -2707,6 +2770,20 @@ class NativeIosClient:
         только поля конкретного шага.
         """
         headers: dict[str, str] = {}
+        state = getattr(self, "state", {}) or {}
+        account = getattr(self, "account", {}) or {}
+        state_fallbacks = {
+            "Authorization": ("authorization",),
+            "X-IG-WWW-Claim": ("www_claim", "ig_www_claim",
+                                "x-ig-www-claim"),
+            "ig-u-ds-user-id": ("ig-u-ds-user-id", "ds_user_id",
+                                 "user_id"),
+            "ig-u-rur": ("ig-u-rur", "rur"),
+            "ig-u-shbid": ("ig-u-shbid", "shbid"),
+            "ig-u-shbts": ("ig-u-shbts", "shbts"),
+            "ig-u-ig-direct-region-hint": ("ig-u-ig-direct-region-hint",
+                                            "direct_region_hint"),
+        }
         for src, dest in (("Authorization", "Authorization"),
                           ("User-Agent", "User-Agent"),
                           ("Accept-Language", "Accept-Language"),
@@ -2729,9 +2806,25 @@ class NativeIosClient:
                           ("ig-u-ig-direct-region-hint",
                            "ig-u-ig-direct-region-hint")):
             value = str(self.headers.get(src) or "").strip()
+            if not value:
+                for state_key in state_fallbacks.get(src, ()):
+                    value = str(state.get(state_key) or "").strip()
+                    if value:
+                        break
+            if src == "Authorization" and not value:
+                value = str(account.get("ios_token") or "").strip()
             if value:
+                if (dest.lower() == "authorization"
+                        and not value.lower().startswith("bearer ")):
+                    value = "Bearer " + value
                 headers[dest] = value
         headers.update(extra or {})
+        # These are protocol values, not caller-tunable hints. request() also
+        # enforces them at the final wire boundary for every rupload POST.
+        headers["Expect"] = ""
+        headers["Content-Type"] = "application/octet-stream"
+        headers["X-FB-Client-IP"] = "True"
+        headers["X-FB-Server-Cluster"] = "True"
         return headers
 
     @staticmethod

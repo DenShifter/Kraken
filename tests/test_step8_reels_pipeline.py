@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 from kraken import http_log, ios_upload, media, tls  # noqa: E402
 from kraken.engines.api_engine import ApiEngine  # noqa: E402
-from kraken.engines.base import UploadResult  # noqa: E402
+from kraken.engines.base import EngineError, ErrorKind, UploadResult  # noqa: E402
 
 
 class FakeResponse:
@@ -186,6 +186,54 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(json.loads(cover_params["image_compression"])["lib_name"],
                          "ios")
 
+    def test_native_request_deduplicates_case_variant_rur_and_lowercases_keys(self):
+        client = make_client()
+        client.headers = {
+            "Authorization": "Bearer IGT:2:offline-test-token",
+            "ig-u-rur": "RVA,OLD",
+            "IG-U-RUR": "RVA,NEW",
+            "User-Agent": "Instagram 456.0.0.1.1 (iPhone; iOS 18_0; en_US)",
+        }
+
+        client.request("GET", "/api/v1/accounts/current_user/")
+        outgoing = client.private.calls[0]["kwargs"]["headers"]
+        rur_keys = [key for key in outgoing if str(key).lower() == "ig-u-rur"]
+        self.assertEqual(rur_keys, ["ig-u-rur"])
+        self.assertEqual(outgoing["ig-u-rur"], "RVA,NEW")
+        self.assertTrue(all(str(key) == str(key).lower() for key in outgoing))
+
+    def test_rupload_video_sends_empty_expect_and_native_binary_headers(self):
+        client = make_client()
+        client.headers.update({
+            "ig-u-ds-user-id": "123456",
+            "ig-u-rur": "RVA,1",
+            "ig-u-shbid": "SHBID-1",
+            "ig-u-shbts": "SHBTS-1",
+            "ig-u-ig-direct-region-hint": "RVA",
+            "X-IG-WWW-Claim": "hmac.offline-claim",
+        })
+        client.upload_video(
+            "VIDEO-ENTITY", b"video", "VIDEO-1", "waterfall",
+            {"width": 1080, "height": 1920, "duration_ms": 4000})
+        outgoing = client.private.calls[0]["kwargs"]["headers"]
+
+        self.assertIn("expect", outgoing)
+        self.assertEqual(outgoing["expect"], "")
+        self.assertEqual(outgoing["content-type"], "application/octet-stream")
+        self.assertEqual(outgoing["x-fb-client-ip"], "True")
+        self.assertEqual(outgoing["x-fb-server-cluster"], "True")
+        self.assertTrue(outgoing["authorization"].startswith("Bearer IGT:2:"))
+        for name, value in {
+            "ig-u-ds-user-id": "123456",
+            "ig-u-rur": "RVA,1",
+            "ig-u-shbid": "SHBID-1",
+            "ig-u-shbts": "SHBTS-1",
+            "ig-u-ig-direct-region-hint": "RVA",
+            "x-ig-www-claim": "hmac.offline-claim",
+        }.items():
+            self.assertEqual(outgoing[name], value)
+        self.assertTrue(all(str(key) == str(key).lower() for key in outgoing))
+
     def test_standalone_photo_keeps_photo_rupload_schema(self):
         client = make_client()
         client.upload_photo("PHOTO-ENTITY", b"jpeg", "PHOTO-1")
@@ -254,7 +302,12 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         diag_calls = [call for call in records.call_args_list
                       if call.kwargs.get("context")]
         self.assertTrue(diag_calls, "HTTP error should create forced diagnostics")
-        self.assertFalse(diag_calls[-1].kwargs["context"]["has_cookie_sessionid"])
+        context = diag_calls[-1].kwargs["context"]
+        self.assertFalse(context["has_cookie_sessionid"])
+        for flag in ("has_rupload_offset", "has_rupload_entity_length",
+                     "has_rupload_entity_name", "has_rupload_entity_type",
+                     "has_rupload_expect"):
+            self.assertTrue(context[flag], f"missing detailed diagnostic: {flag}")
         joined_logs = "\n".join(captured.output)
         self.assertIn("HTTP 412", joined_logs)
         self.assertIn("rupload_igvideo/fb_uploader_412", joined_logs)
@@ -454,6 +507,110 @@ class Step8ReelsPipelineTests(unittest.TestCase):
                 self.assertEqual(publish.call_args.kwargs["cover_bytes"], b"cover-image")
                 self.assertEqual(enabled_result.media_pk, "12345")
                 self.assertEqual(enabled_result.media_code, "REEL-SHORTCODE")
+
+    def test_rupload_403_with_live_control_current_user_keeps_account_ok(self):
+        compatible = media.Probe(
+            width=1080, height=1920, duration=6, vcodec="h264",
+            acodec="aac", fps=30, size_mb=0.1, pix_fmt="yuv420p")
+        rupload_body = '{"message":"login_required","status":"fail"}'
+
+        def responder(method, url, _kwargs):
+            if method == "POST" and "/rupload_igvideo/" in url:
+                return FakeResponse(
+                    {"message": "login_required", "status": "fail"},
+                    status=403, text=rupload_body,
+                    headers={"Content-Type": "application/json"})
+            if method == "GET" and "/api/v1/accounts/current_user/" in url:
+                return FakeResponse({
+                    "status": "ok",
+                    "user": {"pk": "123456", "username": "live-account"},
+                })
+            return FakeResponse()
+
+        client = make_client(responder=responder)
+        with tempfile.TemporaryDirectory(prefix="kr-step8-live-session-") as tmp:
+            video = Path(tmp) / "video.mp4"
+            video.write_bytes(b"source-video")
+            engine = ApiEngine.__new__(ApiEngine)
+            engine.account = {"id": 12, "username": "live-account"}
+            engine.account_name = "live-account"
+            engine.settings = {"cover_enabled": 0,
+                               "ios_transcode_wait_min": 0,
+                               "ios_transcode_wait_max": 0}
+            engine._logged_in = True
+            engine.max_retries = 1
+            engine.verify = False
+            engine.upload_mode = "clip"
+            engine.cl = client
+            engine.step = Mock()
+            engine.save = Mock()
+            # This represents current_user succeeding immediately before the
+            # same job's rupload request.
+            engine.check_session = Mock(return_value=True)
+
+            with patch.object(media, "prepare_reels_video",
+                              return_value=(video, compatible, False)):
+                with self.assertRaises(EngineError) as raised:
+                    engine.upload(video, "caption")
+
+        self.assertEqual(raised.exception.kind, ErrorKind.PROXY)
+        self.assertIn("rotating-proxy IP change", str(raised.exception))
+        self.assertEqual(raised.exception.raw._kraken_rupload_endpoint,
+                         "rupload_igvideo")
+        self.assertEqual(len(client.private.calls), 2)
+        self.assertEqual(client.private.calls[0]["method"], "POST")
+        self.assertIn("/rupload_igvideo/", client.private.calls[0]["url"])
+        self.assertEqual(client.private.calls[1]["method"], "GET")
+        self.assertTrue(client.private.calls[1]["url"].endswith(
+            "/api/v1/accounts/current_user/"))
+
+        # The worker maps PROXY to an `ok` account plus proxy rotation; it must
+        # not take the SESSION branch that disables accounts as login_required.
+        requests_stub = ModuleType("requests")
+        requests_stub.get = Mock()
+        with patch.dict(sys.modules, {"requests": requests_stub}):
+            from kraken.worker import Runner
+
+        store = SimpleNamespace(
+            log=Mock(), step=Mock(), bump_job=Mock(return_value="pending"),
+            sint=Mock(return_value=3), set_status=Mock(), _exec=Mock())
+        runner = Runner.__new__(Runner)
+        runner.store = store
+        runner.notifier = None
+        runner._engines = {}
+        runner._switch_proxy = Mock(return_value="rotated-proxy")
+        account = {"id": 12, "username": "live-account", "proxy_dsn": "proxy"}
+        runner._handle_error({"id": 99}, account, raised.exception, "api")
+
+        self.assertEqual(store.set_status.call_count, 1)
+        self.assertEqual(store.set_status.call_args.args[1], "ok")
+        runner._switch_proxy.assert_called_once()
+
+    def test_control_current_user_403_confirms_session_error(self):
+        rupload_response = FakeResponse(
+            {"message": "login_required"}, status=403,
+            text='{"message":"login_required"}')
+        rupload_response.url = (
+            "https://i.instagram.com/rupload_igvideo/VIDEO-ENTITY")
+        rupload_error = tls.NativeHttpError(rupload_response)
+        rupload_error._kraken_rupload_endpoint = "rupload_igvideo"
+
+        control_response = FakeResponse(
+            {"message": "login_required"}, status=403,
+            text='{"message":"login_required"}')
+        control_response.url = (
+            "https://i.instagram.com/api/v1/accounts/current_user/")
+        engine = ApiEngine.__new__(ApiEngine)
+        engine.account_name = "offline"
+        engine.cl = SimpleNamespace(request=Mock(
+            side_effect=tls.NativeHttpError(control_response)))
+        engine.step = Mock()
+
+        classified = engine._control_rupload_session(rupload_error)
+        self.assertEqual(classified.kind, ErrorKind.SESSION)
+        self.assertFalse(classified.retryable)
+        engine.cl.request.assert_called_once_with(
+            "GET", "/api/v1/accounts/current_user/")
 
     def test_worker_passes_the_preset_cover_toggle_to_engine_settings(self):
         # Worker imports a requests-backed proxy module at startup; stub that
