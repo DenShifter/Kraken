@@ -1265,14 +1265,26 @@ def cover_entity_name(upload_id: str, rand: str = "") -> str:
     return f"fb_uploader_{upload_id}"
 
 
+def _tag_rupload_failure(exc: Exception, endpoint: str) -> None:
+    """Retain the rupload stage for the engine's follow-up session check."""
+    try:
+        setattr(exc, "_kraken_rupload_endpoint", endpoint)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def upload_cover(cl, upload_id: str, image_bytes: bytes,
                  video_meta: dict | None = None) -> dict:
     """Шаг 2 — обложка Reels: бинарный POST `/rupload_igphoto/{entity}`."""
     name = cover_entity_name(upload_id)
     # Passing even an empty metadata dict marks this as a Reel cover (rather
     # than a standalone photo upload) for the native rupload parameter schema.
-    return cl.upload_photo(name, image_bytes, upload_id,
-                           dict(video_meta or {}))
+    try:
+        return cl.upload_photo(name, image_bytes, upload_id,
+                               dict(video_meta or {}))
+    except Exception as exc:  # noqa: BLE001
+        _tag_rupload_failure(exc, "rupload_igphoto")
+        raise
 
 
 def upload_video_native(cl, upload_id: str, video_bytes: bytes,
@@ -1290,7 +1302,11 @@ def upload_video_native(cl, upload_id: str, video_bytes: bytes,
     if not wf:
         wf = str((getattr(cl, "uuids", {}) or {}).get("waterfall_id")
                  or upload_id)
-    return cl.upload_video(entity, video_bytes, upload_id, wf, video_meta)
+    try:
+        return cl.upload_video(entity, video_bytes, upload_id, wf, video_meta)
+    except Exception as exc:  # noqa: BLE001
+        _tag_rupload_failure(exc, "rupload_igvideo")
+        raise
 
 
 def publish_reel(cl, upload_id: str, caption: str, video_meta: dict,
