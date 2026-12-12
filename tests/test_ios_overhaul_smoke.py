@@ -801,7 +801,7 @@ def _check_rupload_headers(account: dict) -> None:
     assert photo_calls[0]["url"].rsplit("/", 1)[-1] == _header(
         photo_calls[0]["kwargs"].get("headers", {}), "X-Entity-Name")
 
-    common = {"media_type", "upload_id", "image_compression", "retry_context"}
+    common = {"media_type", "upload_id", "retry_context"}
     for label, calls in (("video", video_calls), ("photo", photo_calls)):
         for call in calls:
             raw = _header(call["kwargs"].get("headers", {}),
@@ -816,8 +816,12 @@ def _check_rupload_headers(account: dict) -> None:
             retry = json.loads(params["retry_context"])
             assert retry == {"num_step_auto_retry": 0, "num_reupload": 0,
                              "num_step_manual_retry": 0}, retry
-            compression = json.loads(params["image_compression"])
-            assert compression.get("lib_name") == "ios", compression
+            if label == "video":
+                assert "image_compression" not in params, params
+            else:
+                assert "image_compression" in params, params
+                compression = json.loads(params["image_compression"])
+                assert compression.get("lib_name") == "ios", compression
             assert params["upload_media_width"] == "1080", params
             assert params["upload_media_height"] == "1920", params
             if label == "video":

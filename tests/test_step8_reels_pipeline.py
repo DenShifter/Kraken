@@ -6,6 +6,7 @@ Run with: python tests/test_step8_reels_pipeline.py
 """
 from __future__ import annotations
 
+import base64
 import json
 import sys
 import tempfile
@@ -17,7 +18,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from kraken import http_log, ios_upload, media, tls  # noqa: E402
+from kraken import http_log, ios_session, ios_upload, media, parser, tls  # noqa: E402
 from kraken.engines.api_engine import ApiEngine  # noqa: E402
 from kraken.engines.base import EngineError, ErrorKind, UploadResult  # noqa: E402
 
@@ -86,8 +87,14 @@ class FakeHttpSession:
         pass
 
 
-def make_client(responder=None, cookies=None):
-    token = "Bearer IGT:2:offline-test-token"
+def igt2_token(payload):
+    encoded = base64.b64encode(json.dumps(
+        payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    return "Bearer IGT:2:" + encoded
+
+
+def make_client(responder=None, cookies=None, token=None):
+    token = token or "Bearer IGT:2:offline-test-token"
     client = tls.NativeIosClient.__new__(tls.NativeIosClient)
     client.account = {"ios_token": token}
     client.state = {"authorization": token, "cookies": {},
@@ -187,6 +194,7 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(video_params["upload_media_height"], "1920")
         self.assertEqual(video_params["xsharing_user_ids"], "[]")
         self.assertEqual(video_params["extract_audio_chunk"], "0")
+        self.assertNotIn("image_compression", video_params)
         retry_context = json.loads(video_params["retry_context"])
         self.assertEqual(retry_context, {
             "num_step_auto_retry": 0,
@@ -207,6 +215,169 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(json.loads(cover_params["retry_context"]), retry_context)
         self.assertEqual(json.loads(cover_params["image_compression"])["lib_name"],
                          "ios")
+
+    def test_native_client_constructor_enriches_and_persists_igt2_token(self):
+        token = igt2_token({"ds_user_id": "123456"})
+        account = {
+            "id": 71,
+            "ios_token": token,
+            "cookies": json.dumps({"sessionid": "123456%3Aconstructor-session"}),
+            "ios_meta_json": json.dumps({"www_claim": "constructor-claim"}),
+        }
+        fake_private = FakeHttpSession()
+        with tempfile.TemporaryDirectory(prefix="kr-ios-auth-init-") as tmp:
+            with patch.object(tls, "IosSession", return_value=fake_private), \
+                    patch.object(tls.NativeIosClient, "_on_state_update") as persist:
+                client = tls.NativeIosClient(
+                    Path(tmp) / "session.json", account=account,
+                    proxy="http://127.0.0.1:8000")
+
+        token_payload = ios_session.decode_token(client.account["ios_token"])
+        self.assertEqual(token_payload["sessionid"],
+                         "123456:constructor-session")
+        self.assertIs(token_payload["should_use_header_over_cookies"], True)
+        self.assertEqual(client.headers["Authorization"], client.account["ios_token"])
+        self.assertEqual(client.headers["X-IG-WWW-Claim"], "constructor-claim")
+        persist.assert_called_once_with({"Authorization": client.account["ios_token"]})
+
+    def test_saved_zero_www_claim_is_replaced_by_account_claim(self):
+        token = igt2_token({"ds_user_id": "123456"})
+        account = {
+            "ios_token": token,
+            "ios_meta_json": json.dumps({"www_claim": "claim-from-account"}),
+        }
+        fake_private = FakeHttpSession()
+        with tempfile.TemporaryDirectory(prefix="kr-ios-claim-state-") as tmp:
+            session_file = Path(tmp) / "session.json"
+            session_file.write_text(json.dumps({
+                "user_id": "123456", "authorization": token,
+                "www_claim": "0",
+            }), encoding="utf-8")
+            with patch.object(tls, "IosSession", return_value=fake_private):
+                client = tls.NativeIosClient(
+                    session_file, account=account,
+                    proxy="http://127.0.0.1:8000")
+
+        self.assertEqual(client.state["www_claim"], "claim-from-account")
+        client.request("GET", "/api/v1/accounts/current_user/")
+        self.assertEqual(
+            header(client.private.calls[0], "X-IG-WWW-Claim"),
+            "claim-from-account")
+
+    def test_igt2_token_enrichment_uses_cookie_and_session_metadata_sources(self):
+        token = igt2_token({"ds_user_id": "123456"})
+        token_with_sid = igt2_token({
+            "ds_user_id": "123456",
+            "sessionid": "123456:token-session",
+            "should_use_header_over_cookies": False,
+        })
+        preserved = ios_session.enrich_token_sessionid(
+            token_with_sid, {"cookies": {"sessionid": "other-session"}})
+        preserved_payload = ios_session.decode_token(preserved)
+        self.assertEqual(preserved_payload["sessionid"], "123456:token-session")
+        self.assertIs(preserved_payload["should_use_header_over_cookies"], False)
+
+        from_cookie = ios_session.enrich_token_sessionid(
+            token, {"cookies": json.dumps({
+                "sessionid": "123456%3Acookie-session"})})
+        cookie_payload = ios_session.decode_token(from_cookie)
+        self.assertEqual(cookie_payload["sessionid"], "123456:cookie-session")
+        self.assertIs(cookie_payload["should_use_header_over_cookies"], True)
+
+        from_metadata = ios_session.enrich_token_sessionid(
+            token, {"ios_meta_json": json.dumps({
+                "session": {"sessionid": "123456%3Ameta-session"}})})
+        metadata_payload = ios_session.decode_token(from_metadata)
+        self.assertEqual(metadata_payload["sessionid"], "123456:meta-session")
+        self.assertIs(metadata_payload["should_use_header_over_cookies"], True)
+
+        account = {
+            "ios_token": token,
+            "cookies": json.dumps({"sessionid": "123456%3Aaccount-cookie"}),
+            "ios_meta_json": json.dumps({"www_claim": "claim-from-meta"}),
+        }
+        normalized_dump = ios_session.dump_from_account(account)
+        self.assertEqual(
+            ios_session.decode_token(normalized_dump["token"])["sessionid"],
+            "123456:account-cookie")
+        self.assertEqual(
+            ios_session.state_headers_from_dump(account)["www_claim"],
+            "claim-from-meta")
+
+        parsed = parser.split_platform_session({
+            "raw": token,
+            "sessionid": "",
+            "cookies": "sessionid=123456%3Aparsed-cookie; ds_user_id=123456",
+            "jar": {"sessionid": "123456%3Aparsed-cookie",
+                    "ds_user_id": "123456"},
+        }, "ios")
+        parsed_payload = ios_session.decode_token(parsed["ios_token"])
+        self.assertEqual(parsed_payload["sessionid"], "123456:parsed-cookie")
+        self.assertIs(parsed_payload["should_use_header_over_cookies"], True)
+        self.assertEqual(parsed["ios_session_meta"]["sessionid"],
+                         "123456:parsed-cookie")
+
+        parsed_nested = parser.split_platform_session({
+            "raw": token,
+            "session": {"sessionid": "123456%3Anested-session"},
+        }, "ios")
+        self.assertEqual(
+            ios_session.decode_token(parsed_nested["ios_token"])["sessionid"],
+            "123456:nested-session")
+
+        full_dump = {
+            "session": {"authorization": token},
+            "misc": {"cookies": {"sessionid": "123456%3Adump-session"}},
+        }
+        encoded_dump = base64.b64encode(json.dumps(full_dump).encode()).decode()
+        decoded_dump = ios_session.decode_dump(encoded_dump)
+        self.assertEqual(
+            ios_session.decode_token(decoded_dump["token"])["sessionid"],
+            "123456:dump-session")
+
+    def test_sessionid_presence_requires_a_decodable_igt2_token(self):
+        client = make_client(token="Bearer IGT:2:not-base64-json")
+        self.assertFalse(client._has_sessionid_in_token_or_sources())
+        self.assertIn("sessionid", client._native_cookie_allowlist())
+
+    def test_rupload_preserves_sessionid_cookie_when_token_has_no_sid_source(self):
+        client = make_client(
+            cookies={"sessionid": "cookie-only-session", "ig_did": "browser-id",
+                     "mid": "native-mid"},
+            token=igt2_token({"ds_user_id": "123456"}),
+        )
+        client.upload_video(
+            "VIDEO-COOKIE-ONLY", b"video", "COOKIE-ONLY", "waterfall",
+            {"width": 1080, "height": 1920, "duration_ms": 4000})
+        sent = client.private.calls[0]
+        self.assertEqual(sent["cookies_at_request"].get("sessionid"),
+                         "cookie-only-session")
+        self.assertNotIn("ig_did", sent["cookies_at_request"])
+
+        client.request(
+            "POST", "/rupload_igvideo/COOKIE-HEADER", data=b"video",
+            headers={"Cookie": "sessionid=cookie-header; mid=native-mid; "
+                                "ig_did=browser-id"})
+        cookie_header = header(client.private.calls[1], "Cookie")
+        self.assertIn("sessionid=cookie-header", cookie_header)
+        self.assertIn("mid=native-mid", cookie_header)
+        self.assertNotIn("ig_did", cookie_header)
+
+    def test_rupload_enriches_sessionid_source_then_prunes_duplicate_cookie(self):
+        client = make_client(
+            cookies={"sessionid": "cookie-only-session", "mid": "native-mid"},
+            token=igt2_token({"ds_user_id": "123456"}),
+        )
+        client.account["cookies"] = json.dumps({
+            "sessionid": "123456%3Ametadata-session"})
+        client.upload_video(
+            "VIDEO-ENRICHED", b"video", "ENRICHED", "waterfall",
+            {"width": 1080, "height": 1920, "duration_ms": 4000})
+        sent = client.private.calls[0]
+        payload = ios_session.decode_token(header(sent, "Authorization"))
+        self.assertEqual(payload["sessionid"], "123456:metadata-session")
+        self.assertIs(payload["should_use_header_over_cookies"], True)
+        self.assertNotIn("sessionid", sent["cookies_at_request"])
 
     def test_native_request_deduplicates_case_variant_rur_and_lowercases_keys(self):
         client = make_client()
@@ -276,6 +447,60 @@ class Step8ReelsPipelineTests(unittest.TestCase):
             {"width": 1080, "height": 1920, "duration_ms": 4000})
         outgoing = client.private.calls[0]["kwargs"]["headers"]
         self.assertFalse(any(str(key).lower() == "expect" for key in outgoing))
+
+    def test_native_api_and_ruploads_send_default_claim_then_fresh_claim(self):
+        fresh_claim = "claim-from-response"
+
+        def responder(method, url, kwargs):
+            if "/api/v1/accounts/current_user/" in url:
+                return FakeResponse(
+                    {"user": {"pk": "123456"}},
+                    headers={"x-ig-set-www-claim": fresh_claim})
+            return FakeResponse()
+
+        client = make_client(responder)
+        client.request("GET", "/api/v1/accounts/current_user/")
+        current_user_call = client.private.calls[0]
+        self.assertEqual(header(current_user_call, "X-IG-WWW-Claim"), "0")
+        self.assertEqual(client.state["www_claim"], fresh_claim)
+        self.assertEqual(client.headers["X-IG-WWW-Claim"], fresh_claim)
+        self.assertTrue(any(
+            call.args == ({"X-IG-WWW-Claim": fresh_claim},)
+            for call in client._on_state_update.call_args_list))
+
+        client.upload_video(
+            "VIDEO-CLAIM", b"video", "CLAIM", "waterfall",
+            {"width": 1080, "height": 1920, "duration_ms": 4000})
+        client.upload_photo("PHOTO-CLAIM", b"photo", "CLAIM")
+        for call in client.private.calls[1:]:
+            self.assertEqual(header(call, "X-IG-WWW-Claim"), fresh_claim)
+
+    def test_native_request_loads_www_claim_from_ios_meta_json(self):
+        client = make_client()
+        client.account["ios_meta_json"] = json.dumps({
+            "www_claim": "claim-from-ios-meta"})
+        client.request("GET", "/api/v1/accounts/current_user/")
+        self.assertEqual(
+            header(client.private.calls[0], "X-IG-WWW-Claim"),
+            "claim-from-ios-meta")
+
+    def test_www_claim_response_updates_account_database_metadata(self):
+        from kraken.store import Store
+
+        client = tls.NativeIosClient.__new__(tls.NativeIosClient)
+        client.account = {"id": 77, "ios_meta_json": json.dumps({"mid": "old-mid"})}
+        active_store = SimpleNamespace(update_account=Mock())
+        with patch.object(Store, "_ACTIVE", active_store):
+            client._on_state_update({"X-IG-WWW-Claim": "claim-persisted"})
+
+        active_store.update_account.assert_called_once()
+        account_id = active_store.update_account.call_args.args[0]
+        fields = active_store.update_account.call_args.kwargs
+        self.assertEqual(account_id, 77)
+        metadata = json.loads(fields["ios_meta_json"])
+        self.assertEqual(metadata["www_claim"], "claim-persisted")
+        self.assertEqual(metadata["mid"], "old-mid")
+        self.assertEqual(client.account["ios_meta_json"], fields["ios_meta_json"])
 
     def test_current_user_session_headers_are_forwarded_to_both_ruploads(self):
         fresh_claim = "hmac.current-user-claim"
@@ -390,6 +615,8 @@ class Step8ReelsPipelineTests(unittest.TestCase):
                 status=412, text=raw_body,
                 headers={"Content-Type": "application/json"}),
             cookies=cookies,
+            token=igt2_token({"ds_user_id": "123456",
+                              "sessionid": "123456%3Anative-session"}),
         )
         secret_claim = "hmac.claim-secret-value"
         client.headers["X-IG-WWW-Claim"] = secret_claim
@@ -480,7 +707,10 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         failed.private.responder = reissue_cookie_then_fail
         with self.assertRaises(ConnectionError):
             failed.request("GET", "/api/v1/accounts/current_user/")
-        self.assertNotIn("sessionid", failed.private.cookies.get_dict())
+        # No sessionid is present in this token or account metadata, so keep
+        # the cookie available to the next native i.instagram.com request.
+        self.assertEqual(failed.private.cookies.get_dict().get("sessionid"),
+                         "unexpected-web-cookie")
 
     def test_ffmpeg_probe_captures_pixel_format_and_audio_codec(self):
         with tempfile.TemporaryDirectory(prefix="kr-step8-probe-") as tmp:

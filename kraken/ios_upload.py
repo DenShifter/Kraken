@@ -1283,14 +1283,11 @@ def _apply_live_www_claim(cl) -> None:
     before video and photo uploads so neither request can reuse a stale claim.
     """
     state = getattr(cl, "state", None)
-    if not isinstance(state, dict):
-        return
+    state = state if isinstance(state, dict) else {}
     claim = next((str(state.get(key) or "").strip()
                   for key in ("www_claim", "ig_www_claim",
                               "x-ig-www-claim", "X-IG-WWW-Claim")
-                  if str(state.get(key) or "").strip()), "")
-    if not claim:
-        return
+                  if str(state.get(key) or "").strip()), "0")
     for owner in (cl, getattr(cl, "private", None)):
         headers = getattr(owner, "headers", None)
         if headers is None:

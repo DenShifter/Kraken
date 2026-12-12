@@ -217,6 +217,114 @@ def decode_token(token: str) -> dict:
     return {}
 
 
+def encode_token(payload: dict) -> str:
+    """Encode an IGT:2 authorization payload as a canonical Bearer token."""
+    if not isinstance(payload, dict):
+        return ""
+    raw = json.dumps(payload, ensure_ascii=False,
+                     separators=(",", ":")).encode("utf-8")
+    return TOKEN_PREFIX + base64.b64encode(raw).decode("ascii")
+
+
+def sessionid_from_sources(*sources) -> str:
+    """Find a sessionid in cookie strings, cookie maps, or nested session data.
+
+    Account cookie fields are not normally copied to the native cookie jar,
+    but a sessionid there can complete an IGT:2 payload. Accept the common
+    serialized forms as well as KODA/session metadata without requiring a
+    particular key casing.
+    """
+    cookie_re = re.compile(
+        r"(?:^|[;,:|\s])sessionid\s*[=:]\s*([^;,|\s]+)",
+        re.IGNORECASE)
+    containers = frozenset({
+        "cookie", "cookies", "jar", "session", "session_data",
+        "session_meta", "session_metadata", "session_state", "auth",
+        "auth_state", "authorization", "authorization_data", "headers",
+        "state", "meta", "metadata", "ios_meta_json", "_dump_blocks",
+        "_dump_cookies", "_dump_root", "_root", "data", "payload",
+        "misc", "extra",
+    })
+
+    def find(node, depth=0):
+        if depth > 8 or node is None:
+            return ""
+        if isinstance(node, dict):
+            # Cookie-editor arrays and Playwright-style cookie objects.
+            cookie_name = str(node.get("name") or node.get("Name") or "").strip()
+            if cookie_name.lower() == "sessionid":
+                value = node.get("value", node.get("Value"))
+                text = _scalar_text(value)
+                if text:
+                    return text.strip().strip('"').strip("'")
+            for key, value in node.items():
+                if str(key).strip().lower() == "sessionid":
+                    text = _scalar_text(value)
+                    if text:
+                        return text.strip().strip('"').strip("'")
+            for key, value in node.items():
+                if str(key).strip().lower() not in containers:
+                    continue
+                found = find(value, depth + 1)
+                if found:
+                    return found
+            return ""
+        if isinstance(node, (list, tuple)):
+            for value in node:
+                found = find(value, depth + 1)
+                if found:
+                    return found
+            return ""
+        if isinstance(node, str):
+            text = node.strip()
+            if not text:
+                return ""
+            if text[:1] in ("{", "["):
+                try:
+                    found = find(json.loads(text), depth + 1)
+                    if found:
+                        return found
+                except (TypeError, ValueError):
+                    pass
+            match = cookie_re.search(text)
+            if match:
+                return next((value for value in match.groups()
+                             if value is not None), "").strip().strip('"').strip("'")
+        return ""
+
+    for source in sources:
+        found = find(source)
+        if found:
+            return found
+    return ""
+
+
+def enrich_token_sessionid(token: str, *sources) -> str:
+    """Add a missing IGT:2 sessionid from session/cookie sources and re-encode.
+
+    A sessionid already present in the token remains authoritative. Values
+    obtained from cookies/metadata are URL-decoded once, as Instagram's
+    session cookie is often persisted with ``%3A`` escapes.
+    """
+    normalized = extract_token(str(token or ""))
+    if not normalized:
+        return ""
+    payload = decode_token(normalized)
+    if not payload:
+        return normalized
+    if _scalar_text(payload.get("sessionid")):
+        return normalized
+    sessionid = sessionid_from_sources(*sources)
+    if not sessionid:
+        return normalized
+    sessionid = unquote(str(sessionid).strip().strip('"').strip("'"))
+    if not sessionid:
+        return normalized
+    payload["sessionid"] = sessionid
+    payload["should_use_header_over_cookies"] = True
+    return encode_token(payload)
+
+
 def _decode_any_json(text: str) -> Any:
     """Декодирует base64 в JSON-объект (или возвращает None)."""
     t = (text or "").strip()
@@ -755,9 +863,11 @@ def decode_dump(text: str) -> dict:
             break
 
     if not isinstance(obj, dict):
-        # возможно, это «плоский» токен вида …::Bearer IGT:2:…
+        # Возможно, это «плоский» токен вида …::Bearer IGT:2:…; хвост с
+        # cookie/sessionid остаётся отдельным источником для payload.
         tok = extract_token(raw)
         if tok:
+            tok = enrich_token_sessionid(tok, raw)
             out["token"] = tok
             out["session"] = dict(decode_token(tok))
         return out
@@ -829,7 +939,7 @@ def decode_dump(text: str) -> dict:
             if token:
                 break
     if not token:
-        token = _find_token_in_obj(obj)
+        token = _find_token_in_obj(obj) or extract_token(raw)
     out["token"] = token
 
     # если session пуст, а токен есть — добираем поля из его JSON
@@ -839,9 +949,21 @@ def decode_dump(text: str) -> dict:
         for k, v in (decode_token(token) or {}).items():
             out["session"].setdefault(k, v)
 
-    # sessionid может лежать в cookies — переносим в session
+    # sessionid может лежать в cookie jar, хвосте импорта или metadata.
+    # Добавляем его в payload токена, если сам токен пришёл без этого поля.
     if jar.get("sessionid") and not out["session"].get("sessionid"):
         out["session"]["sessionid"] = jar["sessionid"]
+    if token:
+        normalized = enrich_token_sessionid(
+            token, out.get("session"), jar, obj, raw)
+        if normalized:
+            out["token"] = normalized
+            if normalized != token:
+                payload = decode_token(normalized)
+                sid = _scalar_text(payload.get("sessionid"))
+                out["session"]["sessionid"] = sid
+                out["session"]["should_use_header_over_cookies"] = True
+                out["session"]["authorization"] = normalized
     return out
 
 
@@ -1197,9 +1319,11 @@ def prune_cookie_jar(jar, allowlist=NATIVE_COOKIE_ALLOWLIST) -> None:
 def native_cookies(dump: dict | None, account: dict | None = None) -> dict[str, str]:
     """Return only technical cookies for an iOS IGT bearer session.
 
-    The IGT:2 token is sent in ``Authorization`` and is the sole auth
-    credential. ``sessionid`` must never enter the native cookie jar; retain
-    only ``mid``, ``csrftoken``, ``rur`` and ``ds_user_id``.
+    The IGT:2 token is sent in ``Authorization`` and is the primary auth
+    credential. Account/session sessionids are first copied into that token;
+    this hydration helper retains only ``mid``, ``csrftoken``, ``rur`` and
+    ``ds_user_id``. A live transport sessionid is preserved separately when
+    neither the token nor its account sources contain one.
     """
     out: dict[str, str] = {}
     dump = dump if isinstance(dump, dict) else {}
@@ -1383,7 +1507,21 @@ def dump_from_account(account: dict) -> dict:
                                  or sess.get("authorization_data")
                                  or sess.get("token") or ""))
     if token:
+        token = enrich_token_sessionid(
+            token, dump.get("session"), dump.get("cookies"),
+            account.get("ios_meta_json"), account.get("sessionid"),
+            account.get("cookies"))
         dump["token"] = token
+        token_data = decode_token(token)
+        token_sessionid = _scalar_text(token_data.get("sessionid"))
+        if token_sessionid:
+            sess = dict(dump.get("session") or {})
+            if not _scalar_text(sess.get("sessionid")):
+                sess["sessionid"] = token_sessionid
+            if token != extract_token(account.get("ios_token") or ""):
+                sess["should_use_header_over_cookies"] = True
+            sess["authorization"] = token
+            dump["session"] = sess
 
     saved_uuids = load("uuids")
     if saved_uuids:
@@ -1411,8 +1549,8 @@ def state_headers_from_dump(account: dict) -> dict:
     `ios_device_json`) и токен. Возвращает только заполненные поля.
     """
     dump = dump_from_account(account or {})
-    token_value = extract_token((account or {}).get("ios_token") or "")
-    token_value = token_value or extract_token(dump.get("token") or "")
+    token_value = extract_token(dump.get("token") or "")
+    token_value = token_value or extract_token((account or {}).get("ios_token") or "")
     token_data = decode_token(token_value)
     # нормализованные ключи: `ig-u-rur` → `rur`, `csrftoken` → `csrf`,
     # `X-MID` → `mid`. Без этого заголовки маршрутизации из дампа
