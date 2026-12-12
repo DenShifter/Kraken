@@ -1610,12 +1610,15 @@ class ApiEngine(BaseEngine):
                     "Native rupload returned HTTP 403 login_required, but the "
                     "control GET /api/v1/accounts/current_user/ returned HTTP "
                     "200; treating this as a rupload/proxy rejection, not an "
-                    "expired account session (possible rotating-proxy IP change).")
+                    "expired account session. A rotating-proxy IP change can "
+                    "cause this; if the egress IP is unchanged, rupload may "
+                    "be blocked by the proxy ASN or a datacenter-proxy policy.")
                 log.warning("[%s] %s", self.account_name, message)
                 self.step(
                     "rupload HTTP 403 login_required, но контрольный "
                     "current_user вернул HTTP 200 — аккаунт остаётся живым; "
-                    "возможна смена IP rotating proxy",
+                    "возможна смена IP rotating proxy; при неизменном IP "
+                    "возможен блок rupload по ASN/датацентровому прокси",
                     "proxy", "warn")
                 return EngineError(
                     message, ErrorKind.PROXY, retryable=True,

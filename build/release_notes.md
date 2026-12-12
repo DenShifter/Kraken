@@ -1,3 +1,16 @@
+## v2.1.17 — нативные заголовки, тело и диагностика rupload
+
+- **Согласованы заголовки видео- и фото-rupload с текущей iOS-сессией.** `Bearer IGT:2`, `ig-u-*`, `X-MID`, device/family-device IDs, app ID и User-Agent берутся из того же `NativeIosClient`; `WWW-Claim` восстанавливается из `ios_meta_json` или последнего `x-ig-set-www-claim`.
+- **Добавлены rupload-native заголовки** `x-fb-http-engine: Liger`, `x-ig-connection-type: WIFI`, `x-fb-client-ip: True` и `x-fb-server-cluster: True`. Видео и обложка передаются как байты с проверенным `X-Entity-Length` и `Content-Length`; заголовок `Expect` не отправляется ни с каким значением.
+- **Проверена сериализация `X-Instagram-Rupload-Params`.** Числовые значения, `is_clips_video`, `xsharing_user_ids` и `retry_context` передаются в ожидаемых строковых формах.
+- **Диагностика 403 стала предметнее:** выводит параметры rupload, размер тела и только маскированное наличие `WWW-Claim`. При успешном `current_user` подсказка учитывает меняющийся IP rotating proxy и возможную блокировку ASN/datacenter proxy.
+- **Проверено:** 19 тестов нативного Reels pipeline, 66 тестов автономного release audit и компиляция Python-модулей.
+
+### Установка
+- **`KRAKEN-Setup-2.1.17.exe`** — установить поверх текущей версии; данные и сессии сохраняются.
+- **`KRAKEN-2.1.17-win64.zip`** — portable-архив.
+- Установленная версия **2.1.16** увидит обновление через «Настройки → Обновление» после проверки новой версии.
+
 ## v2.1.16 — rupload без пустого Expect и со свежим WWW-Claim
 
 - **Убран пустой `Expect`.** Нативные POST на `/rupload_igvideo/` и `/rupload_igphoto/` больше не добавляют `Expect: ""`; `NativeIosClient` также отбрасывает пустое значение на последней границе перед `curl_cffi`, чтобы не отправлять `expect: ` по HTTP/2.

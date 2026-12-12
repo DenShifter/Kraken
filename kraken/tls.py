@@ -2348,6 +2348,14 @@ class NativeIosClient:
         endpoint_path = urlparse(url).path.lower()
         is_rupload_post = (method == "POST" and endpoint_path.startswith(
             ("/rupload_igvideo/", "/rupload_igphoto/")))
+        rupload_body = kwargs.get("data")
+        if rupload_body is None:
+            rupload_body = kwargs.get("content")
+        rupload_body_size = (
+            len(rupload_body)
+            if is_rupload_post and isinstance(
+                rupload_body, (bytes, bytearray, memoryview))
+            else None)
         for key in tuple(headers):
             if str(key).strip().lower() in _FORBIDDEN_HEADER_NAMES:
                 headers.pop(key, None)
@@ -2366,14 +2374,15 @@ class NativeIosClient:
             else:
                 headers.pop(key, None)
         if is_rupload_post:
-            # Native binary rupload contract. Do not synthesize an empty
-            # Expect header: curl_cffi can put `expect: ` on the HTTP/2 wire,
-            # which some servers/proxies reject with 417.
+            # Native binary rupload contract. Never send Expect (including
+            # `100-continue` or an empty value): curl_cffi/proxies can reject
+            # it on this endpoint, and rupload does not need an expect handshake.
             for key in tuple(headers):
-                if (str(key).strip().lower() == "expect"
-                        and not str(headers.get(key) or "").strip()):
+                if str(key).strip().lower() == "expect":
                     headers.pop(key, None)
             headers["content-type"] = "application/octet-stream"
+            headers["x-fb-http-engine"] = "Liger"
+            headers["x-ig-connection-type"] = "WIFI"
             headers["x-fb-client-ip"] = "True"
             headers["x-fb-server-cluster"] = "True"
         # Авторизация — ГАРАНТИРОВАНА на каждом запросе (и GET, и POST:
@@ -2473,7 +2482,8 @@ class NativeIosClient:
                                    raw_body[:200], response.http_version)
             log.error("Native API HTTP %s %s %s · raw Instagram response=%s",
                       status, method, endpoint, raw_body)
-            self._diag_line(method, endpoint, headers, response)
+            self._diag_line(method, endpoint, headers, response,
+                            body_size=rupload_body_size)
             if redirect_error:
                 raise NativeHttpError(response, redirect_error)
             if html_error:
@@ -2489,7 +2499,8 @@ class NativeIosClient:
                 raw_body = str(response.text or "")
                 log.error("Native API HTTP %s %s %s · raw Instagram response=%s",
                           status, method, endpoint, raw_body)
-                self._diag_line(method, endpoint, headers, response)
+                self._diag_line(method, endpoint, headers, response,
+                                body_size=rupload_body_size)
             raise NativeHttpError(response, redirect_error)
 
         if html_error:
@@ -2498,7 +2509,8 @@ class NativeIosClient:
                 raw_body = str(response.text or "")
                 log.error("Native API HTTP %s %s %s · raw Instagram response=%s",
                           status, method, endpoint, raw_body)
-                self._diag_line(method, endpoint, headers, response)
+                self._diag_line(method, endpoint, headers, response,
+                                body_size=rupload_body_size)
             raise NativeHttpError(response, html_error)
 
         # Preserve request-local auth context without changing the historical
@@ -2525,7 +2537,8 @@ class NativeIosClient:
             raise NativeHttpError(response)
         return response
 
-    def _diag_line(self, method: str, path: str, headers, response) -> str:
+    def _diag_line(self, method: str, path: str, headers, response,
+                   *, body_size: int | None = None) -> str:
         """
         Одна строка диагностики неудачного запроса.
 
@@ -2552,11 +2565,16 @@ class NativeIosClient:
                    self.headers.get("Authorization") or "")
         # Исходящие заголовки — отдельной строкой и в лог, и в диагностике:
         # именно их не было видно, когда GET проходил, а POST получал
-        # login_required. Секреты (Bearer, Cookie, claim) — только bool.
+        # login_required. Bearer/cookie не раскрываем, WWW-Claim маскируем.
         is_rupload = "rupload_" in str(path).lower()
         cookie_sessionid = False
         rur_value = ""
-        claim_present = bool(headers.get("X-IG-WWW-Claim"))
+        claim_value = str(headers.get("X-IG-WWW-Claim") or "").strip()
+        claim_present = bool(claim_value)
+        claim_masked = (f"present(masked,len={len(claim_value)})"
+                        if claim_value else "absent")
+        rupload_params = str(
+            headers.get("X-Instagram-Rupload-Params") or "").strip()
         try:
             from . import http_log as _http_log
             cookie_sessionid = _http_log.has_cookie(
@@ -2584,7 +2602,10 @@ class NativeIosClient:
         diagnostic_context = ({
             "has_cookie_sessionid": cookie_sessionid,
             "has_www_claim": claim_present,
+            "www_claim_masked": claim_masked,
             "ig-u-rur": rur_value,
+            "rupload_body_bytes": body_size,
+            "rupload_params": rupload_params,
             **rupload_presence,
         } if is_rupload else None)
         rupload_presence_line = (
@@ -2593,6 +2614,11 @@ class NativeIosClient:
                 f"{name}={rupload_presence[flag]}"
                 for flag, name in rupload_field_names.items())
             + "]"
+        ) if is_rupload else ""
+        rupload_debug_line = (
+            f"rupload_body_bytes={body_size if body_size is not None else 'unknown'} · "
+            f"x-instagram-rupload-params={rupload_params or '—'} · "
+            f"x-ig-www-claim={claim_masked}"
         ) if is_rupload else ""
         try:
             from . import http_log
@@ -2605,6 +2631,7 @@ class NativeIosClient:
             f"HTTP {response.status_code} {method} {path} · "
             + (outgoing + " · " if outgoing else "")
             + (rupload_presence_line + " · " if rupload_presence_line else "")
+            + (rupload_debug_line + " · " if rupload_debug_line else "")
             + f"Accept-Language={headers.get('Accept-Language', '—')} · "
             f"X-IG-App-Locale={headers.get('X-IG-App-Locale', '—')} · "
             f"X-IG-Device-Locale={headers.get('X-IG-Device-Locale', '—')} · "
@@ -2782,8 +2809,13 @@ class NativeIosClient:
         account = getattr(self, "account", {}) or {}
         state_fallbacks = {
             "Authorization": ("authorization",),
+            "User-Agent": ("user_agent",),
+            "X-IG-App-ID": ("app_id",),
+            "X-IG-Device-ID": ("device_id", "guid", "uuid"),
+            "X-IG-Family-Device-ID": ("family_device_id", "family_device"),
             "X-IG-WWW-Claim": ("www_claim", "ig_www_claim",
                                 "x-ig-www-claim"),
+            "X-MID": ("mid", "x-mid"),
             "ig-u-ds-user-id": ("ig-u-ds-user-id", "ds_user_id",
                                  "user_id"),
             "ig-u-rur": ("ig-u-rur", "rur"),
@@ -2792,6 +2824,14 @@ class NativeIosClient:
             "ig-u-ig-direct-region-hint": ("ig-u-ig-direct-region-hint",
                                             "direct_region_hint"),
         }
+        uuid_fallbacks = {
+            "X-IG-Device-ID": ("device_id", "guid", "uuid"),
+            "X-IG-Family-Device-ID": ("family_device_id", "family_device"),
+        }
+        uuids = (getattr(self, "uuids", None)
+                 or state.get("uuids") or state.get("device_settings") or {})
+        if not isinstance(uuids, dict):
+            uuids = {}
         for src, dest in (("Authorization", "Authorization"),
                           ("User-Agent", "User-Agent"),
                           ("Accept-Language", "Accept-Language"),
@@ -2804,6 +2844,8 @@ class NativeIosClient:
                           ("X-IG-Timezone-Offset", "X-IG-Timezone-Offset"),
                           ("X-FB-Client-IP", "X-FB-Client-IP"),
                           ("X-FB-Server-Cluster", "X-FB-Server-Cluster"),
+                          ("X-FB-HTTP-Engine", "X-FB-HTTP-Engine"),
+                          ("X-IG-Connection-Type", "X-IG-Connection-Type"),
                           ("X-IG-WWW-Claim", "X-IG-WWW-Claim"),
                           ("X-Bloks-Version-Id", "X-Bloks-Version-Id"),
                           ("X-MID", "X-MID"),
@@ -2819,6 +2861,11 @@ class NativeIosClient:
                     value = str(state.get(state_key) or "").strip()
                     if value:
                         break
+            if not value:
+                for uuid_key in uuid_fallbacks.get(src, ()):
+                    value = str(uuids.get(uuid_key) or "").strip()
+                    if value:
+                        break
             if src == "Authorization" and not value:
                 value = str(account.get("ios_token") or "").strip()
             if value:
@@ -2832,6 +2879,8 @@ class NativeIosClient:
         # Intentionally omit Expect entirely: an empty value becomes an
         # invalid `expect: ` header on some HTTP/2 curl_cffi paths.
         headers["Content-Type"] = "application/octet-stream"
+        headers["X-FB-HTTP-Engine"] = "Liger"
+        headers["X-IG-Connection-Type"] = "WIFI"
         headers["X-FB-Client-IP"] = "True"
         headers["X-FB-Server-Cluster"] = "True"
         return headers
@@ -2921,11 +2970,50 @@ class NativeIosClient:
 
     def _rupload_post_with_resume(self, url: str, media_bytes: bytes,
                                   headers: dict, *, segmented: bool = False):
-        """POST the full entity immediately; GET only after transport break."""
+        """POST a validated bytes entity; GET only after transport break."""
+        if isinstance(media_bytes, bytes):
+            body = media_bytes
+        elif isinstance(media_bytes, (bytearray, memoryview)):
+            body = bytes(media_bytes)
+        else:
+            raise TypeError("rupload body must be bytes-like, not a stream")
+
+        request_headers = dict(headers or {})
+
+        def header_value(name):
+            return next((value for key, value in request_headers.items()
+                         if str(key).strip().lower() == name.lower()), None)
+
+        raw_entity_length = header_value("X-Entity-Length")
+        try:
+            entity_length = int(str(raw_entity_length).strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError("rupload requires a valid X-Entity-Length") from exc
+        body_size = len(body)
+        if entity_length != body_size:
+            raise ValueError(
+                f"rupload body length {body_size} does not match "
+                f"X-Entity-Length {entity_length}")
+
+        raw_content_length = header_value("Content-Length")
+        if raw_content_length is not None:
+            try:
+                content_length = int(str(raw_content_length).strip())
+            except (TypeError, ValueError) as exc:
+                raise ValueError("rupload Content-Length must be an integer") from exc
+            if content_length != body_size:
+                raise ValueError(
+                    f"rupload body length {body_size} does not match "
+                    f"Content-Length {content_length}")
+        for key in tuple(request_headers):
+            if str(key).strip().lower() == "content-length":
+                request_headers.pop(key, None)
+        request_headers["Content-Length"] = str(body_size)
+
         upload_error = None
         try:
-            response = self.request("POST", url, data=media_bytes,
-                                    headers=dict(headers))
+            response = self.request("POST", url, data=body,
+                                    headers=request_headers)
             return self._rupload_response_json(response, url)
         except Exception as exc:  # noqa: BLE001
             if not self._is_upload_network_interruption(exc):
@@ -2934,7 +3022,7 @@ class NativeIosClient:
 
         # No preflight on a new upload. This GET is solely a resume probe after
         # a failed POST, so the server can tell us how many bytes it committed.
-        probe_headers = dict(headers)
+        probe_headers = dict(request_headers)
         probe_headers.pop("Content-Type", None)
         probe_headers.pop("Content-Length", None)
         probe_headers["Offset"] = "0"
@@ -2942,10 +3030,10 @@ class NativeIosClient:
             probe = self.request("GET", url, headers=probe_headers)
         except Exception:  # noqa: BLE001
             raise upload_error
-        offset = self._rupload_resume_offset(probe, len(media_bytes))
+        offset = self._rupload_resume_offset(probe, len(body))
         if offset is None:
             raise upload_error
-        if offset == len(media_bytes):
+        if offset == len(body):
             # The original response may have been lost after the final byte.
             # Accept a completed GET payload only when it explicitly confirms
             # success; otherwise preserve the original transport exception.
@@ -2958,9 +3046,9 @@ class NativeIosClient:
                 pass
             raise upload_error
 
-        resume_headers = dict(headers)
+        resume_headers = dict(request_headers)
         resume_headers["Offset"] = str(offset)
-        resume_headers["Content-Length"] = str(len(media_bytes) - offset)
+        resume_headers["Content-Length"] = str(len(body) - offset)
         if segmented:
             resume_headers["Segment-Start-Offset"] = str(offset)
             if offset > 0:
@@ -2968,7 +3056,7 @@ class NativeIosClient:
             else:
                 resume_headers.pop("Segment-Type", None)
         response = self.request("POST", url,
-                                data=media_bytes[offset:],
+                                data=body[offset:],
                                 headers=resume_headers)
         return self._rupload_response_json(response, url)
 
