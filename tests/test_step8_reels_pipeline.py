@@ -160,6 +160,11 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(header(video, "Segment-Start-Offset"), "0")
         self.assertEqual(header(video, "Segment-Type"), "")
         self.assertTrue(header(video, "Authorization").startswith("Bearer IGT:2:"))
+        for upload_call in (video, cover):
+            self.assertFalse(any(
+                str(name).strip().lower() == "expect"
+                for name in upload_call["kwargs"]["headers"]),
+                "rupload must not send an empty Expect header")
 
         video_params = json.loads(header(video, "X-Instagram-Rupload-Params"))
         self.assertEqual(video_params["media_type"], "2")
@@ -202,7 +207,7 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(outgoing["ig-u-rur"], "RVA,NEW")
         self.assertTrue(all(str(key) == str(key).lower() for key in outgoing))
 
-    def test_rupload_video_sends_empty_expect_and_native_binary_headers(self):
+    def test_rupload_video_omits_empty_expect_and_keeps_native_binary_headers(self):
         client = make_client()
         client.headers.update({
             "ig-u-ds-user-id": "123456",
@@ -211,14 +216,16 @@ class Step8ReelsPipelineTests(unittest.TestCase):
             "ig-u-shbts": "SHBTS-1",
             "ig-u-ig-direct-region-hint": "RVA",
             "X-IG-WWW-Claim": "hmac.offline-claim",
+            # Caller-provided empty Expect values must be removed at the
+            # wire boundary.
+            "Expect": "",
         })
         client.upload_video(
             "VIDEO-ENTITY", b"video", "VIDEO-1", "waterfall",
             {"width": 1080, "height": 1920, "duration_ms": 4000})
         outgoing = client.private.calls[0]["kwargs"]["headers"]
 
-        self.assertIn("expect", outgoing)
-        self.assertEqual(outgoing["expect"], "")
+        self.assertFalse(any(str(key).lower() == "expect" for key in outgoing))
         self.assertEqual(outgoing["content-type"], "application/octet-stream")
         self.assertEqual(outgoing["x-fb-client-ip"], "True")
         self.assertEqual(outgoing["x-fb-server-cluster"], "True")
@@ -234,6 +241,36 @@ class Step8ReelsPipelineTests(unittest.TestCase):
             self.assertEqual(outgoing[name], value)
         self.assertTrue(all(str(key) == str(key).lower() for key in outgoing))
 
+    def test_current_user_www_claim_is_forwarded_to_video_and_photo_rupload(self):
+        fresh_claim = "hmac.current-user-claim"
+
+        def responder(method, url, kwargs):
+            if method == "GET" and "/api/v1/accounts/current_user/" in url:
+                return FakeResponse(
+                    {"user": {"pk": "123456", "username": "offline"}},
+                    headers={"x-ig-set-www-claim": fresh_claim})
+            return FakeResponse()
+
+        client = make_client(responder)
+        client.request("GET", "/api/v1/accounts/current_user/")
+        self.assertEqual(client.headers.get("X-IG-WWW-Claim"), fresh_claim)
+        self.assertEqual(client.state.get("www_claim"), fresh_claim)
+
+        # The upload wrappers reapply the canonical response state immediately
+        # before both requests, even if another client operation cleared a copy.
+        client.headers.pop("X-IG-WWW-Claim", None)
+        client.private.headers.pop("X-IG-WWW-Claim", None)
+        meta = {"width": 720, "height": 1280, "duration_ms": 4000}
+        ios_upload.upload_video_native(
+            client, "CLAIM-1", b"video", meta, waterfall_id="wf")
+        ios_upload.upload_cover(client, "CLAIM-1", b"photo", meta)
+
+        video, photo = client.private.calls[1:]
+        self.assertIn("/rupload_igvideo/", video["url"])
+        self.assertIn("/rupload_igphoto/", photo["url"])
+        self.assertEqual(header(video, "x-ig-www-claim"), fresh_claim)
+        self.assertEqual(header(photo, "x-ig-www-claim"), fresh_claim)
+
     def test_standalone_photo_keeps_photo_rupload_schema(self):
         client = make_client()
         client.upload_photo("PHOTO-ENTITY", b"jpeg", "PHOTO-1")
@@ -244,6 +281,8 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertNotIn("retry_context", params)
         self.assertNotIn("upload_media_width", params)
         self.assertEqual(call["kwargs"]["data"], b"jpeg")
+        self.assertFalse(any(str(key).lower() == "expect"
+                             for key in call["kwargs"]["headers"]))
 
     def test_cover_rupload_is_skipped_when_toggle_is_off(self):
         client = make_client()
@@ -305,9 +344,10 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         context = diag_calls[-1].kwargs["context"]
         self.assertFalse(context["has_cookie_sessionid"])
         for flag in ("has_rupload_offset", "has_rupload_entity_length",
-                     "has_rupload_entity_name", "has_rupload_entity_type",
-                     "has_rupload_expect"):
+                     "has_rupload_entity_name", "has_rupload_entity_type"):
             self.assertTrue(context[flag], f"missing detailed diagnostic: {flag}")
+        self.assertFalse(context["has_rupload_expect"],
+                         "no Expect header should be present on rupload")
         joined_logs = "\n".join(captured.output)
         self.assertIn("HTTP 412", joined_logs)
         self.assertIn("rupload_igvideo/fb_uploader_412", joined_logs)

@@ -2281,6 +2281,11 @@ class NativeIosClient:
             self.headers[key] = value
             if key.lower() != "authorization":
                 self.state[key.lower()] = value
+            if key.lower() == "x-ig-www-claim":
+                # Preserve the canonical session key as soon as any response
+                # issues a fresh claim; the upload layer can then rebuild the
+                # header even when the response arrived through request().
+                self.state["www_claim"] = value
         all_headers = dict(response.headers or {})
         for key, value in all_headers.items():
             if str(key).lower().startswith(("ig-set-", "x-ig-set-")):
@@ -2361,10 +2366,13 @@ class NativeIosClient:
             else:
                 headers.pop(key, None)
         if is_rupload_post:
-            # Native binary rupload contract. In particular, keep the empty
-            # Expect value: the generic blank-header cleanup below must not
-            # turn it back into libcurl's implicit `100-continue` behavior.
-            headers["expect"] = ""
+            # Native binary rupload contract. Do not synthesize an empty
+            # Expect header: curl_cffi can put `expect: ` on the HTTP/2 wire,
+            # which some servers/proxies reject with 417.
+            for key in tuple(headers):
+                if (str(key).strip().lower() == "expect"
+                        and not str(headers.get(key) or "").strip()):
+                    headers.pop(key, None)
             headers["content-type"] = "application/octet-stream"
             headers["x-fb-client-ip"] = "True"
             headers["x-fb-server-cluster"] = "True"
@@ -2409,10 +2417,10 @@ class NativeIosClient:
                 headers.pop(key, None)
             headers["Authorization"] = auth
         # Пустые значения не отправляем: пустой `x-ig-device-id=` — это
-        # «новое устройство», а не «нет заголовка».
+        # «новое устройство», а не «нет заголовка». В частности, пустой
+        # Expect запрещён: curl_cffi иначе отправит `expect: ` по HTTP/2.
         for key in [k for k, v in headers.items()
-                    if (v is None or not str(v).strip())
-                    and not (is_rupload_post and str(k).lower() == "expect")]:
+                    if v is None or not str(v).strip()]:
             headers.pop(key, None)
         # Cookie policy is bound to the URL and the effective Authorization
         # after caller overrides/fallbacks have been resolved, not to stale
@@ -2821,7 +2829,8 @@ class NativeIosClient:
         headers.update(extra or {})
         # These are protocol values, not caller-tunable hints. request() also
         # enforces them at the final wire boundary for every rupload POST.
-        headers["Expect"] = ""
+        # Intentionally omit Expect entirely: an empty value becomes an
+        # invalid `expect: ` header on some HTTP/2 curl_cffi paths.
         headers["Content-Type"] = "application/octet-stream"
         headers["X-FB-Client-IP"] = "True"
         headers["X-FB-Server-Cluster"] = "True"

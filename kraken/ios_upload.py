@@ -1251,6 +1251,8 @@ def assert_payload(payload: dict, token: str = "") -> dict:
 # Цепочка публикации делает два бинарных POST (видео, затем обложка) и
 # POST configure. GET к rupload разрешён только как resume fallback после
 # сетевого обрыва; новую загрузку начинаем сразу с полного тела и Offset=0.
+# Пустой Expect не является частью нативного протокола и не должен попадать
+# в headers этих POST; NativeIosClient удаляет его на последней границе.
 
 
 def _flag_is_on(value) -> bool:
@@ -1273,9 +1275,39 @@ def _tag_rupload_failure(exc: Exception, endpoint: str) -> None:
         pass
 
 
+def _apply_live_www_claim(cl) -> None:
+    """Use the newest current_user claim on both binary rupload requests.
+
+    NativeIosClient captures ``x-ig-set-www-claim`` into session state. Copy
+    that canonical value back to the request/session header maps immediately
+    before video and photo uploads so neither request can reuse a stale claim.
+    """
+    state = getattr(cl, "state", None)
+    if not isinstance(state, dict):
+        return
+    claim = next((str(state.get(key) or "").strip()
+                  for key in ("www_claim", "ig_www_claim",
+                              "x-ig-www-claim", "X-IG-WWW-Claim")
+                  if str(state.get(key) or "").strip()), "")
+    if not claim:
+        return
+    for owner in (cl, getattr(cl, "private", None)):
+        headers = getattr(owner, "headers", None)
+        if headers is None:
+            continue
+        try:
+            for key in tuple(headers):
+                if str(key).strip().lower() == "x-ig-www-claim":
+                    headers.pop(key, None)
+            headers["X-IG-WWW-Claim"] = claim
+        except Exception as exc:  # noqa: BLE001
+            log.debug("iOS rupload: не удалось обновить www-claim: %s", exc)
+
+
 def upload_cover(cl, upload_id: str, image_bytes: bytes,
                  video_meta: dict | None = None) -> dict:
     """Шаг 2 — обложка Reels: бинарный POST `/rupload_igphoto/{entity}`."""
+    _apply_live_www_claim(cl)
     name = cover_entity_name(upload_id)
     # Passing even an empty metadata dict marks this as a Reel cover (rather
     # than a standalone photo upload) for the native rupload parameter schema.
@@ -1297,6 +1329,7 @@ def upload_video_native(cl, upload_id: str, video_bytes: bytes,
     The body is the full raw MP4 byte stream; resume GET is only a fallback
     after a transport interruption.
     """
+    _apply_live_www_claim(cl)
     entity = f"fb_uploader_{upload_id}"
     wf = str(waterfall_id or "").strip()
     if not wf:
