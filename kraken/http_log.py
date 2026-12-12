@@ -15,9 +15,10 @@
 
 Ограничения, которые здесь держатся жёстко:
 
-  • секреты не логируются вообще — Authorization, Cookie, Set-Cookie,
-    X-IG-WWW-Claim, ig-set-authorization, signed_body и всё, что похоже
-    на токен, в строку не попадает (белый список заголовков, а не чёрный);
+  • секретные значения не логируются — Authorization, Cookie, Set-Cookie,
+    WWW-Claim (только masked/present и длина), ig-set-authorization,
+    signed_body и всё, что похоже на токен, в строку не попадает (белый
+    список заголовков, а не чёрный);
   • тело запроса не логируется (там подписи и куки), только тело ОТВЕТА
     при ошибке и только первые 500 символов;
   • прокси-DSN очищается от логина/пароля;
@@ -53,6 +54,11 @@ _ALLOWED_HEADERS = (
     "ig-u-ig-direct-region-hint",
     "user-agent",
     "content-type",
+    "content-length",
+    "x-fb-http-engine",
+    "x-ig-connection-type",
+    "x-fb-client-ip",
+    "x-fb-server-cluster",
     "accept",
     "accept-language",
     "accept-encoding",
@@ -262,7 +268,7 @@ def request_line(method: str, url: str, headers=None,
     `X-Mid` и `Accept-Language`.
 
     Секреты не печатаются: Bearer и Cookie только признаками наличия,
-    WWW-Claim выводится как bool, сам токен/claim не попадает в лог.
+    WWW-Claim — только masked/present с длиной, без значения claim.
     """
     method = str(method or "").upper()
     path = str(url or "").split("?")[0]
@@ -289,9 +295,11 @@ def request_line(method: str, url: str, headers=None,
                 cookie_names.add(name.strip().lower())
         has_sessionid = ("sessionid" in cookie_names
                          or has_cookie(cookie_jar, url, "sessionid"))
-        has_claim = bool(_header_value(headers, "X-IG-WWW-Claim"))
+        claim = _header_value(headers, "X-IG-WWW-Claim")
         out.append(f"has_cookie_sessionid={has_sessionid}")
-        out.append(f"has_www_claim={has_claim}")
+        out.append(f"has_www_claim={bool(claim)}")
+        out.append("x-ig-www-claim=" + (
+            f"present(masked,len={len(claim)})" if claim else "absent"))
         out.append("ig-u-rur=" + (_header_value(headers, "ig-u-rur") or "—"))
     out.append("X-Mid=" + (_header_value(headers, "X-Mid")
                            or _header_value(headers, "X-MID") or "—"))
@@ -364,6 +372,13 @@ def record(method: str, url: str, proxy: str = "", status: int = 0,
             if len(rur) > _MAX_HEADER:
                 rur = rur[:_MAX_HEADER] + "…"
             line += f" · ig-u-rur={rur}"
+        if context.get("rupload_body_bytes") is not None:
+            line += f" · rupload_body_bytes={int(context['rupload_body_bytes'])}"
+        params = " ".join(str(context.get("rupload_params") or "").split())
+        if params:
+            line += f" · x-instagram-rupload-params={params}"
+        if context.get("www_claim_masked"):
+            line += f" · x-ig-www-claim={context['www_claim_masked']}"
     head = _headers_line(headers)
     if head:
         line += " · " + head

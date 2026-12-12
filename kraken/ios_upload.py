@@ -1304,9 +1304,19 @@ def _apply_live_www_claim(cl) -> None:
             log.debug("iOS rupload: не удалось обновить www-claim: %s", exc)
 
 
+def _rupload_bytes(payload, label: str) -> bytes:
+    """Materialize a bytes-like media body; never pass a stream to curl_cffi."""
+    if isinstance(payload, bytes):
+        return payload
+    if isinstance(payload, (bytearray, memoryview)):
+        return bytes(payload)
+    raise TypeError(f"{label} rupload payload must be bytes-like")
+
+
 def upload_cover(cl, upload_id: str, image_bytes: bytes,
                  video_meta: dict | None = None) -> dict:
     """Шаг 2 — обложка Reels: бинарный POST `/rupload_igphoto/{entity}`."""
+    image_bytes = _rupload_bytes(image_bytes, "photo")
     _apply_live_www_claim(cl)
     name = cover_entity_name(upload_id)
     # Passing even an empty metadata dict marks this as a Reel cover (rather
@@ -1329,6 +1339,7 @@ def upload_video_native(cl, upload_id: str, video_bytes: bytes,
     The body is the full raw MP4 byte stream; resume GET is only a fallback
     after a transport interruption.
     """
+    video_bytes = _rupload_bytes(video_bytes, "video")
     _apply_live_www_claim(cl)
     entity = f"fb_uploader_{upload_id}"
     wf = str(waterfall_id or "").strip()
