@@ -553,6 +553,11 @@ def split_platform_session(parsed: dict, platform: str) -> dict:
     # подставлялась шаблоном iPhone17,2.
     dump = ios_session.decode_dump(raw)
     token = dump.get("token") or ios_session.extract_token(raw)
+    if token:
+        token = ios_session.enrich_token_sessionid(
+            token, parsed.get("sessionid"), parsed.get("jar"),
+            parsed.get("cookies"), parsed, dump.get("session"),
+            dump.get("cookies"))
     out["ios_token"] = token
     if token:
         # веб-куки не сохраняются вообще — ни одной
@@ -564,6 +569,10 @@ def split_platform_session(parsed: dict, platform: str) -> dict:
 
         dec = ios_session.decode_token(token)
         sess = ios_session.session_from_dump(dump) or {}
+        if dec.get("sessionid") and not sess.get("sessionid"):
+            sess["sessionid"] = str(dec["sessionid"])
+        if token:
+            sess["authorization"] = token
         if not out.get("ds_user_id"):
             out["ds_user_id"] = str(dec.get("ds_user_id")
                                     or sess.get("ds_user_id") or "")

@@ -1381,6 +1381,23 @@ class NativeIosClient:
                  strict_fingerprint: bool = False):
         self.session_file = Path(session_file)
         self.account = dict(account or {})
+        self._authorization_needs_persist = False
+        # An iOS row can keep its sessionid in cookies/metadata while the IGT
+        # payload contains only ds_user_id. Normalize before headers/state are
+        # hydrated so Authorization always carries the complete native token.
+        try:
+            from . import ios_session as _ios_session
+            account_dump = _ios_session.dump_from_account(self.account)
+            raw_token = (_ios_session.extract_token(
+                self.account.get("ios_token") or "")
+                or _ios_session.extract_token(account_dump.get("token") or ""))
+            normalized = _ios_session.enrich_token_sessionid(
+                raw_token, account_dump, self.account)
+            if normalized and normalized != str(self.account.get("ios_token") or ""):
+                self.account["ios_token"] = normalized
+                self._authorization_needs_persist = True
+        except Exception:  # noqa: BLE001
+            pass
         # Explicit «session» selection must never be completed from a different
         # fallback handset/app profile. Non-session/emulation callers retain
         # the established default profile behavior.
@@ -1392,6 +1409,26 @@ class NativeIosClient:
         # если он про ТОТ ЖЕ ds_user_id; иначе устаревшие ig-u-*/claim
         # сбрасываются, чтобы не подставить чужую сессию.
         self._hydrate_from_account()
+        self.state["www_claim"] = str(self.state.get("www_claim") or "0").strip() or "0"
+        try:
+            from . import ios_session as _ios_session
+            raw_auth = (self.state.get("authorization")
+                       or self.state.get("authorization_data")
+                       or self.account.get("ios_token") or "")
+            if isinstance(raw_auth, dict):
+                raw_auth = (raw_auth.get("authorization")
+                            or raw_auth.get("Authorization") or "")
+            auth_token = _ios_session.extract_token(str(raw_auth or ""))
+            if auth_token:
+                normalized = _ios_session.enrich_token_sessionid(
+                    auth_token, raw_auth, self.state, self.account)
+                if normalized:
+                    self.state["authorization"] = normalized
+                    if normalized != str(self.account.get("ios_token") or ""):
+                        self.account["ios_token"] = normalized
+                        self._authorization_needs_persist = True
+        except Exception:  # noqa: BLE001
+            pass
         device = dict(self.state.get("device_settings") or {})
         cached_uuids = dict(self.state.get("uuids") or {})
         self.uuids = dict(device)
@@ -1433,6 +1470,10 @@ class NativeIosClient:
             self.state["cookies"] = dict(safe_cookies)
         except Exception as exc:  # noqa: BLE001
             log.debug("native cookies из дампа не загружены: %s", exc)
+        if self._authorization_needs_persist:
+            self._authorization_needs_persist = False
+            self._on_state_update({
+                "Authorization": str(self.account.get("ios_token") or "")})
 
     def _hydrate_from_account(self) -> None:
         """
@@ -1530,8 +1571,17 @@ class NativeIosClient:
             if not value:
                 continue
             if same_account:
-                if not self.state.get(key):
+                current = self.state.get(key)
+                if not current:
                     self.state[key] = value
+                elif key == "www_claim":
+                    current_claim = str(current).strip()
+                    account_claim = str(value).strip()
+                    # `0` is only the wire fallback, not a claim issued by
+                    # Instagram. Let an account dump replace that placeholder.
+                    if (current_claim == "0" and account_claim
+                            and account_claim != "0"):
+                        self.state[key] = value
             else:
                 self.state[key] = value
         if dump_ds and not same_account:
@@ -1911,7 +1961,7 @@ class NativeIosClient:
             # ответ `ig-set-*` на current_user (см. _capture_state_headers).
             # Именно пустой `www_claim` в дампе ронял следующий POST.
             "X-IG-WWW-Claim": (s.get("www_claim") or s.get("ig_www_claim")
-                                or s.get("x-ig-www-claim") or ""),
+                                or s.get("x-ig-www-claim") or "0"),
             "X-MID": s.get("mid") or s.get("x-mid") or "",
             "X-Bloks-Is-Layout-RTL": "false", "X-Bloks-Is-Panorama-Enabled": "true",
             "X-FB-Client-IP": "True", "X-FB-Server-Cluster": "True",
@@ -2238,15 +2288,47 @@ class NativeIosClient:
         if authorization is not None:
             auth = str(authorization or "").strip()
         else:
-            auth = (str(self.headers.get("Authorization") or "").strip()
-                    or str(self.state.get("authorization") or "").strip()
-                    or str(self.account.get("ios_token") or "").strip())
+            headers = getattr(self, "headers", {}) or {}
+            state = getattr(self, "state", {}) or {}
+            account = getattr(self, "account", {}) or {}
+            auth = (str(headers.get("Authorization") or "").strip()
+                    or str(state.get("authorization") or "").strip()
+                    or str(account.get("ios_token") or "").strip())
         if auth.lower().startswith("bearer "):
             auth = auth.split(None, 1)[1].strip() if " " in auth else ""
         return auth.upper().startswith("IGT:2:")
 
+    def _has_sessionid_in_token_or_sources(self, authorization=None) -> bool:
+        """Whether native Authorization or its persisted sources contain a SID."""
+        try:
+            from . import ios_session as _ios_session
+            auth = str(authorization or "").strip()
+            if not auth:
+                auth = (str(getattr(self, "headers", {}).get("Authorization") or "").strip()
+                        or str(getattr(self, "state", {}).get("authorization") or "").strip()
+                        or str(getattr(self, "account", {}).get("ios_token") or "").strip())
+            token = _ios_session.extract_token(auth)
+            payload = _ios_session.decode_token(token)
+            if not payload:
+                return False
+            if str(payload.get("sessionid") or "").strip():
+                return True
+            return bool(_ios_session.sessionid_from_sources(
+                auth, getattr(self, "state", {}) or {},
+                getattr(self, "account", {}) or {}))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _native_cookie_allowlist(self, authorization=None):
+        """Retain sessionid only while the IGT token and its sources lack one."""
+        allowed = set(self._NATIVE_COOKIE_ALLOWLIST)
+        if (self._has_active_igt2_authorization(authorization)
+                and not self._has_sessionid_in_token_or_sources(authorization)):
+            allowed.add("sessionid")
+        return frozenset(allowed)
+
     def _prune_native_cookies(self, url: str = "", authorization=None):
-        """Remove browser/session cookies before an authenticated i.instagram request."""
+        """Prune web cookies, preserving sessionid when the IGT payload lacks it."""
         host = urlparse(str(url or self.BASE_URL)).hostname or ""
         if host.lower().rstrip(".") != "i.instagram.com":
             return
@@ -2257,7 +2339,8 @@ class NativeIosClient:
             return
         try:
             from . import ios_session as _ios_session
-            _ios_session.prune_cookie_jar(jar, self._NATIVE_COOKIE_ALLOWLIST)
+            _ios_session.prune_cookie_jar(
+                jar, self._native_cookie_allowlist(authorization))
         except Exception as exc:  # noqa: BLE001
             log.debug("native cookie jar pruning failed: %s", exc)
 
@@ -2286,6 +2369,16 @@ class NativeIosClient:
                 # issues a fresh claim; the upload layer can then rebuild the
                 # header even when the response arrived through request().
                 self.state["www_claim"] = value
+        # IosSession persists these through its response callback. Use the
+        # NativeIosClient hook only for alternate transports that lack one,
+        # avoiding a duplicate SQLite write on the normal path.
+        if changes and not callable(getattr(self.private, "_on_state_update", None)):
+            callback = getattr(self, "_on_state_update", None)
+            if callable(callback):
+                try:
+                    callback(dict(changes))
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("native response state was not persisted: %s", exc)
         all_headers = dict(response.headers or {})
         for key, value in all_headers.items():
             if str(key).lower().startswith(("ig-set-", "x-ig-set-")):
@@ -2359,20 +2452,6 @@ class NativeIosClient:
         for key in tuple(headers):
             if str(key).strip().lower() in _FORBIDDEN_HEADER_NAMES:
                 headers.pop(key, None)
-        # Caller-supplied Cookie headers follow the same strict allowlist as
-        # the jar; in particular, never leak sessionid alongside IGT:2.
-        for key in list(headers):
-            if str(key).lower() != "cookie":
-                continue
-            safe_parts = []
-            for part in str(headers.get(key) or "").split(";"):
-                name, sep, value = part.partition("=")
-                if (sep and name.strip().lower() in self._NATIVE_COOKIE_ALLOWLIST):
-                    safe_parts.append(f"{name.strip()}={value.strip()}")
-            if safe_parts:
-                headers[key] = "; ".join(safe_parts)
-            else:
-                headers.pop(key, None)
         if is_rupload_post:
             # Native binary rupload contract. Never send Expect (including
             # `100-continue` or an empty value): curl_cffi/proxies can reject
@@ -2390,15 +2469,24 @@ class NativeIosClient:
         # media/configure_to_clips). Если её забыли собрать в заголовках,
         # берём из state/account — иначе запрос уходит «пустым» и получает
         # 403 login_required при живом current_user.
+        def auth_text(value):
+            if isinstance(value, dict):
+                value = (value.get("authorization")
+                         or value.get("Authorization") or "")
+            return str(value or "").strip()
+
+        state = getattr(self, "state", {}) or {}
+        account = getattr(self, "account", {}) or {}
         auth_candidates = (
-            str(headers.get("Authorization") or "").strip(),
-            str(self.state.get("authorization") or "").strip(),
-            str(self.account.get("ios_token") or "").strip(),
+            auth_text(headers.get("Authorization")),
+            auth_text(state.get("authorization")
+                      or state.get("authorization_data")),
+            auth_text(account.get("ios_token")),
         )
         auth = next((value for value in auth_candidates if value), "")
         if is_rupload_post:
             def is_igt2(value):
-                text = str(value or "").strip()
+                text = auth_text(value)
                 if text.lower().startswith("bearer "):
                     text = text[7:].strip()
                 return text.upper().startswith("IGT:2:")
@@ -2417,6 +2505,34 @@ class NativeIosClient:
             auth = "Bearer " + token
         elif auth and not auth.lower().startswith("bearer "):
             auth = "Bearer " + auth
+
+        # Resolve a sessionid from the account's cookie/metadata sources before
+        # applying cookie pruning. The enriched token then takes precedence;
+        # absent a token/source sessionid, the session cookie remains eligible.
+        try:
+            from . import ios_session as _ios_session
+            token = _ios_session.extract_token(auth)
+            if token:
+                enriched = _ios_session.enrich_token_sessionid(
+                    token, auth, state, account)
+                if enriched:
+                    if enriched != token:
+                        auth = enriched
+                        self.state["authorization"] = enriched
+                        self.account["ios_token"] = enriched
+                        self.headers["Authorization"] = enriched
+                        try:
+                            self.private.headers["Authorization"] = enriched
+                        except Exception:  # noqa: BLE001
+                            pass
+                        callback = getattr(self, "_on_state_update", None)
+                        if callable(callback):
+                            callback({"Authorization": enriched})
+                    else:
+                        auth = enriched
+        except Exception as exc:  # noqa: BLE001
+            log.debug("iOS token normalization before request failed: %s", exc)
+
         if auth:
             # Дубликаты в разном регистре (`authorization` vs `Authorization`)
             # убираем: libcurl унёс бы оба значения, и Instagram увидел бы
@@ -2425,6 +2541,54 @@ class NativeIosClient:
                         if str(k).lower() == "authorization"]:
                 headers.pop(key, None)
             headers["Authorization"] = auth
+
+        native_host = (urlparse(url).hostname or "").lower().rstrip(".") \
+            == "i.instagram.com"
+        if native_host:
+            def available_claim(value):
+                text = str(value or "").strip()
+                return "" if text == "0" else text
+
+            claim = available_claim(headers.get("x-ig-www-claim"))
+            if not claim:
+                claim = next((available_claim(state.get(key))
+                              for key in ("www_claim", "ig_www_claim",
+                                          "x-ig-www-claim")
+                              if available_claim(state.get(key))), "")
+            if not claim:
+                try:
+                    from . import ios_session as _ios_session
+                    claim = available_claim(
+                        _ios_session.state_headers_from_dump(
+                            account).get("www_claim"))
+                except Exception:  # noqa: BLE001
+                    claim = ""
+            claim = claim or "0"
+            headers["x-ig-www-claim"] = claim
+            self.headers["X-IG-WWW-Claim"] = claim
+            try:
+                self.private.headers["X-IG-WWW-Claim"] = claim
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Cookie headers use the same conditional policy as the jar. Keep a
+        # sessionid only if neither the token nor its account/session sources
+        # can supply one; it must not be discarded before reaching Instagram.
+        allowed_cookies = (self._native_cookie_allowlist(auth)
+                           if native_host else self._NATIVE_COOKIE_ALLOWLIST)
+        for key in list(headers):
+            if str(key).lower() != "cookie":
+                continue
+            safe_parts = []
+            for part in str(headers.get(key) or "").split(";"):
+                name, sep, value = part.partition("=")
+                if (sep and name.strip().lower() in allowed_cookies):
+                    safe_parts.append(f"{name.strip()}={value.strip()}")
+            if safe_parts:
+                headers[key] = "; ".join(safe_parts)
+            else:
+                headers.pop(key, None)
+
         # Пустые значения не отправляем: пустой `x-ig-device-id=` — это
         # «новое устройство», а не «нет заголовка». В частности, пустой
         # Expect запрещён: curl_cffi иначе отправит `expect: ` по HTTP/2.
@@ -2874,6 +3038,23 @@ class NativeIosClient:
                     value = "Bearer " + value
                 headers[dest] = value
         headers.update(extra or {})
+        claim = str(state.get("www_claim") or state.get("ig_www_claim")
+                    or state.get("x-ig-www-claim")
+                    or self.headers.get("X-IG-WWW-Claim") or "").strip()
+        if not claim:
+            try:
+                from . import ios_session as _ios_session
+                claim = str(_ios_session.state_headers_from_dump(
+                    account).get("www_claim") or "").strip()
+            except Exception:  # noqa: BLE001
+                claim = ""
+        claim = claim or str(next((value for key, value in headers.items()
+                                   if str(key).lower() == "x-ig-www-claim"
+                                   and str(value or "").strip()), "0"))
+        for key in tuple(headers):
+            if str(key).strip().lower() == "x-ig-www-claim":
+                headers.pop(key, None)
+        headers["X-IG-WWW-Claim"] = claim
         # These are protocol values, not caller-tunable hints. request() also
         # enforces them at the final wire boundary for every rupload POST.
         # Intentionally omit Expect entirely: an empty value becomes an
@@ -3117,7 +3298,6 @@ class NativeIosClient:
                   "is_clips_video": "1",
                   "xsharing_user_ids": "[]",
                   "retry_context": self._retry_context_params(),
-                  "image_compression": self._image_compression_params(),
                   "extract_audio_chunk": "0"}
         rupload_params = json.dumps(params, separators=(",", ":"))
         entity_name = str(entity_name)
