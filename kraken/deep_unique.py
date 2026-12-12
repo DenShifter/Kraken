@@ -556,7 +556,7 @@ def process(src: Path, dst: Path, *, bg_image: Path | None = None,
 
     if with_audio:
         audio_f = (build_audio_filter(rng, speed) if on("audio_on", 1)
-                   else "anull")
+                   else "[0:a]anull")
         cmd = _attach_audio(cmd, audio_f)
     else:
         # КРИТИЧНО: видео-граф заканчивается меткой [vout], а без -map

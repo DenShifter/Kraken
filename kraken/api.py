@@ -39,8 +39,9 @@ try:
     if _moved:
         logging.getLogger("kraken.api").warning(
             "данные перенесены из папки программы: %s", ", ".join(_moved))
-except Exception:  # noqa: BLE001
-    pass
+except Exception as exc:  # noqa: BLE001
+    logging.getLogger("kraken.api").warning(
+        "не удалось перенести старые данные: %s", exc)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -63,8 +64,8 @@ from . import http_log  # noqa: E402
 def _http_log_sink(level: str, message: str) -> None:
     try:
         store.log(None, level, message)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.debug("HTTP-лог не сохранён в SQLite: %s", exc)
 
 
 http_log.set_sink(_http_log_sink)
@@ -223,7 +224,8 @@ def _queue_wait() -> dict:
     """
     try:
         st = dict(getattr(runner, "queue_status", {}) or {})
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.debug("статус очереди недоступен: %s", exc)
         return {}
     if not st:
         return {}
@@ -770,8 +772,8 @@ def update_account(aid: int, body: AccountPatch):
             try:
                 lst = store.account_list(int(same.get("list_id") or 0))
                 list_name = (lst or {}).get("name") or ""
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.debug("имя списка аккаунта #%s не прочитано: %s", aid, exc)
             where = f" «{list_name}»" if list_name else " в этом списке"
             raise HTTPException(
                 400, f"Аккаунт с таким логином уже есть{where}") from exc
@@ -834,8 +836,9 @@ def _sync_test_account(aid: int, engine: str = ""):
         info = None
         try:
             info = eng.account_info()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("account_info при проверке аккаунта #%s недоступен: %s",
+                      aid, exc)
         store.update_account(aid, status="ok", last_login=time.time(),
                              status_detail=f"{kind}: сессия жива",
                              **( {"ig_user_id": info.user_id,
@@ -950,6 +953,54 @@ def assign_proxies(mode: str = "sticky"):
 
 # ---------------- креативы ----------------
 
+def _media_registration_log(task_id: int | None, level: str,
+                            message: str) -> None:
+    """Keep media-registration diagnostics visible in task or global logs."""
+    if task_id:
+        store.task_log(int(task_id), level, message, is_detail=0)
+    else:
+        store.log(None, level, message)
+
+
+def _probe_creative_metadata(path: Path, *, task_id: int | None = None,
+                             format_label: str = "media") -> dict:
+    """Probe every registered asset and fall back without losing file size."""
+    path = Path(path)
+    probe_error = None
+    try:
+        info = media.probe(Path(path))
+    except Exception as exc:  # noqa: BLE001 — missing tools vary by platform
+        probe_error = exc
+        # Missing FFmpeg/ffprobe must not block library registration. Images
+        # still get dimensions from Pillow and fallback_probe tries standalone
+        # ffprobe for videos before preserving their real filesystem size.
+        info = media.fallback_probe(Path(path))
+
+    try:
+        stat = path.stat()
+        actual_size_mb = stat.st_size / (1024 * 1024)
+        have_actual_size = True
+        if stat.st_size <= 0:
+            raise media.MediaError(f"пустой файл, размер 0 байт: {path}")
+    except OSError:
+        actual_size_mb = 0.0
+        have_actual_size = False
+    metadata = {"duration": float(info.duration or 0),
+                "width": int(info.width or 0),
+                "height": int(info.height or 0),
+                "size_mb": float(actual_size_mb if have_actual_size
+                                  else info.size_mb or 0)}
+    if probe_error is not None:
+        _media_registration_log(
+            task_id, "warn",
+            f"формат {format_label}: метаданные {path} прочитаны не полностью "
+            f"({str(probe_error)[:220]}); сохранён доступный fallback "
+            f"(размер {metadata['size_mb']:.3f} МБ, "
+            f"ширина {metadata['width']}, высота {metadata['height']}, "
+            f"длительность {metadata['duration']:.3f} с)")
+    return metadata
+
+
 @app.post("/api/creatives/upload")
 async def upload_creatives(files: list[UploadFile] = File(...),
                            caption: str = Form("")):
@@ -961,14 +1012,12 @@ async def upload_creatives(files: list[UploadFile] = File(...),
         with dest.open("wb") as out:
             shutil.copyfileobj(f.file, out)
         try:
+            if dest.suffix.lower() not in (VIDEO_EXT | IMAGE_EXT):
+                raise ValueError(f"неподдерживаемый формат {dest.suffix or '?'}")
             h = media.file_hash(dest)
-            info = media.probe(dest) if media.have_ffmpeg() else None
+            metadata = _probe_creative_metadata(dest, format_label="library")
             cid = store.add_creative(
-                f.filename, str(dest), h, caption,
-                duration=info.duration if info else 0,
-                width=info.width if info else 0,
-                height=info.height if info else 0,
-                size_mb=dest.stat().st_size / 1024 / 1024)
+                f.filename, str(dest), h, caption, **metadata)
             if cid:
                 added.append(cid)
             else:
@@ -1310,18 +1359,6 @@ def _launch_config(cfg: dict, ready: dict | None = None,
                    "1 задание на 1 аккаунт (прогрев + профиль + N публикаций)")
     store.log(None, "info", f"задание #{tid} запущено")
 
-    # привязываем задание к воркеру: все шаги пойдут в его лог,
-    # а параметры эмуляции (iOS/IG/TLS/вход) — в настройки движка
-    try:
-        runner.current_task_id = tid
-        runner.active_config = cfg
-    except Exception as exc:  # noqa: BLE001
-        # без привязки шаги идут в никуда, а параметры эмуляции
-        # (iOS/IG/TLS/вход) не доезжают до движка — молчать нельзя
-        store.task_log(tid, "warn",
-                       f"конфигурация не привязана к воркеру: {exc}")
-        log.warning("задача %s: привязка конфига не удалась: %s", tid, exc)
-
     # ставим в очередь аккаунты из списка конфигурации
     ids = [a["id"] for a in ready["accounts"]]
     preset_id = int(cfg.get("preset_id") or 0) or None
@@ -1359,9 +1396,42 @@ def _parse_schedule(value: str, mode: str) -> float:
                 return _dt.datetime.strptime(v, fmt).timestamp()
             except ValueError:
                 continue
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.debug("время запуска %r не разобрано: %s", value, exc)
         return 0.0
     return 0.0
+
+
+def _wait_for_task_jobs(tid: int, max_wait: int = 60 * 60 * 6) -> str:
+    """Wait until this task's jobs finish, then persist its final status."""
+    waited = 0
+    while waited < max_wait:
+        time.sleep(2)
+        waited += 2
+        active_jobs = store.conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE task_id=?"
+            " AND status IN ('pending','running')", (int(tid),)
+        ).fetchone()[0]
+        current = store.task(tid) or {}
+        if current.get("status") == "stopping" or not int(active_jobs or 0):
+            break
+    current = store.task(tid) or {}
+    final = ("stopped" if current.get("status") in ("stopping", "stopped")
+             else "done")
+    store.update_task(tid, status=final, finished_at=time.time())
+    store.task_log(tid, "info" if final == "done" else "warn",
+                   f"задание завершено: {final}")
+    return final
+
+
+def _monitor_task_jobs(tid: int) -> None:
+    """Background monitor for config-backed /api/batch/run tasks."""
+    try:
+        _wait_for_task_jobs(tid)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("монитор задания #%s завершился ошибкой: %s", tid, exc)
+        store.task_log(tid, "error", f"задание упало: {str(exc)[:300]}")
+        store.update_task(tid, status="error", finished_at=time.time())
 
 
 def _task_runner(tid: int, cfg: dict, account_ids: list[int],
@@ -1371,18 +1441,16 @@ def _task_runner(tid: int, cfg: dict, account_ids: list[int],
     try:
         creative_ids = None
         if preset_id:
-            creative_ids = _register_preset_creatives(preset_id)
-        runner.active_preset = store.preset(preset_id) if preset_id else None
-        # конфигурация нужна для раздачи прокси из её пула: без неё
-        # движок получал proxy_dsn=None и выходил в сеть с домашнего IP
-        runner.active_config = cfg
+            creative_ids = _register_preset_creatives(preset_id, task_id=tid)
+            if not creative_ids:
+                store.update_task(tid, status="error", finished_at=time.time())
+                return
         size = int(preset.get("posts_per_acc") or 0) or None
-        res = runner.schedule_batch(size=size, account_ids=account_ids or None,
-                                    creative_ids=creative_ids,
-                                    preset_id=preset_id,
-                                    force_now=force_now)
-        store.task_log(tid, "info",
-                       "1 задание на 1 аккаунт (прогрев + профиль + N публикаций)")
+        res = runner.schedule_batch(
+            size=size, account_ids=account_ids or None,
+            creative_ids=creative_ids, task_id=tid,
+            config_id=int(cfg["id"]), preset_id=preset_id,
+            force_now=force_now)
         created = int(res.get("created") or 0)
         store.update_task(tid, total_count=created or len(account_ids))
         if not created:
@@ -1397,29 +1465,7 @@ def _task_runner(tid: int, cfg: dict, account_ids: list[int],
             store.task_log(tid, "warn", reason)
             store.update_task(tid, status="done", finished_at=time.time())
             return
-        # ждём, пока очередь опустеет или воркер встанет
-        waited = 0
-        while waited < 60 * 60 * 6:
-            time.sleep(2)
-            waited += 2
-            # Не загружаем список jobs с лимитом 500: большая пачка могла
-            # оставить «хвост» невидимым и закрыть задачу раньше публикаций.
-            # Счётчик берём напрямую из SQLite — это O(1) и не зависит от
-            # размера остальных задач.
-            active_jobs = store.conn.execute(
-                "SELECT COUNT(*) FROM jobs WHERE task_id=?"
-                " AND status IN ('pending','running')", (int(tid),)
-            ).fetchone()[0]
-            st = store.task(tid) or {}
-            if st.get("status") == "stopping":
-                break
-            if not int(active_jobs or 0):
-                break
-        st = store.task(tid) or {}
-        final = "stopped" if st.get("status") in ("stopping", "stopped") else "done"
-        store.update_task(tid, status=final, finished_at=time.time())
-        store.task_log(tid, "info" if final == "done" else "warn",
-                       f"задание завершено: {final}")
+        _wait_for_task_jobs(tid)
     except Exception as exc:  # noqa: BLE001
         store.task_log(tid, "error", f"задание упало: {str(exc)[:300]}")
         store.update_task(tid, status="error", finished_at=time.time())
@@ -1474,11 +1520,6 @@ def _task_scheduler() -> None:
                     ids = [a["id"] for a in ready["accounts"]]
                     preset_id = int(cfg.get("preset_id") or 0) or None
                     pr = store.preset(preset_id) if preset_id else {}
-                    try:
-                        runner.current_task_id = t["id"]
-                        runner.active_config = cfg
-                    except Exception:  # noqa: BLE001
-                        pass
                     threading.Thread(
                         target=_task_runner,
                         args=(t["id"], cfg, ids, preset_id, pr),
@@ -1568,8 +1609,9 @@ def task_delete(tid: int):
     try:
         runner.queue_status = {}
         runner._explain_at = 0.0
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.debug("статус очереди после удаления задачи #%s не сброшен: %s",
+                  tid, exc)
     return {"ok": True}
 
 
@@ -1659,11 +1701,6 @@ def task_force_resume(tid: int, body: ForceResumeIn | None = None):
             store.task_log(
                 tid, "info", "сброшена блокировка по лимиту ошибок: "
                 + ", ".join(reset_errors[:8]), is_detail=0)
-        try:
-            runner.current_task_id = tid
-            runner.active_config = cfg
-        except Exception:  # noqa: BLE001
-            pass
         threading.Thread(
             target=_task_runner,
             args=(tid, cfg, ids, preset_id, pr, True),
@@ -1848,7 +1885,9 @@ def account_list_dupes(lid: int):
             try:
                 jar = accparser._cookie_part_to_dict(a["cookies"])
                 dsid = (jar.get("ds_user_id") or "").strip()
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                log.debug("куки аккаунта #%s не прочитаны для поиска дублей: %s",
+                          a.get("id"), exc)
                 dsid = ""
 
         # 1) дубли внутри списка
@@ -2149,8 +2188,8 @@ class CheckerStart(BaseModel):
     threads: int = 5
     # прокси обязателен: use_proxy_pool=False больше не пропускается
     use_proxy_pool: bool = True
-    proxy_list_id: int = 0          # 0 = все рабочие прокси из базы
-    proxy_source: str = "list"      # list | proxy9
+    proxy_list_id: int = 0          # обязателен для list; 0 для proxy9/all
+    proxy_source: str = "list"      # list | proxy9 | all
 
 
 _checker_state: dict = {"job": None}
@@ -2201,14 +2240,35 @@ def checker_start(body: CheckerStart):
         raise HTTPException(400, f"слишком много строк: {len(lines)}. "
                                  f"Максимум 50 000 за один прогон.")
 
-    # без прокси проверку не запускаем вообще: 50 000 строк с домашнего
-    # IP — это гарантированная волна блокировок
-    px_count = len(_checker_proxies())
-    if not body.use_proxy_pool or not px_count:
+    # Источник выбирается явно. Не трактуем list + id=0 как «все» и не
+    # подменяем недоступный 9proxy обычным пулом: это могло запустить
+    # проверку через прокси, отличный от выбранного пользователем.
+    proxy_source = str(getattr(body, "proxy_source", "list") or "list")
+    proxy_source = proxy_source.strip().lower()
+    try:
+        proxy_list_id = int(getattr(body, "proxy_list_id", 0) or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Некорректный ID списка прокси")
+    if proxy_source not in ("list", "proxy9", "all"):
+        raise HTTPException(400, "Источник прокси: list, proxy9 или all")
+    if proxy_source == "list" and proxy_list_id <= 0:
+        raise HTTPException(400, "Выбери список прокси")
+    if proxy_source == "proxy9" and proxy_list_id != 0:
+        raise HTTPException(400, "Для источника 9proxy ID списка должен быть 0")
+    if proxy_source == "all" and proxy_list_id != 0:
+        raise HTTPException(400, "Для источника all ID списка должен быть 0")
+    if not body.use_proxy_pool:
         raise HTTPException(
-            400, "Проверка без прокси запрещена. Добавь рабочие прокси "
-                 "в пул или подключи автозаказ 9proxy — иначе все аккаунты "
-                 "пойдут с твоего домашнего IP.")
+            400, "Проверка без прокси запрещена: выбери рабочий список, "
+                 "9proxy или все прокси.")
+
+    # Резолвим ровно выбранный источник один раз и передаём его в job.
+    # CheckerJob.start() не должен повторно подменять список глобальным пулом.
+    proxy_dsns = _proxies_for_check(body)
+    if not proxy_dsns:
+        raise HTTPException(
+            400, "В выбранном источнике нет рабочих прокси. Проверь список "
+                 "и включённость прокси — с домашнего IP проверка запрещена.")
 
     rows = checker.parse_lines(text)
     if not rows:
@@ -2217,13 +2277,14 @@ def checker_start(body: CheckerStart):
                                  "login:pass::Bearer IGT:2:..., чистые куки")
 
     job = checker.CheckerJob(rows, threads=body.threads,
-                             use_proxy_pool=body.use_proxy_pool)
+                             use_proxy_pool=body.use_proxy_pool,
+                             proxies=proxy_dsns)
     _checker_state["job"] = job
     job.start()
     store.log(None, "info", f"чекер: старт, строк {len(rows)}, "
                             f"потоков {job.threads}")
     return {"started": True, "rows": len(rows), "threads": job.threads,
-            "proxies": len(_checker_proxies()) if body.use_proxy_pool else 0}
+            "proxies": len(proxy_dsns)}
 
 
 @app.get("/api/checker/progress")
@@ -2277,7 +2338,8 @@ def checker_import_live(body: dict | None = None):
                 try:
                     parsed = json.loads(value or "{}")
                     return parsed if isinstance(parsed, dict) else {}
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("JSON-блок native-сессии пропущен: %s", exc)
                     return {}
             session = _json_dict(row.ios_meta_json)
             session["authorization"] = row.ios_token
@@ -2407,8 +2469,9 @@ def checker_recheck_network():
     for r in net:
         r.status = "pending"
         r.detail = ""
-    sub = checker.CheckerJob(net, threads=job.threads,
-                             use_proxy_pool=job.use_proxy_pool)
+    sub = checker.CheckerJob(
+        net, threads=job.threads, use_proxy_pool=job.use_proxy_pool,
+        proxies=list(getattr(job, "_proxies", []) or []))
     _checker_state["job"] = sub
     sub.start()
     store.log(None, "info", f"чекер: перепроверка сети — {len(net)} строк")
@@ -2572,8 +2635,9 @@ def _acc_daily_limit(acc: dict) -> int:
     if preset:
         try:
             return max(1, int(preset.get("posts_per_acc") or 1))
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            log.debug("некорректный posts_per_acc в пресете #%s: %s",
+                      preset.get("id"), exc)
     return 3
 
 
@@ -2653,12 +2717,12 @@ def on_startup():
     # порт может быть не 8000, если тот был занят — показываем настоящий
     port = 8000
     try:
-        for conn in threading.enumerate():
-            pass
         import os as _os
         port = int(_os.environ.get("KRAKEN_PORT", 8000))
-    except Exception:  # noqa: BLE001
-        pass
+    except (TypeError, ValueError) as exc:
+        log.debug("KRAKEN_PORT некорректен, оставляю 8000: %s", exc)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("не смог прочитать KRAKEN_PORT, оставляю 8000: %s", exc)
     log.info("🐙 KRAKEN готов: http://localhost:%s", port)
 
 
@@ -2802,37 +2866,136 @@ def _apply_config(cfg: dict) -> dict:
     return {"applied": notes}
 
 
-def _register_preset_creatives(preset_id: int) -> list[int]:
-    """
-    Регистрирует файлы пресета как креативы, чтобы обычный залив их видел.
+def _register_preset_creatives(preset_id: int,
+                               task_id: int | None = None) -> list[int]:
+    """Register only media matching this preset's publication format.
 
-    Возвращает id креативов. Уже зарегистрированные не дублируются:
-    сверяем по пути файла.
+    All source selection lives in ``presets.preset_media_selection`` so the
+    API and worker use the same folders, extensions, and legacy fallbacks.
+    Existing rows are refreshed with probed metadata instead of returning
+    stale zero-valued dimensions.
     """
     from . import presets as pmod
-    pr = store.preset(preset_id)
+
+    pr = store.preset(int(preset_id))
     if not pr:
+        _media_registration_log(
+            task_id, "error",
+            f"формат неизвестен: пресет #{preset_id} не найден; "
+            "медиафайлы не зарегистрированы")
         return []
+
+    selection = pmod.preset_media_selection(store, pr)
+    fmt = str(selection["format"])
+    warning = pmod.media_selection_warning(selection)
+    if warning:
+        _media_registration_log(
+            task_id, "warn" if selection["files"] else "error", warning)
+
+    # Stories may be an additional action after/before a Reels or photo post.
+    # Validate its source now so an enabled but empty story folder is visible
+    # in the task log before the worker reaches that stage.
+    if pmod.flag_is_on(pr.get("stories_on")) and fmt != "stories":
+        story_selection = pmod.preset_media_selection(store, pr, "stories")
+        story_warning = pmod.media_selection_warning(story_selection)
+        if story_warning:
+            _media_registration_log(
+                task_id, "warn", story_warning)
+
+    files = list(selection["files"])
+    if not files:
+        return []
+    if fmt == "carousel":
+        min_slides, max_slides = pmod.carousel_slide_range(pr)
+        if len(files) < min_slides:
+            _media_registration_log(
+                task_id, "warn",
+                f"формат carousel: для слайдов настроено {min_slides}.."
+                f"{max_slides}, но в папке {selection['folder'] or '—'} "
+                f"найдено только {len(files)} подходящих изображений")
+
+    existing_rows = store.creatives()
+    existing_by_path: dict[str, dict] = {}
+    for row in existing_rows:
+        raw_path = str(row.get("path") or "")
+        if not raw_path:
+            continue
+        try:
+            key = str(Path(raw_path).expanduser().resolve())
+        except OSError as exc:
+            log.warning("путь креатива #%s не нормализован (%s): %s",
+                        row.get("id"), raw_path, exc)
+            key = os.path.abspath(os.path.expanduser(raw_path))
+        existing_by_path[key] = row
+
     ids: list[int] = []
-    existing = {c["path"]: c["id"] for c in store.creatives()}
-    # файлы берём оттуда, откуда их реально видит пресет:
-    # сначала папка на диске, потом то, что загружено в папку пресета
-    for f in pmod.preset_media(store, pr, "media"):
-        path = f["path"]
-        if not Path(path).exists():
+    seen: set[str] = set()
+    for item in files:
+        raw_path = str(item.get("path") or "")
+        path = Path(raw_path).expanduser()
+        try:
+            path = path.resolve()
+        except OSError as exc:
+            _media_registration_log(
+                task_id, "warn",
+                f"формат {fmt}: путь медиа не разобран ({raw_path}): {exc}")
             continue
-        if path in existing:
-            ids.append(existing[path])
+        key = str(path)
+        if key in seen:
             continue
-        # id в базе есть только у загруженных файлов; для файлов из папки
-        # ключом уникальности служит сам путь
-        key = f.get("id") or path
+        seen.add(key)
+        if not path.is_file():
+            _media_registration_log(
+                task_id, "warn",
+                f"формат {fmt}: файл исчез или недоступен: {path}")
+            continue
+
+        try:
+            metadata = _probe_creative_metadata(
+                Path(path), task_id=task_id, format_label=fmt)
+        except Exception as exc:  # noqa: BLE001
+            _media_registration_log(
+                task_id, "warn",
+                f"формат {fmt}: метаданные файла не получены "
+                f"({path}): {str(exc)[:220]}")
+            continue
+        existing = existing_by_path.get(key)
+        if existing:
+            # Preserve known probe values if a later registration happens in
+            # an environment without FFmpeg; size still comes from the file.
+            refreshed = {
+                "duration": metadata["duration"] or float(existing.get("duration") or 0),
+                "width": metadata["width"] or int(existing.get("width") or 0),
+                "height": metadata["height"] or int(existing.get("height") or 0),
+                "size_mb": metadata["size_mb"] or float(existing.get("size_mb") or 0),
+            }
+            store.update_creative(int(existing["id"]), **refreshed)
+            ids.append(int(existing["id"]))
+            continue
+
+        # Uploaded preset files have a stable preset_files id; external folder
+        # files use their canonical path as the stable de-duplication key.
+        stable_key = item.get("id") or key
         cid = store.add_creative(
-            filename=f["filename"], path=path,
-            file_hash="preset:%s:%s" % (preset_id, key),
-            caption=pr.get("caption") or "")
+            filename=str(item.get("filename") or path.name),
+            path=str(path),
+            file_hash=f"preset:{preset_id}:{stable_key}",
+            caption=pr.get("caption") or "",
+            **metadata)
         if cid:
-            ids.append(cid)
+            ids.append(int(cid))
+            existing_by_path[key] = {"id": int(cid), **metadata,
+                                     "path": str(path)}
+        else:
+            _media_registration_log(
+                task_id, "warn",
+                f"формат {fmt}: файл не записался в creatives: {path}")
+
+    if not ids:
+        _media_registration_log(
+            task_id, "error",
+            f"формат {fmt}: подходящие медиа из папки "
+            f"{selection['folder'] or '—'} не удалось зарегистрировать")
     return ids
 
 
@@ -2842,48 +3005,116 @@ async def batch_run(body: BatchRunIn | None = None, size: int | None = None):
     ids = (body.account_ids if body else []) or []
     preset_id = (body.preset_id if body else None) or None
     config_id = (body.config_id if body else None) or None
+    cfg = None
     extra = {}
 
     if config_id:
-        cfg = store.config(config_id)
-        if cfg:
-            extra["config"] = _apply_config(cfg)
-            preset_id = preset_id or cfg.get("preset_id")
-            # конфигурация может ограничить набор аккаунтов
-            pick = (cfg.get("account_ids") or "").strip()
-            if pick and not ids:
-                ids = [int(x) for x in pick.split(",") if x.strip().isdigit()]
-                extra["accounts_source"] = "конфигурация"
+        cfg = store.config(int(config_id))
+        if not cfg:
+            raise HTTPException(400, "конфигурация не найдена — выбери её из списка")
+        config_id = int(cfg["id"])
+        extra["config"] = _apply_config(cfg)
+        preset_id = preset_id or cfg.get("preset_id")
+        # конфигурация может ограничить набор аккаунтов
+        pick = (cfg.get("account_ids") or "").strip()
+        if pick and not ids:
+            ids = [int(x) for x in pick.split(",") if x.strip().isdigit()]
+            extra["accounts_source"] = "конфигурация"
 
     creative_ids = None
+    preset = store.preset(int(preset_id)) if preset_id else {}
+    preset = preset or {}
+    selected = [account for account in store.accounts(only_enabled=True)
+                if not ids or account["id"] in ids]
+
+    # Create the run/task before touching preset folders. task_log() ignores
+    # unknown IDs, so registration diagnostics would otherwise disappear.
+    task_id = None
+    if cfg is not None or preset_id:
+        task_name = (cfg.get("name") if cfg else
+                     f"Пресет «{preset.get('name') or preset_id}»")
+        task_id = store.create_task(
+            int(config_id or 0), task_name or "Залив пресета",
+            total=len(selected), schedule_mode="now")
+        if cfg is not None:
+            store.task_log(
+                task_id, "info",
+                f"старт конфигурации «{cfg.get('name')}»: "
+                f"пресет «{preset.get('name') or '—'}», "
+                f"аккаунтов {len(selected)}")
+            store.task_log(
+                task_id, "info",
+                "1 задание на 1 аккаунт (прогрев + профиль + N публикаций)")
+        else:
+            store.task_log(
+                task_id, "info",
+                f"старт пресета «{preset.get('name') or preset_id}»: "
+                f"аккаунтов {len(selected)}")
+
     if preset_id:
-        creative_ids = await asyncio.to_thread(_register_preset_creatives,
-                                               preset_id)
-        pr = store.preset(preset_id) or {}
+        preset_id = int(preset_id)
+        try:
+            creative_ids = await asyncio.to_thread(
+                _register_preset_creatives, preset_id, task_id)
+        except Exception as exc:  # noqa: BLE001
+            if task_id:
+                store.task_log(
+                    task_id, "error",
+                    f"формат медиа: регистрация пресета #{preset_id} не удалась "
+                    f"(путь: {preset.get('video_folder') or preset.get('photo_folder') or preset.get('story_folder') or '—'}): "
+                    f"{str(exc)[:220]}")
+                store.update_task(task_id, status="error",
+                                  finished_at=time.time())
+            raise
         if not creative_ids:
-            return {"created": 0,
-                    "reason": f"в пресете «{pr.get('name','?')}» нет видео — "
-                              f"загрузи файлы в его папку media"}
-        extra["preset"] = pr.get("name")
+            from . import presets as pmod
+            selection = pmod.preset_media_selection(store, preset)
+            reason = pmod.media_selection_warning(selection) or (
+                f"формат {selection['format']}: в пресете "
+                f"«{preset.get('name') or preset_id}» нет подходящих медиа "
+                f"(путь: {selection['folder'] or '—'})")
+            if task_id:
+                store.update_task(task_id, status="error",
+                                  finished_at=time.time())
+            return {"created": 0, "reason": reason, "task_id": task_id}
+        extra["preset"] = preset.get("name")
         extra["preset_files"] = len(creative_ids)
         size = size or (body.size if body else None) or \
-            int(pr.get("posts_per_acc") or 0) or None
+            int(preset.get("posts_per_acc") or 0) or None
 
-    if preset_id:
-        runner.active_preset = store.preset(preset_id)
-    else:
-        runner.active_preset = None
+    try:
+        res = await asyncio.to_thread(
+            runner.schedule_batch,
+            size=(body.size if body and body.size else size),
+            account_ids=ids or None,
+            creative_ids=creative_ids,
+            task_id=task_id, config_id=config_id, preset_id=preset_id)
+    except Exception as exc:  # noqa: BLE001
+        if task_id:
+            store.task_log(task_id, "error",
+                           f"планирование завершилось ошибкой: {str(exc)[:300]}")
+            store.update_task(task_id, status="error", finished_at=time.time())
+        raise
 
-    res = await asyncio.to_thread(
-        runner.schedule_batch,
-        size=(body.size if body and body.size else size),
-        account_ids=ids or None,
-        creative_ids=creative_ids,
-        preset_id=preset_id)
     res.update(extra)
-    if res.get("created"):
+    created = int(res.get("created") or 0)
+    if task_id:
+        store.update_task(task_id, total_count=created or len(selected))
+        if not created:
+            reason = res.get("reason") or "ни одного задания не создано"
+            level = "error" if res.get("proxy_error") else "warn"
+            store.task_log(task_id, level, reason)
+            store.update_task(
+                task_id, status="error" if res.get("proxy_error") else "done",
+                finished_at=time.time())
+
+    if created:
         runner.start()
         res["started"] = True
+        if task_id:
+            threading.Thread(
+                target=_monitor_task_jobs, args=(task_id,), daemon=True,
+                name=f"task-monitor-{task_id}").start()
     return res
 
 
@@ -2915,13 +3146,8 @@ def _scan_folder(folder: str) -> dict:
             if h in known:
                 skipped.append(f.name)
                 continue
-            info = media.probe(f) if media.have_ffmpeg() else None
-            cid = store.add_creative(
-                f.name, str(f), h, "",
-                duration=info.duration if info else 0,
-                width=info.width if info else 0,
-                height=info.height if info else 0,
-                size_mb=f.stat().st_size / 1024 / 1024)
+            metadata = _probe_creative_metadata(f, format_label="reels")
+            cid = store.add_creative(f.name, str(f), h, "", **metadata)
             if cid:
                 added.append(f.name)
                 known.add(h)
@@ -3057,13 +3283,8 @@ def _import_one(path: Path, known: set, known_paths: set) -> tuple[str, str]:
         h = media.file_hash(path)
         if h in known:
             return path.name, "dup"
-        info = media.probe(path) if media.have_ffmpeg() else None
-        cid = store.add_creative(
-            path.name, str(path), h, "",
-            duration=info.duration if info else 0,
-            width=info.width if info else 0,
-            height=info.height if info else 0,
-            size_mb=path.stat().st_size / 1024 / 1024)
+        metadata = _probe_creative_metadata(path, format_label="reels")
+        cid = store.add_creative(path.name, str(path), h, "", **metadata)
     except Exception as exc:  # noqa: BLE001
         return path.name, f"skip:{str(exc)[:60]}"
     if not cid:
@@ -3122,13 +3343,8 @@ def _store_uploaded(path: Path, folder_name: str = "") -> str | None:
     if not path.is_file() or path.suffix.lower() not in VIDEO_EXT:
         return None
     h = media.file_hash(path)
-    info = media.probe(path) if media.have_ffmpeg() else None
-    return store.add_creative(
-        path.name, str(path), h, "",
-        duration=info.duration if info else 0,
-        width=info.width if info else 0,
-        height=info.height if info else 0,
-        size_mb=path.stat().st_size / 1024 / 1024)
+    metadata = _probe_creative_metadata(path, format_label="reels")
+    return store.add_creative(path.name, str(path), h, "", **metadata)
 
 
 @app.post("/api/creatives/import")
@@ -3153,13 +3369,8 @@ def import_from_folder(folder: str = ""):
         if h in known:
             skipped.append(f"{f.name} (уже есть)")
             continue
-        info = media.probe(f) if media.have_ffmpeg() else None
-        cid = store.add_creative(
-            f.name, str(f), h, "",
-            duration=info.duration if info else 0,
-            width=info.width if info else 0,
-            height=info.height if info else 0,
-            size_mb=f.stat().st_size / 1024 / 1024)
+        metadata = _probe_creative_metadata(f, format_label="reels")
+        cid = store.add_creative(f.name, str(f), h, "", **metadata)
         if cid:
             added.append(f.name)
             known.add(h)
@@ -3341,8 +3552,10 @@ def _ios_session_precheck(raw: str, proxy: str = "") -> dict:
     Зачем второй пункт. Предпроверка кук раньше только разбирала строку и
     никак не касалась транспорта, поэтому отчёт мог остаться с
     `tls_applied: normal` — то есть сессия проверялась бы без отпечатка
-    Safari iOS. Здесь клиент собирается ровно так же, как в движке
-    (`ApiEngine._build`), и iOS-профиль применяется принудительно.
+    Safari iOS. Здесь используется тот же NativeIosClient и iOS-TLS, что
+    в движке. Strict fingerprint не включаем: предпроверка также принимает
+    token-only сессии, а выбор «из сессии» ещё не сделан; ApiEngine включает
+    strict при явном выборе этого профиля.
 
     Сеть не используется: у добавляемого аккаунта ещё нет прокси, а цель —
     убедиться, что сессия разбирается и что для неё применится iOS-TLS.
@@ -3393,16 +3606,16 @@ def _ios_session_precheck(raw: str, proxy: str = "") -> dict:
         if cl is not None:
             try:
                 cl.private.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.debug("не закрылся временный TLS-клиент: %s", exc)
         try:
             if session_file.exists():
                 session_file.unlink()
             # пустую папку предпроверки тоже убираем — в TMP_DIR не должно
             # оставаться каталогов-сирот
             session_file.parent.rmdir()
-        except OSError:
-            pass
+        except OSError as exc:
+            log.debug("временная сессия %s не очищена: %s", session_file, exc)
     return out
 
 
@@ -3544,25 +3757,37 @@ def totp_preview(body: TotpIn):
 # ---------------- массовая проверка ----------------
 
 class AccCheckIn(BaseModel):
-    proxy_list_id: int = 0      # 0 = автозаказ 9proxy, -1 = все прокси
-    proxy_source: str = "list"  # list | proxy9 | all
+    proxy_list_id: int = 0      # ID списка при proxy_source=list
+    proxy_source: str = "list"  # list | proxy9 (сохранённые) | all
 
 
 def _proxies_for_check(body: AccCheckIn | None) -> list[str]:
     """Прокси для проверки аккаунтов. Пусто → проверять нельзя."""
     body = body or AccCheckIn()
-    if body.proxy_source == "proxy9":
-        # автозаказ: рабочие прокси из пула 9proxy
-        out = []
-        for p in store.proxies(only_enabled=True):
-            if p.get("dsn") and (p.get("provider") or "").lower() == "9proxy":
-                out.append(p["dsn"])
-        return out
-    if int(body.proxy_list_id or 0) > 0:
+    source = str(getattr(body, "proxy_source", "list") or "list")
+    source = source.strip().lower()
+    try:
+        list_id = int(getattr(body, "proxy_list_id", 0) or 0)
+    except (TypeError, ValueError):
+        return []
+
+    if source == "proxy9":
+        # Автозаказ здесь не запускается: берём только уже сохранённые,
+        # включённые и доступные прокси 9proxy. ID списка не применим.
+        if list_id != 0:
+            return []
         return [p["dsn"] for p in store.proxies(only_enabled=True)
-                if p.get("list_id") == int(body.proxy_list_id)
+                if p.get("dsn") and p.get("status") != "bad"
+                and (p.get("provider") or "").strip().lower() == "9proxy"]
+    if source == "list":
+        if list_id <= 0:
+            return []
+        return [p["dsn"] for p in store.proxies(only_enabled=True)
+                if int(p.get("list_id") or 0) == list_id
                 and p.get("dsn") and p.get("status") != "bad"]
-    if body.proxy_source == "all":
+    if source == "all":
+        if list_id != 0:
+            return []
         return _checker_proxies()
     return []
 
@@ -3612,7 +3837,7 @@ async def check_one_account(aid: int, body: AccCheckIn | None = None):
 
 def _short_ck(text: str) -> str:
     """Текст для UI без служебных префиксов движка."""
-    out = _repair_mojibake(str(text or ""))
+    out = str(text or "")
     for prefix in ("[challenge] ", "[auth] ", "[session] "):
         if out.startswith(prefix):
             out = out[len(prefix):]
@@ -3620,18 +3845,6 @@ def _short_ck(text: str) -> str:
     if "checkpoint_required" in low or "чекпоинт" in low:
         return "подтверди вход с телефона, потом проверь снова"
     return out[:200]
-
-
-def _repair_mojibake(text: str) -> str:
-    """Repair a previously stored UTF-8-as-cp1251 string at the API edge."""
-    value = str(text or "")
-    if "Р" not in value and "С" not in value:
-        return value
-    try:
-        fixed = value.encode("cp1251").decode("utf-8")
-    except (UnicodeEncodeError, UnicodeDecodeError):
-        return value
-    return fixed if fixed.count("Р") + fixed.count("С") < value.count("Р") + value.count("С") else value
 
 
 def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
@@ -3652,8 +3865,9 @@ def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
         info = None
         try:
             info = eng.account_info()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("account_info при проверке аккаунта #%s недоступен: %s",
+                      acc["id"], exc)
         store.update_account(
             acc["id"], status="ok", last_login=time.time(),
             status_detail=f"проверка пройдена · {out['device']} · "
@@ -3671,7 +3885,7 @@ def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
     except Exception as exc:  # noqa: BLE001
         from .engines import ErrorKind
         kind = getattr(exc, "kind", None)
-        short = _repair_mojibake(getattr(exc, "short", "") or str(exc).split("\n")[0])
+        short = str(getattr(exc, "short", "") or str(exc).split("\n")[0])
         # при сетевой ошибке устройство и TLS уже известны — показываем их
         out["tls"] = getattr(eng, "tls_applied", "") or out["tls"]
 
@@ -3747,7 +3961,7 @@ def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
         # ── сессия действительно истекла (явный login_required) ──
         if kind == ErrorKind.SESSION:
             store.set_status(acc["id"], "login_required",
-                             f"Сессия истекла: {_repair_mojibake(short)}"[:250])
+                             f"Сессия истекла: {short}"[:250])
             out.update({"ok": False, "error": short, "kind": "session",
                         "status_label": "Сессия истекла",
                         "cookies_valid": False})
@@ -3770,8 +3984,9 @@ def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
     finally:
         try:
             eng.close()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("движок проверки аккаунта #%s не закрылся: %s",
+                      acc.get("id"), exc)
 
 
 @app.post("/api/accounts/check-all")
@@ -3797,8 +4012,9 @@ def _sync_check_all_accounts(body: AccCheckIn | None = None):
                 info = None
                 try:
                     info = eng.account_info()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("account_info для аккаунта #%s недоступен: %s",
+                              acc["id"], exc)
                 dev = getattr(eng, "device_label", "")
                 tls = getattr(eng, "tls_applied", "")
                 store.update_account(
@@ -3951,6 +4167,7 @@ class PresetIn(BaseModel):
     profile_name_on: int = 0
     profile_name_template: str = ""
     bio_mode: str = "template"       # template | csv
+    bio_on: int = 0
     bio_template: str = ""
     # ---------- первый комментарий (CTA) ----------
     cta_on: int = 0
@@ -3969,7 +4186,6 @@ class PresetIn(BaseModel):
     pro_category: str = "Digital Creator"
     # формат публикации
     post_format: str = "reels"        # reels | photo | carousel
-    photo_folder: str = ""
     carousel_min: int = 2
     carousel_max: int = 5
     carousel_order: str = "random"    # random | sequential
@@ -4023,6 +4239,10 @@ class PresetIn(BaseModel):
 
 
 def _preset_fields(body: PresetIn) -> dict:
+    # Partial preset updates assign raw values after model construction, so
+    # integer flags may still arrive here as strings such as "0".
+    from .presets import flag_is_on
+
     # границы прогрева: максимум не может быть меньше минимума,
     # иначе движок получит пустой диапазон
     _wpmin = max(0, int(body.warmup_posts_min or 0))
@@ -4042,10 +4262,6 @@ def _preset_fields(body: PresetIn) -> dict:
         "caption": body.caption or "",
         "caption_on": 1 if body.caption_on else 0,
         "delete_used": 1 if body.delete_used else 0,
-        # cover_on здесь НЕ задаём: ниже тот же ключ вычисляется как
-        # cover_enabled OR cover_on. Раньше он стоял дважды в одном
-        # литерале, и первое значение молча затиралось — тумблер
-        # «Ставить свою обложку» работал непредсказуемо.
         "covers_per_acc": max(0, int(body.covers_per_acc or 0)),
         "delete_covers": 1 if body.delete_covers else 0,
         "uniq_on": 1 if body.uniq_on else 0,
@@ -4104,9 +4320,10 @@ def _preset_fields(body: PresetIn) -> dict:
         # --- обложки: явный тумблер ---
         # cover_enabled = «Ставить свою обложку». При выключенном
         # кастомная обложка не ставится вообще; cover_on оставлен для
-        # совместимости со старыми записями в базе
-        "cover_enabled": 1 if body.cover_enabled else 0,
-        "cover_on": 1 if (body.cover_enabled or body.cover_on) else 0,
+        # совместимости со старыми записями в базе.
+        "cover_enabled": 1 if flag_is_on(body.cover_enabled) else 0,
+        "cover_on": 1 if (flag_is_on(body.cover_enabled)
+                            or flag_is_on(body.cover_on)) else 0,
         "shuffle_files": 1 if body.shuffle_files else 0,
         "show_in_grid": 1 if body.show_in_grid else 0,
         "warmup_posts": max(0, int(body.warmup_posts or 0)),
@@ -4132,14 +4349,14 @@ def _preset_fields(body: PresetIn) -> dict:
         "tags_norepeat": 1 if body.tags_norepeat else 0,
         "tags_position": body.tags_position or "append",
         # ---------- сторис и «Актуальное» ----------
-        "stories_on": 1 if body.stories_on else 0,
+        "stories_on": 1 if flag_is_on(body.stories_on) else 0,
         "stories_count": max(1, min(10, int(body.stories_count or 1))),
         "story_delete_used": 1 if body.story_delete_used else 0,
         "story_uniq": 1 if body.story_uniq else 0,
         "story_order": body.story_order if body.story_order in
                        ("after", "before", "only") else "after",
         "story_links": (body.story_links or "").strip(),
-        "story_link_on": 1 if body.story_link_on else 0,
+        "story_link_on": 1 if flag_is_on(body.story_link_on) else 0,
         "story_link_text": (body.story_link_text or "").strip(),
         "story_link_count": max(0, min(3, int(body.story_link_count or 1))),
         "story_highlight_on": 1 if body.story_highlight_on else 0,
@@ -4158,6 +4375,7 @@ def _preset_fields(body: PresetIn) -> dict:
         "profile_name_template": (body.profile_name_template or "").strip()[:30],
         "bio_mode": body.bio_mode if body.bio_mode in
                     ("template", "csv") else "template",
+        "bio_on": 1 if flag_is_on(body.bio_on) else 0,
         "bio_template": (body.bio_template or "").strip()[:150],
         # ---------- первый комментарий ----------
         "cta_on": 1 if body.cta_on else 0,
@@ -4174,6 +4392,7 @@ def _preset_w6(body: PresetIn) -> dict:
     через API — это предохранители, а не настройки.
     """
     from . import scenarios as _sc
+    from .presets import flag_is_on
 
     def clamp(v, a, b):
         try:
@@ -4206,7 +4425,7 @@ def _preset_w6(body: PresetIn) -> dict:
         "preset_type": body.preset_type if body.preset_type in
         ("content", "sniper", "farm", "follow") else "content",
         # упаковка профиля
-        "bio_link_on": 1 if body.bio_link_on else 0,
+        "bio_link_on": 1 if flag_is_on(body.bio_link_on) else 0,
         "bio_link_source": body.bio_link_source
         if body.bio_link_source in ("csv", "preset") else "csv",
         "bio_link_urls": body.bio_link_urls or "",
@@ -4597,24 +4816,28 @@ async def preset_update(pid: int, request: Request):
     incoming = {k: v for k, v in raw.items() if v is not None}
     if not incoming:
         raise HTTPException(400, "нечего обновлять")
+    preset_columns = {row["name"] for row in store._all(
+        "PRAGMA table_info(presets)")}
+    allowed = preset_columns - {"id", "created_at", "updated_at"}
+    unknown = sorted(set(incoming) - allowed)
+    if unknown:
+        raise HTTPException(400, "неизвестные поля пресета: "
+                            + ", ".join(unknown[:8]))
 
     # нормализуем значения через ту же модель (типы, границы),
     # но берём результат ТОЛЬКО для присланных ключей
-    merged = {}
-    base = store.preset(pid) or {}
-    for key in incoming:
-        if key in base:
-            merged[key] = base[key]
     model_defaults = PresetIn()
     for key, val in incoming.items():
         if hasattr(model_defaults, key):
             try:
                 setattr(model_defaults, key, val)
-            except Exception:  # noqa: BLE001
-                pass          # поле не из PresetIn — пишем как пришло
+            except Exception as exc:  # noqa: BLE001
+                log.debug("поле пресета %s не нормализовано PresetIn: %s",
+                          key, exc)
     try:
         normalized = _preset_fields(model_defaults)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.warning("не нормализованы поля пресета #%s: %s", pid, exc)
         normalized = {}
 
     fields = {}
@@ -4903,8 +5126,8 @@ def preset_file_delete(pid: int, fid: int, disk: int = 1):
     if disk:
         try:
             Path(row["path"]).unlink(missing_ok=True)
-        except Exception:  # noqa: BLE001
-            pass
+        except OSError as exc:
+            log.warning("файл пресета #%s не удалён с диска: %s", fid, exc)
     store.delete_preset_file(fid)
     return {"ok": True, "preset": store.preset(pid)}
 
@@ -5201,7 +5424,9 @@ def captions_preview(body: CaptionPreview):
         if body.account_id:
             try:
                 acc = store.account(int(body.account_id))
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                log.debug("аккаунт #%s не прочитан для предпросмотра тегов: %s",
+                          body.account_id, exc)
                 acc = None
         if acc and acc.get("hashtags"):
             pool = tagbank.pool_from_sources(pool, acc["hashtags"])

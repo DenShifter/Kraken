@@ -37,6 +37,7 @@ from typing import Any
 
 from . import ios_session as ios
 from .engines.api_engine import ios_user_agent
+from .tls import FORBIDDEN_HEADERS as _FORBIDDEN_IOS_HEADERS
 from .geo_locale import (apply_to_user_agent, locale_headers, norm_locale,
                          resolve_locale)
 
@@ -45,6 +46,7 @@ log = logging.getLogger("kraken.ios_upload")
 # Поля, которых в iOS-теле быть не должно.
 ANDROID_FIELDS = ("android_version", "android_release", "dpi", "resolution",
                   "android_device_id", "machine_id_android")
+_ANDROID_FIELD_NAMES = frozenset(field.lower() for field in ANDROID_FIELDS)
 
 # Сколько ждём транскодинг перед первым configure.
 # Нативное приложение приходит сюда через 3–6 секунд после окончания
@@ -75,9 +77,9 @@ def ios_configure_device(cl, token: str = "") -> dict:
     from_tok = ios.device_from_token(token) if token else {}
     dev = dict(getattr(cl, "device_settings", {}) or {})
 
-    model = str(from_tok.get("model") or dev.get("model") or "")
-    version = str(from_tok.get("ios_version") or dev.get("android_release")
-                  or "")
+    model = str(dev.get("model") or from_tok.get("model") or "")
+    version = str(dev.get("ios_version") or dev.get("android_release")
+                  or from_tok.get("ios_version") or "")
     out = {
         "manufacture": "Apple",
         "manufacturer": "Apple",
@@ -99,7 +101,7 @@ def scrub_payload(payload: dict) -> dict:
             return node
         if isinstance(node, dict):
             return {k: clean(v, depth + 1) for k, v in node.items()
-                    if k not in ANDROID_FIELDS}
+                    if str(k).strip().lower() not in _ANDROID_FIELD_NAMES}
         if isinstance(node, list):
             return [clean(v, depth + 1) for v in node]
         return node
@@ -136,6 +138,19 @@ def device_from_stored(account: dict) -> dict:
     dev = load("ios_device_json")
     ua = load("ios_ua_json")
     app = load("ios_app_json")
+    try:
+        account_dump = ios.dump_from_account(dict(account or {}))
+        out.update(ios.device_from_dump(account_dump))
+        token = str(account_dump.get("token") or (account or {}).get("ios_token") or "")
+        for key, value in ios.device_from_token(token).items():
+            if value and not out.get(key):
+                out[key] = value
+        for key, value in ios.uuids_from_token(token).items():
+            if value and not out.get(key):
+                out[key] = value
+    except Exception as exc:  # noqa: BLE001
+        log.debug("iOS: профиль устройства из нормализованного дампа не прочитан: %s",
+                  exc)
 
     # модель и версия ОС: сначала ua_profile, потом device, потом колонки
     model = (str(ua.get("device_model") or "").strip()
@@ -168,10 +183,13 @@ def device_from_stored(account: dict) -> dict:
     ).strip()
     if app_ver:
         out["app_version"] = app_ver
-    for key in ("build_number", "app_id", "bloks_version"):
+    for key in ("build_number", "bloks_version"):
         val = str(app.get(key) or "").strip()
         if val:
             out[key] = val
+    saved_app_id = str(app.get("app_id") or app.get("application_id") or "").strip()
+    if ios.is_ios_app_id(saved_app_id):
+        out["app_id"] = saved_app_id
     # билд бывает только в ua_profile
     if not out.get("build_number"):
         val = str(ua.get("build_number") or "").strip()
@@ -184,17 +202,14 @@ def device_from_stored(account: dict) -> dict:
     # Раньше отсюда брались только guid/pigeon_session/machine_id, и
     # phone_id/device_id/family_device_id терялись: клиент затем получал
     # сгенерированные значения, хотя в сессии лежали родные.
-    for key in ("guid", "family_device_id", "phone_id", "device_id",
-                "uuid", "advertising_id", "pigeon_session", "fb_anon_id",
-                "waterfall_id", "reg_flow_id", "aac_jid", "machine_id",
-                "cloud_trust"):
-        val = str(dev.get(key) or "").strip()
-        if val:
+    for key, val in ios.normalize_uuids(dev).items():
+        if key in ios.UUID_KEYS and val:
             out[key] = val
     return out
 
 
-def ua_from_stored(account: dict, fallback_device: dict | None = None) -> str:
+def ua_from_stored(account: dict, fallback_device: dict | None = None, *,
+                   strict: bool = False) -> str:
     """
     Строка User-Agent ровно из сохранённого ua_profile.
 
@@ -244,7 +259,8 @@ def ua_from_stored(account: dict, fallback_device: dict | None = None) -> str:
         return ""
     from .engines.api_engine import ios_user_agent, UserAgentError
     try:
-        ua = ios_user_agent(dev, locale=str(dev.get("locale") or "en_US"))
+        ua = ios_user_agent(dev, locale=str(dev.get("locale") or "en_US"),
+                            strict=strict)
     except UserAgentError:
         # версии приложения нет ни в одном поле — вызывающий возьмёт
         # готовый шаблон через _ua_with_fallback(), но в лог это попадёт
@@ -267,15 +283,10 @@ def ua_from_stored(account: dict, fallback_device: dict | None = None) -> str:
 # у Client свой base_headers не определён, он наследуется от миксина.
 _IOS_HEADERS_PATCHED = False
 
-# Android-only заголовки, которых у iOS-клиента не бывает. Capabilities,
-# connection type и Liger engine оставляем/нормализуем как native iOS.
-IOS_DROP_HEADERS = (
-    "X-IG-Android-ID",        # идентификатор Android-устройства
-    "X-IG-Bandwidth-Speed-KBPS",
-    "X-IG-Bandwidth-TotalBytes-B",
-    "X-IG-Bandwidth-TotalTime-MS",
-    "X-IG-Nav-Chain",
-)
+# The transport's final denylist is also applied at the legacy base-header
+# boundary. Native capabilities, connection type, and Liger remain allowed.
+IOS_DROP_HEADERS = tuple(_FORBIDDEN_IOS_HEADERS)
+_IOS_DROP_HEADER_NAMES = frozenset(name.lower() for name in IOS_DROP_HEADERS)
 
 
 def _patch_ios_base_headers() -> bool:
@@ -309,8 +320,8 @@ def _patch_ios_base_headers() -> bool:
             headers = dict(fget(self))
         except Exception:  # noqa: BLE001
             return {}
-        for bad in IOS_DROP_HEADERS:
-            headers.pop(bad, None)
+        headers = {key: value for key, value in headers.items()
+                   if str(key).strip().lower() not in _IOS_DROP_HEADER_NAMES}
         # None-значения (например X-MID до входа) не должны уходить в сеть
         # и ломать проверку «заголовки — scalar ASCII».
         clean = {}
@@ -342,16 +353,18 @@ def _drop_android_headers(cl) -> None:
         headers = getattr(getattr(cl, sess_name, None), "headers", None)
         if not headers:
             continue
-        for bad in IOS_DROP_HEADERS:
-            try:
-                headers.pop(bad, None)
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            for key in tuple(headers):
+                if str(key).strip().lower() in _IOS_DROP_HEADER_NAMES:
+                    headers.pop(key, None)
+        except Exception:  # noqa: BLE001
+            pass
     own = getattr(cl, "headers", None)
     if isinstance(own, dict):
-        for bad in IOS_DROP_HEADERS:
+        for key in tuple(own):
             try:
-                own.pop(bad, None)
+                if str(key).strip().lower() in _IOS_DROP_HEADER_NAMES:
+                    own.pop(key, None)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -391,11 +404,48 @@ _UUID_ATTRS = {
 
 
 def _apply_uuids(cl, uuids: dict) -> None:
-    """Родные uuids из сессии — 1-в-1, без перегенерации."""
-    if not uuids:
-        return
-    native = {str(k): str(v) for k, v in uuids.items()
+    """Apply native session IDs, removing Android-prefixed device aliases."""
+    native = {str(k): str(v) for k, v in (uuids or {}).items()
               if v is not None and not isinstance(v, (dict, list, tuple, set))}
+    native = ios.normalize_uuids(native)
+
+    current = getattr(cl, "uuids", None)
+    if isinstance(current, dict):
+        device_aliases = {"device_id", "guid", "uuid", "android_device_id"}
+        for key in tuple(current):
+            if (str(key).strip().lower() in device_aliases
+                    and str(current.get(key) or "").lower().startswith("android-")):
+                current.pop(key, None)
+        state = getattr(cl, "state", None)
+        if isinstance(state, dict):
+            state["uuids"] = dict(current)
+    for attr in ("android_device_id", "device_id", "guid", "uuid"):
+        current_id = str(getattr(cl, attr, "") or "")
+        if current_id.lower().startswith("android-"):
+            try:
+                setattr(cl, attr, "")
+            except Exception:  # noqa: BLE001
+                pass
+    header_bags = [getattr(cl, "headers", None)]
+    header_bags.extend(getattr(getattr(cl, name, None), "headers", None)
+                       for name in ("private", "public", "graphql"))
+    for headers in header_bags:
+        if headers is None:
+            continue
+        try:
+            for name in tuple(headers):
+                low_name = str(name).strip().lower()
+                value = str(headers.get(name) or "")
+                if (low_name == "x-ig-android-id"
+                        or (low_name in ("x-ig-device-id",
+                                         "x-ig-family-device-id",
+                                         "x-pigeon-session-id")
+                            and value.lower().startswith("android-"))):
+                    headers.pop(name, None)
+        except Exception:  # noqa: BLE001
+            pass
+    if not native:
+        return
     # NativeIosClient: uuids лежат в cl.uuids и state
     try:
         if hasattr(cl, "uuids") and hasattr(cl, "state"):
@@ -587,6 +637,7 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
     """
     token = ios.extract_token(token) or str(token or "")
     account = account or {}
+    strict_profile = bool(getattr(cl, "strict_fingerprint", False))
     dump = ios.dump_from_account(account)
     stored = device_from_stored(account)
     tok_dev = ios.device_from_token(token)
@@ -608,6 +659,7 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
         for key, value in (source or {}).items():
             if value and not uuids.get(key):
                 uuids[key] = str(value)
+    uuids = ios.normalize_uuids(uuids)
 
     model = str(stored.get("model") or tok_dev.get("model") or "").strip()
     ios_ver = str(stored.get("ios_version") or tok_dev.get("ios_version") or "").strip()
@@ -615,6 +667,17 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
     build = str(stored.get("build_number") or "").strip()
     ua_profile = dump.get("ua_profile") if isinstance(dump.get("ua_profile"), dict) else {}
     locale = str(stored.get("locale") or ua_profile.get("locale") or "")
+    if strict_profile and not norm_locale(locale):
+        candidate_ua = str(ios.ua_from_dump(dump).get("ua")
+                           or getattr(cl, "user_agent", "") or "")
+        match = re.search(
+            r";\s*iOS\s+[^;]+;\s*([^;]+);", candidate_ua,
+            re.IGNORECASE)
+        if match:
+            locale = norm_locale(match.group(1))
+        if not norm_locale(locale):
+            raise ValueError(
+                "неполный fingerprint iOS-сессии: отсутствует locale")
     # Локаль из KODA — настройка этого устройства и приоритетнее GeoIP.
     # Страну прокси используем только если в дампе locale отсутствует;
     # заголовки и User-Agent всегда согласуются с выбранным значением.
@@ -641,23 +704,56 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
                 if candidate and _language_matches(candidate, locale):
                     loc_headers["Accept-Language"] = candidate
                     break
-            saved_timezone = str(
-                ios.state_headers_from_dump(account).get("timezone_offset") or "")
-            if saved_timezone:
-                loc_headers["X-IG-Timezone-Offset"] = str(
-                    int(float(saved_timezone)))
         except Exception as exc:  # noqa: BLE001
-            log.debug("iOS: locale metadata из KODA не применились: %s", exc)
+            log.debug("iOS: Accept-Language из KODA не применился: %s", exc)
 
-    aid = str(app_id or "").strip() or ios.app_id_from_dump(dump) or ios.APP_ID_IOS
+    try:
+        state_profile = ios.state_headers_from_dump(account)
+    except Exception:  # noqa: BLE001
+        state_profile = {}
+    saved_timezone = state_profile.get("timezone_offset")
+    if saved_timezone is None or not str(saved_timezone).strip():
+        saved_timezone = stored.get("timezone_offset")
+    client_state = getattr(cl, "state", None)
+    if ((saved_timezone is None or not str(saved_timezone).strip())
+            and isinstance(client_state, dict)):
+        saved_timezone = client_state.get("timezone_offset")
+    has_saved_timezone = (saved_timezone is not None
+                          and bool(str(saved_timezone).strip()))
+    tz_name = str(stored.get("tz_name")
+                   or ios.ua_from_dump(dump).get("tz_name") or "").strip()
+    if has_saved_timezone:
+        try:
+            loc_headers["X-IG-Timezone-Offset"] = str(
+                int(float(saved_timezone)))
+        except (TypeError, ValueError) as exc:
+            if strict_profile:
+                raise ValueError(
+                    "невалидный timezone_offset в iOS fingerprint") from exc
+            log.debug("iOS: timezone_offset из KODA не применился: %s", exc)
+    elif tz_name:
+        loc_headers["X-IG-Timezone-Offset"] = str(
+            _tls.NativeIosClient._timezone_offset(
+                tz_name, loc_headers.get("X-IG-Timezone-Offset")))
+    elif strict_profile:
+        raise ValueError(
+            "неполный fingerprint iOS-сессии: отсутствует timezone")
 
-    ua = ua_from_stored(account, stored)
+    candidate_app_id = str(app_id or "").strip()
+    if not ios.is_ios_app_id(candidate_app_id):
+        candidate_app_id = ios.app_id_from_dump(dump)
+    aid = candidate_app_id or ios.APP_ID_IOS
+
+    ua = ua_from_stored(account, stored, strict=strict_profile)
     if not ua:
         ua = str(ios.ua_from_dump(dump).get("ua") or "").strip()
     ua_version = _app_version_from_user_agent(ua)
     if not app_ver and ua_version:
         app_ver = ua_version
     use_default_pair = not bool(app_ver)
+    if strict_profile and use_default_pair:
+        raise ValueError(
+            "неполный fingerprint iOS-сессии: отсутствует версия Instagram")
     if use_default_pair:
         # No version exists in KODA, the token, or its full UA: use Kraken's
         # existing native iOS app profile. The Bloks ID is not verified for
@@ -674,16 +770,23 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
 
     if not ua:
         device_for_ua = {
-            "model": model or "iPhone14,5",
-            "android_release": ios_ver or "17.5.1",
+            "model": model or ("" if strict_profile else "iPhone14,5"),
+            "android_release": ios_ver or ("" if strict_profile else "17.5.1"),
             "app_version": app_ver,
-            "resolution": stored.get("resolution") or "1170x2532",
+            "resolution": stored.get("resolution") or
+                          ("" if strict_profile else "1170x2532"),
+            "scale": stored.get("scale") or ("" if strict_profile else "3.00"),
+            "locale": locale,
             "version_code": (build or (_tls.DEFAULT_IOS_VERSION_CODE
-                                        if use_default_pair else "")),
+                                        if use_default_pair and not strict_profile
+                                        else "")),
         }
         try:
-            ua = ios_user_agent(device_for_ua, locale=locale)
+            ua = ios_user_agent(device_for_ua, locale=locale,
+                                strict=strict_profile)
         except Exception as exc:  # noqa: BLE001
+            if strict_profile:
+                raise
             log.debug("iOS: UA из дампа не собрался (%s)", exc)
             # Keep the selected app version even if KODA device fields are
             # incomplete; never fall back to a different app version.
@@ -857,28 +960,36 @@ def _clean_json_node(node, depth: int = 0):
         return node
     if isinstance(node, dict):
         return {k: _clean_json_node(v, depth + 1) for k, v in node.items()
-                if k not in ANDROID_FIELDS}
+                if str(k).strip().lower() not in _ANDROID_FIELD_NAMES}
     if isinstance(node, list):
         return [_clean_json_node(v, depth + 1) for v in node]
     return node
 
 
-def _restore_uuids(node: dict, token: str) -> None:
-    """Возвращает в тело родные `_uuid` / `device_id` из сессии."""
+def _restore_uuids(node: dict, token: str, cl=None) -> None:
+    """Restore account-session IDs, preferring the normalized client profile."""
     tok = ios.extract_token(token) or str(token or "")
     native = ios.uuids_from_token(tok) if tok else {}
+    saved = getattr(cl, "_kraken_ios_uuids", {}) if cl is not None else {}
+    if isinstance(saved, dict):
+        native.update(ios.normalize_uuids(saved))
+    native = ios.normalize_uuids(native)
     if not isinstance(node, dict):
         return
-    if native.get("uuid"):
-        node["_uuid"] = str(native["uuid"])
-    if native.get("device_id"):
-        node["device_id"] = str(native["device_id"])
+    device_id = (native.get("device_id") or native.get("guid")
+                 or native.get("uuid"))
+    phone_id = native.get("phone_id") or device_id
+    if device_id:
+        node["_uuid"] = str(device_id)
+    if phone_id:
+        node["device_id"] = str(phone_id)
 
 
 def _removed_fields(before: dict, after: dict) -> list[str]:
-    old = json.dumps(before, ensure_ascii=False)
-    new = json.dumps(after, ensure_ascii=False)
-    return [f for f in ANDROID_FIELDS if f'"{f}"' in old and f'"{f}"' not in new]
+    old = json.dumps(before, ensure_ascii=False).lower()
+    new = json.dumps(after, ensure_ascii=False).lower()
+    return [f for f in ANDROID_FIELDS
+            if f'"{f.lower()}"' in old and f'"{f.lower()}"' not in new]
 
 
 def _clean_encoded_body(body: str, cl, token: str):
@@ -920,7 +1031,7 @@ def _clean_encoded_body(body: str, cl, token: str):
             obj["device"] = ios_configure_device(cl, token)
         except Exception:  # noqa: BLE001
             pass
-        _restore_uuids(obj, token)
+        _restore_uuids(obj, token, cl)
         removed.extend(_removed_fields(json.loads(before), obj))
         new_json = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
         pair[1] = prefix + quote(new_json, safe="")
@@ -936,7 +1047,7 @@ def _clean_body(data, cl, token: str):
             cleaned["device"] = ios_configure_device(cl, token)
         except Exception:  # noqa: BLE001
             pass
-        _restore_uuids(cleaned, token)
+        _restore_uuids(cleaned, token, cl)
         return cleaned, _removed_fields(data, cleaned)
     if isinstance(data, str) and "=" in data:
         return _clean_encoded_body(data, cl, token)
@@ -1109,9 +1220,9 @@ def assert_payload(payload: dict, token: str = "") -> dict:
     совпали с Base64-сессией 1-в-1.
     """
     problems: list[str] = []
-    blob = json.dumps(payload, ensure_ascii=False)
+    blob = json.dumps(payload, ensure_ascii=False).lower()
     for field in ANDROID_FIELDS:
-        if f'"{field}"' in blob:
+        if f'"{field.lower()}"' in blob:
             problems.append(f"в теле осталось поле {field}")
 
     tok = ios.extract_token(token) or str(token or "")
@@ -1142,22 +1253,26 @@ def assert_payload(payload: dict, token: str = "") -> dict:
 # сетевого обрыва; новую загрузку начинаем сразу с полного тела и Offset=0.
 
 
-def cover_entity_name(upload_id: str, rand: str = "") -> str:
-    """
-    Имя сущности обложки: `{upload_id}_0_{rand}`.
+def _flag_is_on(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
 
-    Префикс `upload_id` обязателен — по нему сервер связывает обложку с
-    роликом; суффикс `_0_` — индекс сегмента, дальше случайный хвост.
-    """
-    tail = str(rand or "").strip() or uuid.uuid4().hex[:13]
-    return f"{upload_id}_0_{tail}"
+
+def cover_entity_name(upload_id: str, rand: str = "") -> str:
+    """Use the same extension-free rupload entity for video and cover."""
+    del rand  # retained for callers of the older helper signature
+    return f"fb_uploader_{upload_id}"
 
 
 def upload_cover(cl, upload_id: str, image_bytes: bytes,
                  video_meta: dict | None = None) -> dict:
     """Шаг 2 — обложка Reels: бинарный POST `/rupload_igphoto/{entity}`."""
     name = cover_entity_name(upload_id)
-    return cl.upload_photo(name, image_bytes, upload_id, video_meta)
+    # Passing even an empty metadata dict marks this as a Reel cover (rather
+    # than a standalone photo upload) for the native rupload parameter schema.
+    return cl.upload_photo(name, image_bytes, upload_id,
+                           dict(video_meta or {}))
 
 
 def upload_video_native(cl, upload_id: str, video_bytes: bytes,
@@ -1250,8 +1365,9 @@ def _is_transcode_pending(exc: Exception) -> bool:
 
 
 def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
-                  cover_bytes: bytes = b"", upload_id: str = "",
-                  waterfall_id: str = "", session_uuids: dict | None = None,
+                  cover_bytes: bytes = b"", cover_enabled: bool | None = None,
+                  upload_id: str = "", waterfall_id: str = "",
+                  session_uuids: dict | None = None,
                   transcode_wait=TRANSCODE_WAIT,
                   configure_attempts: int = 5,
                   show_in_grid=None, tz_name: str = "") -> dict:
@@ -1261,24 +1377,30 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
     Порядок:
       1. `upload_id` = строка миллисекунд, `waterfall_id` = uuid4;
       2. полный бинарный POST видео с Offset=0;
-      3. бинарный POST обложки с тем же `upload_id`;
+      3. бинарный POST обложки с тем же `upload_id`, только если cover toggle on;
       4. GET возможен только как resume fallback после сетевого обрыва;
       5. пауза транскодинга 3–6 с, затем configure с ограниченными ретраями.
 
     JSON-ручка `/upload_settings/` не вызывается; новая загрузка не делает
-    preflight GET и сразу отправляет бинарные данные.
+    preflight GET и сразу отправляет бинарные данные. Если `cover_enabled`
+    не задан, наличие `cover_bytes` трактуется как включённый cover toggle.
     """
     uid = str(upload_id or "").strip() or make_upload_id()
     wf = str(waterfall_id or "").strip() or str(uuid.uuid4())
     meta = dict(video_meta or {})
+    cover_wanted = (bool(cover_bytes) if cover_enabled is None
+                    else _flag_is_on(cover_enabled))
     cover = cover_bytes or b""
-    if not cover:
+    if cover_wanted and not cover:
         cover = extract_cover_frame(video_bytes)
+    if cover_wanted and not cover:
+        raise ValueError("cover toggle is on, but no cover image is available")
 
-    # Сначала отправляем само видео, затем связанную тем же upload_id
-    # обложку. Ни один шаг не использует веб-`/upload_settings/`.
+    # Сначала отправляем само видео, затем — только включённую обложку,
+    # связанную тем же upload_id. Ни один шаг не использует веб-ручку.
     upload_video_native(cl, uid, video_bytes, meta, wf)
-    upload_cover(cl, uid, cover, meta)
+    if cover_wanted:
+        upload_cover(cl, uid, cover, meta)
 
     try:
         low = float(transcode_wait[0])
@@ -1311,7 +1433,8 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
 
 
 def upload_reel(cl, *, upload_id: str, video_bytes: bytes,
-                cover_bytes: bytes, caption: str, video_meta: dict,
+                caption: str, video_meta: dict, cover_bytes: bytes = b"",
+                cover_enabled: bool | None = None,
                 transcode_wait=TRANSCODE_WAIT, show_in_grid=None,
                 tz_name: str = "") -> dict:
     """
@@ -1323,5 +1446,6 @@ def upload_reel(cl, *, upload_id: str, video_bytes: bytes,
     """
     return publish_reels(cl, video_bytes=video_bytes, caption=caption,
                          video_meta=video_meta, cover_bytes=cover_bytes,
-                         upload_id=upload_id, transcode_wait=transcode_wait,
+                         cover_enabled=cover_enabled, upload_id=upload_id,
+                         transcode_wait=transcode_wait,
                          show_in_grid=show_in_grid, tz_name=tz_name)

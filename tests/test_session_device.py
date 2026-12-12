@@ -13,6 +13,7 @@ Base64-сессии лежал родной iPhone11,6 на iOS 16.4.1.
 import base64
 import json
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -151,8 +152,8 @@ settings_auto = {
     "ig_version": "auto",
     "tls_mode": "ios",
 }
-sessions = Path("/tmp/kr_test_session_device")
-sessions.mkdir(parents=True, exist_ok=True)
+sessions_tmp = tempfile.TemporaryDirectory(prefix="kr_test_session_device_")
+sessions = Path(sessions_tmp.name)
 
 e1 = ApiEngine(acc1, sessions / "a1",
                "http://u:p@127.0.0.1:8000", dict(settings_auto))
@@ -168,8 +169,10 @@ check(dev1.get("app_version") == "456.0.0.36.62", "движок 1: IG из се�
       dev1.get("app_version"))
 check(dev1.get("phone_id") == "11111111-2222-3333-4444-555555555555",
       "движок 1: phone_id 1-в-1", str(dev1.get("phone_id"))[:20])
-check(dev1.get("device_id") == "android-aaaa1111bbbb2222",
-      "движок 1: device_id 1-в-1", dev1.get("device_id"))
+check(dev1.get("device_id") == "GUID-AAAA"
+      and not str(dev1.get("device_id") or "").lower().startswith("android-"),
+      "движок 1: Android device_id отброшен, сохранён iOS guid",
+      dev1.get("device_id"))
 check(dev1.get("resolution") == "1242x2688", "движок 1: экран из сессии",
       dev1.get("resolution"))
 check(dev1.get("tz_name") == "America/New_York", "движок 1: таймзона",
@@ -329,4 +332,5 @@ if FAIL:
     for f in FAIL:
         print(f"    · {f}")
 print("=" * 70)
+sessions_tmp.cleanup()
 sys.exit(1 if FAIL else 0)

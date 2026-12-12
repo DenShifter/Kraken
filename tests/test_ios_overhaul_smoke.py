@@ -782,7 +782,7 @@ def _check_rupload_headers(account: dict) -> None:
     try:
         client.upload_video("fb_uploader_RU-HEADER-TEST-1", b"video-bytes",
                             upload_id, "waterfall-test", meta)
-        client.upload_photo("RU-HEADER-TEST-1_0_cover", b"jpeg-bytes",
+        client.upload_photo("fb_uploader_RU-HEADER-TEST-1", b"jpeg-bytes",
                             upload_id, meta)
     finally:
         client.private.close()
@@ -801,8 +801,7 @@ def _check_rupload_headers(account: dict) -> None:
     assert photo_calls[0]["url"].rsplit("/", 1)[-1] == _header(
         photo_calls[0]["kwargs"].get("headers", {}), "X-Entity-Name")
 
-    common = {"media_type", "upload_id", "upload_media_width",
-              "upload_media_height", "image_compression"}
+    common = {"media_type", "upload_id", "image_compression", "retry_context"}
     for label, calls in (("video", video_calls), ("photo", photo_calls)):
         for call in calls:
             raw = _header(call["kwargs"].get("headers", {}),
@@ -811,12 +810,20 @@ def _check_rupload_headers(account: dict) -> None:
             params = json.loads(raw)
             assert common <= params.keys(), (label, call["method"], params)
             assert params["upload_id"] == upload_id, params
+            # The cover JPEG is attached to a Reels/video upload, unlike an
+            # independent photo/avatar request which uses media_type=1.
             assert params["media_type"] == "2", params
-            assert params["upload_media_width"] == "1080", params
-            assert params["upload_media_height"] == "1920", params
-            assert "xsharing_user_ids" not in params, params
+            retry = json.loads(params["retry_context"])
+            assert retry == {"num_step_auto_retry": 0, "num_reupload": 0,
+                             "num_step_manual_retry": 0}, retry
             compression = json.loads(params["image_compression"])
             assert compression.get("lib_name") == "ios", compression
+            assert params["upload_media_width"] == "1080", params
+            assert params["upload_media_height"] == "1920", params
+            if label == "video":
+                assert params["xsharing_user_ids"] == "[]", params
+            else:
+                assert "xsharing_user_ids" not in params, params
             headers = call["kwargs"].get("headers", {})
             expected_bytes = (b"video-bytes" if label == "video"
                               else b"jpeg-bytes")
@@ -968,7 +975,7 @@ def _check_reels_cover_and_202_retry(account: dict) -> None:
     assert result["status"] == "ok", result
     assert [row[0] for row in uploads] == ["video", "cover"], uploads
     assert uploads[0][2] == uid, uploads
-    assert uploads[1][2] == uid and uploads[1][1].startswith(uid + "_0_"), uploads
+    assert uploads[1][2] == uid and uploads[1][1] == "fb_uploader_" + uid, uploads
     assert configure_ids == [uid, uid, uid], configure_ids
     assert len(responses.calls) == 3, responses.calls
 

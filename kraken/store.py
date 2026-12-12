@@ -4,25 +4,49 @@ from __future__ import annotations
 import json
 import logging
 import random
+import re
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 
-def normalize_log_text(value: Any) -> str:
-    """Repair legacy UTF-8/cp1251 mojibake before persisting a log."""
-    text = str(value or "")
-    if "Р" not in text and "С" not in text:
-        return text
+_LEGACY_MOJIBAKE_PAIR = re.compile(r"[РС][\u0400-\u04ff]")
+_LEGACY_TEXT_FIELDS = frozenset({"message", "error", "status_detail", "detail"})
+
+
+def _decode_legacy_text(value: Any) -> Any:
+    """Decode strongly recognizable UTF-8-as-CP1251 text from old DB rows.
+
+    This is intentionally a read-only compatibility shim. New log writes keep
+    the caller's Unicode text unchanged; only legacy human-readable fields are
+    repaired as rows are returned from SQLite.
+    """
+    if not isinstance(value, str):
+        return value
+    markers = len(_LEGACY_MOJIBAKE_PAIR.findall(value))
+    if markers < 4:
+        return value
     try:
-        fixed = text.encode("cp1251").decode("utf-8")
+        decoded = value.encode("cp1251").decode("utf-8")
     except (UnicodeEncodeError, UnicodeDecodeError):
-        return text
-    score = lambda s: s.count("Р") + s.count("С")
-    return fixed if score(fixed) < score(text) else text
+        return value
+    if len(_LEGACY_MOJIBAKE_PAIR.findall(decoded)) >= markers:
+        return value
+    return decoded
+
+
+def _decode_legacy_row(row: Any) -> dict:
+    """Return one SQLite row with legacy log fields decoded on read."""
+    data = dict(row)
+    for field in _LEGACY_TEXT_FIELDS:
+        if field in data:
+            data[field] = _decode_legacy_text(data[field])
+    return data
+
 
 log = logging.getLogger("kraken.store")
 
@@ -136,6 +160,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     engine       TEXT DEFAULT '',
     upload_sec   REAL DEFAULT 0,
     verified     INTEGER DEFAULT 0,
+    config_id    INTEGER DEFAULT 0,
     preset_id    INTEGER DEFAULT 0,
     error        TEXT,
     created_at   REAL,
@@ -444,6 +469,15 @@ CREATE TABLE IF NOT EXISTS tagset_uses (
 );
 """
 
+# Legacy tables may exist without columns used by schema indexes. Create base
+# tables first, run the additive migrations, then create the indexes.
+_SCHEMA_INDEX_STATEMENT = re.compile(
+    r"(?ims)^[ \t]*CREATE\s+(?:UNIQUE\s+)?INDEX\b.*?;")
+_SCHEMA_TABLE_DDL = _SCHEMA_INDEX_STATEMENT.sub("", SCHEMA)
+_SCHEMA_INDEX_DDL = "\n".join(
+    match.group(0).strip()
+    for match in _SCHEMA_INDEX_STATEMENT.finditer(SCHEMA))
+
 DEFAULT_SETTINGS: dict[str, str] = {
     "concurrency": "2",
     "upload_mode": "clip",
@@ -563,7 +597,8 @@ def photo_sig_ncc(a: str, b: str) -> float | None:
         if va.size != vb.size or va.size == 0:
             return None
         return float(np.dot(va, vb) / va.size)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.debug("сравнение подписи фото пропущено: %s", exc)
         return None
 
 class Store:
@@ -574,6 +609,7 @@ class Store:
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
         self._lock = threading.RLock()
+        self._task_context_local = threading.local()
         Store._ACTIVE = self
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -586,7 +622,7 @@ class Store:
             # прогнать SCHEMA, CREATE TABLE IF NOT EXISTS создаст пустую
             # accounts, и данные останутся в accounts_old.
             self.db_report = {"restored": dbaudit.restore_old_tables(self.conn)}
-            self.conn.executescript(SCHEMA)
+            self.conn.executescript(_SCHEMA_TABLE_DDL)
 
             # ---- АВТОЛЕЧЕНИЕ, ФАЗА 2 (после схемы) ----
             # Теперь все таблицы точно существуют: чиним FOREIGN KEY, которые
@@ -599,6 +635,7 @@ class Store:
                     or self.db_report.get("restored")):
                 log.warning("БД вылечена при старте: %s", self.db_report)
             self._migrate()
+            self.conn.executescript(_SCHEMA_INDEX_DDL)
             self.cleanup_orphaned_jobs()
             for k, v in DEFAULT_SETTINGS.items():
                 self.conn.execute(
@@ -666,8 +703,9 @@ class Store:
             log.warning("миграция accounts.name: %s", exc)
             try:
                 self.conn.rollback()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as rollback_exc:  # noqa: BLE001
+                log.debug("rollback миграции accounts.name не выполнен: %s",
+                          rollback_exc)
 
     def _rebuild_accounts_without_unique(self) -> None:
         """Пересобирает accounts без UNIQUE(name), сохраняя ВСЕ колонки.
@@ -780,16 +818,26 @@ class Store:
             # результата залива падала на отсутствующей колонке.
             # task_id — защита от повторного залива одной и той же
             # уникализированной копии (SHA-256 готового файла).
-            "jobs": {"engine": "TEXT DEFAULT ''",
+            "jobs": {"status": "TEXT DEFAULT 'pending'",
+                     "attempts": "INTEGER DEFAULT 0",
+                     "scheduled_at": "REAL",
+                     "started_at": "REAL",
+                     "published_at": "REAL",
+                     "media_pk": "TEXT",
+                     "media_code": "TEXT",
+                     "engine": "TEXT DEFAULT ''",
                      "upload_sec": "REAL DEFAULT 0",
                      "verified": "INTEGER DEFAULT 0",
+                     "config_id": "INTEGER DEFAULT 0",
                      "preset_id": "INTEGER DEFAULT 0",
                      "task_id": "INTEGER DEFAULT 0",
                      "creative_ids": "TEXT DEFAULT '[]'",
                      "total_count": "INTEGER DEFAULT 1",
                      "completed_count": "INTEGER DEFAULT 0",
+                     "error": "TEXT",
+                     "created_at": "REAL",
             # force_now: ручной запуск без ожидания (см. CREATE TABLE)
-            "force_now": "INTEGER DEFAULT 0"},
+                     "force_now": "INTEGER DEFAULT 0"},
             "media_stats": {"engine": "TEXT DEFAULT ''"},
             "published_history": {"ready_sha256": "TEXT DEFAULT ''",
                                   # перцептивный хеш готового файла:
@@ -806,6 +854,11 @@ class Store:
                                   "preset_id": "INTEGER DEFAULT 0",
                                   "is_post": "INTEGER DEFAULT 1"},
             "accounts": {"engine": "TEXT DEFAULT 'api'",
+                         "password": "TEXT DEFAULT ''",
+                         "proxy_id": "INTEGER REFERENCES proxies(id) ON DELETE SET NULL",
+                         "enabled": "INTEGER DEFAULT 1",
+                         "posts_per_day": "INTEGER DEFAULT 3",
+                         "created_at": "REAL",
                          "cookies": "TEXT DEFAULT ''",
                          # Платформа аккаунта: ios | android.
                          # ios = СТРОГО нативный Apple iOS API: никаких
@@ -839,6 +892,7 @@ class Store:
                          "hashtags": "TEXT DEFAULT ''",
                          "rotate_proxy": "INTEGER DEFAULT 1",
                          "anti_profile": "TEXT DEFAULT ''",
+                         "status": "TEXT DEFAULT 'new'",
                          "status_detail": "TEXT DEFAULT ''",
                          "cooldown_until": "REAL DEFAULT 0",
                          "errors_today": "INTEGER DEFAULT 0",
@@ -903,7 +957,23 @@ class Store:
                         "status": "TEXT DEFAULT 'unknown'",
                         "latency_ms": "INTEGER",
                         "created_at": "REAL"},
-            "presets": {"video_folder": "TEXT DEFAULT ''",
+            "presets": {"media_type": "TEXT DEFAULT 'reels'",
+                        "posts_per_acc": "INTEGER DEFAULT 4",
+                        "files_per_acc": "INTEGER DEFAULT 1",
+                        "pause_min": "INTEGER DEFAULT 240",
+                        "pause_max": "INTEGER DEFAULT 420",
+                        "caption": "TEXT DEFAULT ''",
+                        "caption_on": "INTEGER DEFAULT 1",
+                        "delete_used": "INTEGER DEFAULT 0",
+                        "cover_on": "INTEGER DEFAULT 0",
+                        "covers_per_acc": "INTEGER DEFAULT 0",
+                        "delete_covers": "INTEGER DEFAULT 0",
+                        "uniq_on": "INTEGER DEFAULT 0",
+                        "uniq_policy": "TEXT DEFAULT 'always'",
+                        "warmup_on": "INTEGER DEFAULT 1",
+                        "created_at": "REAL",
+                        "updated_at": "REAL",
+                        "video_folder": "TEXT DEFAULT ''",
                         "cover_folder": "TEXT DEFAULT ''",
                         "story_folder": "TEXT DEFAULT ''",
                         # фото-посты / карусели: своя папка и число слайдов
@@ -986,6 +1056,7 @@ class Store:
                         "profile_name_on": "INTEGER DEFAULT 0",
                         "profile_name_template": "TEXT DEFAULT ''",
                         "bio_mode": "TEXT DEFAULT 'template'",
+                        "bio_on": "INTEGER DEFAULT 0",
                         "bio_template": "TEXT DEFAULT ''",
                         # ---------- первый комментарий (Волна 5) ----------
                         "cta_on": "INTEGER DEFAULT 0",
@@ -1004,7 +1075,6 @@ class Store:
                         "pro_category": "TEXT DEFAULT 'Digital Creator'",
                         # --- формат публикации ---
                         "post_format": "TEXT DEFAULT 'reels'",     # reels | photo | carousel
-                        "photo_folder": "TEXT DEFAULT ''",
                         "carousel_min": "INTEGER DEFAULT 2",
                         "carousel_max": "INTEGER DEFAULT 5",
                         "carousel_order": "TEXT DEFAULT 'random'",  # random | sequential
@@ -1060,7 +1130,9 @@ class Store:
             try:
                 have = {r[1] for r in
                         self.conn.execute(f"PRAGMA table_info({table})")}
-            except sqlite3.Error:
+            except sqlite3.Error as exc:
+                log.debug("схема %s недоступна при миграции колонок: %s",
+                          table, exc)
                 continue
             if not have:
                 continue
@@ -1233,6 +1305,7 @@ class Store:
                 " engine       TEXT DEFAULT '',"
                 " upload_sec   REAL DEFAULT 0,"
                 " verified     INTEGER DEFAULT 0,"
+                " config_id    INTEGER DEFAULT 0,"
                 " preset_id    INTEGER DEFAULT 0,"
                 " task_id      INTEGER DEFAULT 0,"
                 " force_now    INTEGER DEFAULT 0,"
@@ -1243,7 +1316,7 @@ class Store:
                          "total_count", "completed_count", "status",
                          "attempts", "scheduled_at", "started_at",
                          "published_at", "media_pk", "media_code", "engine",
-                         "upload_sec", "verified", "preset_id", "task_id",
+                         "upload_sec", "verified", "config_id", "preset_id", "task_id",
                          "force_now", "error", "created_at"}
             copy_cols = [c for c in cols if c in supported]
             collist = ", ".join(f'"{c}"' for c in copy_cols)
@@ -1362,38 +1435,67 @@ class Store:
 
     # ---------------- пошаговый лог ----------------
 
+    def _task_context(self):
+        """Thread-local routing for worker steps; never shared across jobs."""
+        local = getattr(self, "_task_context_local", None)
+        if local is None:
+            local = threading.local()
+            self._task_context_local = local
+        return local
+
+    @contextmanager
+    def task_context(self, task_id: int | None):
+        """Route implicit ``step`` log entries to this job's task only.
+
+        The context is thread-local because Store is shared by the runner's
+        worker pool. An active context with task_id 0 intentionally disables
+        task-log routing for legacy/manual jobs instead of inheriting another
+        worker's task ID.
+        """
+        local = self._task_context()
+        was_active = bool(getattr(local, "active", False))
+        previous_id = getattr(local, "task_id", 0)
+        local.active = True
+        local.task_id = int(task_id or 0)
+        try:
+            yield
+        finally:
+            if was_active:
+                local.active = True
+                local.task_id = previous_id
+            else:
+                for name in ("active", "task_id"):
+                    if hasattr(local, name):
+                        delattr(local, name)
+
     def step(self, account_id: int | None, message: str, *,
              stage: str = "", job_id: int | None = None,
              level: str = "info", task_id: int | None = None) -> None:
         """
         Мелкий шаг прогресса — виден в GUI в реальном времени.
 
-        Если шаг принадлежит конкретному заданию (task_id задан или в
-        хранилище стоит «текущее задание»), строка дублируется в task_logs.
-        Так у каждого запуска получается СВОЙ изолированный лог, и в
-        терминале задания не мешаются строки прошлых прогонов.
+        Если task_id передан явно или текущий поток воркера находится в
+        task_context, строка дублируется в лог именно этого задания. Store
+        не держит общий указатель «текущее задание»: параллельные jobs не
+        должны направлять строки друг другу.
         """
-        # Тот же ремонт mojibake, что и в task_log: строка шага попадает
-        # и в «Логи» (steps), и в лог задания. Без ремонта в общей ленте
-        # оставался мусор вместо русского текста.
+        message = str(message or "")
         self._exec(
             "INSERT INTO steps (account_id, job_id, stage, message, level,"
             " created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (account_id, job_id, stage, normalize_log_text(message)[:500],
-             level, time.time()))
+            (account_id, job_id, stage, message[:500], level, time.time()))
         # держим последние 2000, чтобы база не пухла
         self._exec("DELETE FROM steps WHERE id < (SELECT MAX(id) - 2000 FROM steps)")
 
-        tid = task_id if task_id is not None else getattr(self, "current_task_id", None)
+        if task_id is not None:
+            tid = int(task_id or 0)
+        else:
+            local = self._task_context()
+            tid = (int(getattr(local, "task_id", 0) or 0)
+                   if getattr(local, "active", False) else 0)
         if tid and not self._task_exists(tid):
-            # Задание удалили, а store.current_task_id продолжал на него
-            # ссылаться. Тогда ЛЮБОЙ шаг — например, шаг движка при ручной
-            # проверке аккаунта — падал с `FOREIGN KEY constraint failed`
-            # на вставке в task_logs, и проверка отвечала ошибкой базы.
-            if task_id is None:
-                self.current_task_id = None
             log.warning("шаг не в лог задания: задания #%s больше нет", tid)
-            tid = None
+            tid = 0
         if tid:
             login = ""
             if account_id:
@@ -1437,6 +1539,9 @@ class Store:
         data["name"] = name
         data["created_at"] = now
         data["updated_at"] = now
+        unknown = set(data) - (self._column_names("presets") - {"id"})
+        if unknown:
+            raise ValueError("unknown presets columns: " + ", ".join(sorted(unknown)))
         cols = ", ".join(data)
         marks = ", ".join("?" for _ in data)
         try:
@@ -1444,9 +1549,10 @@ class Store:
                 f"INSERT INTO presets ({cols}) VALUES ({marks})",
                 tuple(data.values()))
             return int(cur.lastrowid) if cur and cur.lastrowid else None
-        except sqlite3.IntegrityError:
+        except sqlite3.IntegrityError as exc:
             # незакрытая транзакция заблокировала бы запись во всей базе
             self.conn.rollback()
+            log.debug("конфликт данных при создании пресета %r: %s", name, exc)
             return None
 
     def presets(self) -> list[dict]:
@@ -1470,6 +1576,10 @@ class Store:
     def update_preset(self, pid: int, **fields) -> None:
         if not fields:
             return
+        allowed = self._column_names("presets") - {"id", "created_at", "updated_at"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError("unknown presets columns: " + ", ".join(sorted(unknown)))
         fields["updated_at"] = time.time()
         sets = ", ".join(f"{k} = ?" for k in fields)
         self._exec(f"UPDATE presets SET {sets} WHERE id = ?",
@@ -1567,21 +1677,30 @@ class Store:
         if "preset_id" in data:
             data["preset_id"] = self._fk_or_none(
                 "presets", data["preset_id"], "configs.preset_id")
+        unknown = set(data) - (self._column_names("configs") - {"id"})
+        if unknown:
+            raise ValueError("unknown configs columns: " + ", ".join(sorted(unknown)))
         cols = ", ".join(data)
         marks = ", ".join("?" for _ in data)
         try:
             cur = self._exec(f"INSERT INTO configs ({cols}) VALUES ({marks})",
                              tuple(data.values()))
             return int(cur.lastrowid) if cur and cur.lastrowid else None
-        except sqlite3.IntegrityError:
+        except sqlite3.IntegrityError as exc:
             # без отката транзакция остаётся открытой и вешает запись в БД
             # до перезапуска процесса — вся программа делается «только для чтения»
             self.conn.rollback()
+            log.debug("конфликт данных при создании конфигурации %r: %s",
+                      name, exc)
             return None
 
     def update_config(self, cid: int, **fields) -> None:
         if not fields:
             return
+        allowed = self._column_names("configs") - {"id", "created_at", "updated_at"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError("unknown configs columns: " + ", ".join(sorted(unknown)))
         fields["updated_at"] = time.time()
         if "preset_id" in fields:
             fields["preset_id"] = self._fk_or_none(
@@ -1747,12 +1866,25 @@ class Store:
 
     def _all(self, sql: str, params: tuple = ()) -> list[dict]:
         with self._lock:
-            return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+            return [_decode_legacy_row(r)
+                    for r in self.conn.execute(sql, params).fetchall()]
 
     def _one(self, sql: str, params: tuple = ()) -> dict | None:
         with self._lock:
             row = self.conn.execute(sql, params).fetchone()
-            return dict(row) if row else None
+            return _decode_legacy_row(row) if row else None
+
+    def _column_names(self, table: str) -> set[str]:
+        """Return live schema columns for a fixed set of dynamic-write tables."""
+        if table not in {"presets", "configs"}:
+            raise ValueError(f"dynamic column lookup is not allowed for {table!r}")
+        with self._lock:
+            try:
+                return {str(row[1]) for row in
+                        self.conn.execute(f"PRAGMA table_info({table})")}
+            except sqlite3.Error as exc:
+                log.error("не смог прочитать колонки %s: %s", table, exc)
+                raise
 
     # ------------------------------------------------------------
     # Внешние ключи: база не должна падать на НЕСУЩЕСТВУЮЩЕМ родителе.
@@ -1797,7 +1929,8 @@ class Store:
             return self.conn.execute(
                 f"SELECT 1 FROM {table} WHERE id = ?", (int(row_id),)
             ).fetchone() is not None
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            log.debug("проверка FK %s#%s не удалась: %s", table, row_id, exc)
             return False
 
     def _fk_or_none(self, table: str, value: Any, label: str = "") -> int | None:
@@ -1910,7 +2043,7 @@ class Store:
     def task(self, tid: int) -> dict | None:
         r = self.conn.execute("SELECT * FROM tasks WHERE id = ?",
                               (tid,)).fetchone()
-        return dict(r) if r else None
+        return _decode_legacy_row(r) if r else None
 
     def tasks(self, limit: int = 50, recount: bool = True) -> list[dict]:
         """
@@ -1930,7 +2063,7 @@ class Store:
         Это единственный источник правды: задачи живут в jobs, а не в
         счётчиках.
         """
-        rows = [dict(r) for r in self.conn.execute(
+        rows = [_decode_legacy_row(r) for r in self.conn.execute(
             "SELECT * FROM tasks ORDER BY id DESC LIMIT ?",
             (int(limit),)).fetchall()]
         if not recount:
@@ -1955,7 +2088,9 @@ class Store:
                     " SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END)"
                     "   AS skip"
                     " FROM jobs WHERE task_id = ?", (tid,))
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                log.debug("пересчёт задания #%s по jobs не выполнен: %s",
+                          tid, exc)
                 continue
             if not stats:
                 continue
@@ -2015,10 +2150,8 @@ class Store:
                 " AND status = 'cancelled'", (int(tid),))
             self.conn.execute("DELETE FROM task_logs WHERE task_id = ?", (tid,))
             self.conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
-            # Сбрасываем «текущее задание», иначе store.step() после удаления
-            # пытался бы писать в task_logs удалённой задачи и падал на FK.
-            if getattr(self, "current_task_id", None) == int(tid):
-                self.current_task_id = None
+            # Worker task routing is thread-local; deleting a task does not
+            # mutate another worker's log context.
             self.conn.commit()
 
     def cleanup_orphaned_jobs(self) -> int:
@@ -2062,7 +2195,7 @@ class Store:
         # второстепенная часть, а проверка/залив должны продолжаться.
         if not self._task_exists(tid):
             return
-        message = normalize_log_text(message)
+        message = str(message or "")
         self._exec(
             "INSERT INTO task_logs (task_id, level, account_login, message,"
             " is_detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -2078,9 +2211,9 @@ class Store:
         after_id — отдаём только новые строки (для живого терминала):
         фронт запоминает последний id и не перерисовывает весь список.
         """
-        return [dict(r) for r in self.conn.execute(
+        return self._all(
             "SELECT * FROM task_logs WHERE task_id = ? AND id > ?"
-            " ORDER BY id LIMIT ?", (tid, int(after_id), int(limit))).fetchall()]
+            " ORDER BY id LIMIT ?", (tid, int(after_id), int(limit)))
 
     def clear_task_logs(self, tid: int) -> None:
         self._exec("DELETE FROM task_logs WHERE task_id = ?", (tid,))
@@ -2104,7 +2237,8 @@ class Store:
             for r in rows:
                 if r["l"]:
                     out[r["l"]] = int(r["n"] or 0)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("счётчики публикаций не прочитаны: %s", exc)
             return {}
         return out
 
@@ -2391,7 +2525,9 @@ class Store:
                 try:
                     from . import ios_session as _ios_session
                     session_ok = bool(_ios_session.status_for_ios(token)[0])
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("native-токен аккаунта %s не проверен: %s",
+                              username, exc)
                     session_ok = False
         else:
             session_ok = bool(session_ok_value)
@@ -2646,9 +2782,11 @@ class Store:
                  size_mb, time.time()),
             )
             return int(cur.lastrowid)
-        except sqlite3.IntegrityError:
+        except sqlite3.IntegrityError as exc:
             # незакрытая транзакция заблокировала бы запись во всей базе
             self.conn.rollback()
+            log.debug("креатив %s уже есть или не прошёл проверку БД: %s",
+                      str(file_hash or "")[:12], exc)
             return None
 
     def creatives(self) -> list[dict]:
@@ -2678,7 +2816,8 @@ class Store:
                 task_id: int = 0,
                 force_now: bool = False,
                 creative_ids: list[int] | None = None,
-                total_count: int | None = None) -> int | None:
+                total_count: int | None = None,
+                config_id: int = 0) -> int | None:
         """Create one queue row for an account, optionally containing a batch.
 
         ``creative_ids`` preserves the ordered N-post plan in one job row;
@@ -2734,17 +2873,19 @@ class Store:
         try:
             cur = self._exec(
                 "INSERT INTO jobs (account_id, creative_id, creative_ids,"
-                " total_count, completed_count, scheduled_at, preset_id,"
-                " task_id, force_now, created_at)"
-                " VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                " total_count, completed_count, scheduled_at, config_id,"
+                " preset_id, task_id, force_now, created_at)"
+                " VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
                 (account_id, creative_id, ids_json, count,
                  scheduled_at if scheduled_at is not None else time.time(),
-                 int(preset_id or 0), int(task_id or 0),
+                 int(config_id or 0), int(preset_id or 0), int(task_id or 0),
                  1 if force_now else 0, time.time()),
             )
             return int(cur.lastrowid)
-        except sqlite3.IntegrityError:
+        except sqlite3.IntegrityError as exc:
             self.conn.rollback()
+            log.debug("job для аккаунта #%s не создана из-за конфликта FK: %s",
+                      account_id, exc)
             return None
 
     def job(self, jid: int) -> dict | None:
@@ -2846,7 +2987,8 @@ class Store:
         try:
             from zoneinfo import ZoneInfo
             return ZoneInfo(name)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.debug("часовой пояс %r недоступен, использую UTC: %s", name, exc)
             return timezone.utc
 
     def _day_bounds(self, now: float | None = None) -> tuple[float, float]:
@@ -2866,7 +3008,9 @@ class Store:
                 local_now.date() + timedelta(days=1), dt_time.min,
                 tzinfo=zone)
             return midnight.timestamp(), next_midnight.timestamp()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.debug("границы дня в %s не вычислены, использую UTC: %s",
+                      getattr(zone, "key", zone), exc)
             utc_now = datetime.fromtimestamp(now, timezone.utc)
             midnight = utc_now.replace(hour=0, minute=0, second=0,
                                        microsecond=0)
@@ -3099,7 +3243,9 @@ class Store:
                 "SELECT ready_sig FROM published_history"
                 " WHERE LOWER(account_login) = LOWER(?) AND ready_sig != ''",
                 (account_login,))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("NCC-проверка дублей для %s не выполнена: %s",
+                        account_login, exc)
             return False, -1.0
         best = -1.0
         for row in rows or []:
@@ -3132,7 +3278,9 @@ class Store:
                 "SELECT id FROM published_history"
                 " WHERE LOWER(account_login) = LOWER(?) AND ready_sha256 = ?"
                 " LIMIT 1", (account_login, sha256))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SHA-проверка дублей для %s не выполнена: %s",
+                        account_login, exc)
             return False
         return bool(row)
 
@@ -3157,7 +3305,9 @@ class Store:
                 "SELECT ready_phash FROM published_history"
                 " WHERE LOWER(account_login) = LOWER(?)"
                 " AND ready_phash != '' ", (account_login,))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("pHash-проверка дублей для %s не выполнена: %s",
+                        account_login, exc)
             return False, 1024
         best = 1024
         for row in rows or []:
@@ -3167,7 +3317,9 @@ class Store:
                 continue
             try:
                 dist = bin(int(phash, 16) ^ int(other, 16)).count("1")
-            except ValueError:
+            except ValueError as exc:
+                log.debug("повреждён pHash для %s пропущен: %s",
+                          account_login, exc)
                 continue
             best = min(best, dist)
             if dist <= max_distance:
@@ -3338,7 +3490,7 @@ class Store:
     # ---------------- events ----------------
 
     def log(self, account_id: int | None, level: str, message: str) -> None:
-        message = normalize_log_text(message)
+        message = str(message or "")
         self._exec(
             "INSERT INTO events (account_id, level, message, created_at)"
             " VALUES (?, ?, ?, ?)",
@@ -3572,7 +3724,8 @@ class Store:
         try:
             import json as _json
             return _json.loads(row["location_json"] or "{}")
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.debug("битая геометка в кэше для %r: %s", query, exc)
             return None
 
     def geo_store(self, query: str, location: dict) -> None:

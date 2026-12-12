@@ -248,13 +248,49 @@ def _password_login_closed(raw: Any = None) -> EngineError:
         short="вход отложен — подожди 10–30 минут")
 
 
+_LOGOUT_REASON_2 = re.compile(
+    r"[\"']?logout_reason[\"']?\s*[:=]\s*[\"']?2(?:\b|[\"'])",
+    re.IGNORECASE)
+
+
+def is_logout_reason_2(value: Any) -> bool:
+    """Recognize Instagram's explicit ``logout_reason: 2`` response field."""
+    if isinstance(value, dict):
+        if str(value.get("logout_reason") or "").strip() == "2":
+            return True
+        try:
+            value = json.dumps(value, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            value = str(value)
+    return bool(_LOGOUT_REASON_2.search(str(value or "")))
+
+
+def _logout_reason_2_error(exc: Exception) -> EngineError:
+    detail = str(exc or "logout_reason: 2")[:240]
+    return EngineError(
+        "Instagram отклонил сессию (logout_reason: 2); нужна новая iOS-сессия. "
+        f"Причина сервера: {detail}",
+        ErrorKind.SESSION, retryable=False, raw=exc,
+        short="logout_reason: 2 — сессия отклонена")
+
+
 def classify_exception(exc: Exception) -> EngineError:
     """Превращает исключение legacy client/сети в EngineError с типом."""
     if isinstance(exc, EngineError):
+        if is_logout_reason_2(str(exc)):
+            # Keep the already-normalized session error stable when it passes
+            # through worker/API classifiers more than once.
+            if exc.kind == ErrorKind.SESSION and not exc.retryable:
+                return exc
+            return _logout_reason_2_error(exc)
         return exc
 
     name = type(exc).__name__
     text = str(exc).lower()
+    # logout_reason is a concrete session rejection, not an account ban or a
+    # generic HTTP 400. Handle it before broader auth/ban markers below.
+    if is_logout_reason_2(text):
+        return _logout_reason_2_error(exc)
 
     # instagrapi-исключения разбираем по ТИПУ, а не по тексту: у них
     # `str(exc)` — это сырой ответ сервера, поэтому у экземпляра из теста

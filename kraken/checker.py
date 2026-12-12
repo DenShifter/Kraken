@@ -19,6 +19,7 @@ import logging
 import queue
 import random
 import re
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -140,11 +141,18 @@ class CheckerJob:
     }
 
     def __init__(self, rows: list[Row], threads: int = 5,
-                 use_proxy_pool: bool = True, timeout: int = 45):
+                 use_proxy_pool: bool = True, timeout: int = 45,
+                 proxies: list[str] | None = None):
         self.rows = rows
         self.threads = max(1, min(20, int(threads or 1)))
         self.use_proxy_pool = use_proxy_pool
         self.timeout = timeout
+        # An API request may select one particular proxy list/source. Keep
+        # that resolved pool on the job instead of re-reading a global pool
+        # later. ``None`` preserves the legacy callback fallback for callers
+        # which do not provide a pool explicitly.
+        self._provided_proxies = (None if proxies is None
+                                  else list(proxies))
         self.started_at = time.time()
         self.finished_at = 0.0
         self.stop_flag = threading.Event()
@@ -185,7 +193,10 @@ class CheckerJob:
 
     def start(self) -> None:
         if self.rows:
-            self._proxies = _pick_proxies() if self.use_proxy_pool else []
+            if self._provided_proxies is not None:
+                self._proxies = list(self._provided_proxies)
+            else:
+                self._proxies = _pick_proxies() if self.use_proxy_pool else []
             # ни одного запроса с домашнего IP: без прокси проверку не начинаем
             if not self._proxies:
                 for row in self.rows:
@@ -258,9 +269,10 @@ class CheckerJob:
 
         engine = None
         try:
-            engine = make_engine("api", account,
-                                 Path("/tmp/kraken_checker_sessions"),
-                                 proxy_dsn, dict(self.CHECK_SETTINGS))
+            engine = make_engine(
+                "api", account,
+                Path(tempfile.gettempdir()) / "kraken_checker_sessions",
+                proxy_dsn, dict(self.CHECK_SETTINGS))
             # устройство известно сразу, TLS ставится в _build() — успей
             # записать их до login(), иначе при сетевой ошибке отчёт пустой
             row.device = getattr(engine, "device_label", "")

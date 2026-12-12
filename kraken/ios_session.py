@@ -23,6 +23,7 @@ import json
 import logging
 import re
 from typing import Any
+from urllib.parse import unquote
 
 log = logging.getLogger("kraken.ios")
 
@@ -47,6 +48,12 @@ APP_ID_ANDROID = "567067343352427"
 APP_ID_WEB = "936619743392459"
 
 
+def is_ios_app_id(value: object) -> bool:
+    """Whether an app ID is a numeric native-app ID rather than Android/web."""
+    text = str(value or "").strip()
+    return text.isdigit() and text not in (APP_ID_ANDROID, APP_ID_WEB)
+
+
 def app_id_from_dump(dump: dict | None) -> str:
     """
     X-IG-App-ID из дампа сессии (блоки app.app_id и app_id).
@@ -57,15 +64,12 @@ def app_id_from_dump(dump: dict | None) -> str:
     """
     if not isinstance(dump, dict):
         return APP_ID_IOS
-    app = dump.get("app") if isinstance(dump.get("app"), dict) else {}
-    ua = dump.get("ua_profile") if isinstance(dump.get("ua_profile"), dict) else {}
-    for candidate in (app.get("app_id"), dump.get("app_id"),
-                      ua.get("app_id"), app.get("application_id")):
+    blocks = _dump_blocks(dump, _DUMP_APP_BLOCKS)
+    for candidate in (value for block in blocks
+                      for key, value in block.items()
+                      if str(key).strip().lower() in ("app_id", "application_id")):
         val = str(candidate or "").strip()
-        if not val.isdigit():
-            continue
-        # Android/веб в iOS-сессии — это и есть та самая подмена
-        if val in (APP_ID_ANDROID, APP_ID_WEB):
+        if not is_ios_app_id(val):
             continue
         return val
     return APP_ID_IOS
@@ -250,51 +254,69 @@ UUID_ALIASES = {
     "adid": "advertising_id",
     "ad_id": "advertising_id",
     "user_uuid": "uuid",
+    "user_id": "ds_user_id",
     "family_device": "family_device_id",
     "android_device_id": "device_id",
     "device": "device_id",
 }
 
 
-def normalize_uuids(raw: dict | None) -> dict[str, str]:
+def normalize_uuids(raw: dict | str | None) -> dict[str, str]:
     """
     Приводит произвольный набор UUID к каноническим именам.
 
-    Делает три вещи:
-      • алиасы (`pigeon_session_id`, `idfa`, `adid`, …) → канонические;
-      • `guid` ↔ `device_id` ↔ `uuid`: если есть один, остальные
-        дозаполняются из него (это одно и то же железо под разными
-        именами — так делает и само приложение);
-      • пустые и нестроковые значения отбрасываются.
-
-    Найденные в дампе значения НЕ перезаписываются случайными: здесь
-    только чтение и нормализация.
+    Канонический ключ имеет приоритет над алиасом независимо от порядка
+    полей в JSON. `guid`/`device_id`/`uuid` дополняются друг из друга только
+    при отсутствии явного значения; остальные session IDs сохраняются
+    1-в-1 и не заменяются сгенерированными значениями.
     """
-    out: dict[str, str] = {}
     if isinstance(raw, str):
-        # В колонке `accounts.uuids` лежит JSON-строка, а не dict.
         try:
             raw = json.loads(raw)
         except Exception:  # noqa: BLE001
             return {}
-    for key, value in dict(raw or {}).items():
-        name = UUID_ALIASES.get(str(key), str(key))
-        text = str(value or "").strip()
-        if not text:
+    if not isinstance(raw, dict):
+        return {}
+
+    def scalar(value) -> str:
+        if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+            return ""
+        return str(value).strip()
+
+    # First copy exact canonical fields, then fill gaps from aliases. This
+    # keeps a genuine device_id even if a stale android_device_id is also
+    # present in an older device.json.
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        name = str(key).strip().lower()
+        if name in UUID_ALIASES:
             continue
-        if name not in out:
-            out[name] = text
-    # guid — это device_id в терминах Instagram. Если в дампе есть
-    # только guid, заголовок X-IG-Device-ID и _uuid в теле обязаны
-    # получить его же, а не случайное значение.
+        text = scalar(value)
+        if (name in ("device_id", "guid", "uuid")
+                and text.lower().startswith("android-")):
+            continue
+        if text:
+            out.setdefault(name, text)
+    for key, value in raw.items():
+        raw_name = str(key).strip().lower()
+        name = UUID_ALIASES.get(raw_name, raw_name)
+        text = scalar(value)
+        if (name in ("device_id", "guid", "uuid")
+                and text.lower().startswith("android-")):
+            continue
+        if text:
+            out.setdefault(name, text)
+
+    # guid is the Instagram device identifier when no explicit device_id
+    # exists. Keep explicit values untouched when both forms were saved.
     if out.get("guid"):
-        for key in ("device_id", "uuid"):
-            out.setdefault(key, out["guid"])
-    if out.get("uuid"):
-        out.setdefault("guid", out["uuid"])
+        out.setdefault("device_id", out["guid"])
+        out.setdefault("uuid", out["guid"])
     if out.get("device_id"):
         out.setdefault("guid", out["device_id"])
         out.setdefault("uuid", out["device_id"])
+    if out.get("uuid"):
+        out.setdefault("guid", out["uuid"])
     return out
 
 
@@ -339,36 +361,18 @@ def uuids_from_token(token: str) -> dict[str, str]:
 
 def _uuids_from_payload(data: dict) -> dict[str, str]:
     """UUID из уже декодированного JSON токена IGT:2."""
-    if not data:
+    if not isinstance(data, dict) or not data:
         return {}
-    out: dict[str, str] = {}
-    # поля сессии IGT:2 — краткие имена
-    direct = {
-        "device_id": ("device_id", "device"),
-        "phone_id": ("phone_id",),
-        "uuid": ("uuid", "user_uuid"),
-        "advertising_id": ("advertising_id", "ad_id"),
-        "waterfall_id": ("waterfall_id",),
-        "ds_user_id": ("ds_user_id", "user_id"),
-        "machine_id": ("machine_id",),
-    }
-    for target, keys in direct.items():
-        for k in keys:
-            v = data.get(k)
-            if isinstance(v, (str, int)) and str(v).strip():
-                if target == "device_id" and str(v).lower().startswith("android-"):
-                    continue        # Android-мусор в iOS-сессии не берём
-                out[target] = str(v).strip()
-                break
-    # uuids бывают вложены в словарь
-    nested = data.get("uuids")
+    out = normalize_uuids(data)
+    nested = next((value for key, value in data.items()
+                   if str(key).strip().lower() == "uuids"), None)
     if isinstance(nested, dict):
-        for k, v in nested.items():
-            if k in UUID_KEYS and k not in out:
-                s = str(v or "").strip()
-                if s:
-                    out[k] = s
-    return out
+        nested_ids = normalize_uuids(nested)
+        for key, value in nested_ids.items():
+            if key in UUID_KEYS and value and not out.get(key):
+                out[key] = value
+    return {key: value for key, value in out.items()
+            if key in UUID_KEYS and value}
 
 
 def device_from_token(token: str) -> dict[str, str]:
@@ -512,20 +516,73 @@ def device_settings_from_token(token: str) -> dict:
 
 # ─────────────────────────── полный дамп ───────────────────────────
 
-# Поля, которые сохраняются 1-в-1. Ключи — как в дампе, значения —
-# как их зовут в базе.
-DEVICE_KEYS = ("guid", "family_device_id", "phone_id", "device_id",
-               "pigeon_session", "pigeon_session_id", "fb_anon_id",
-               "waterfall_id", "reg_flow_id", "aac_jid", "machine_id",
-               "cloud_trust", "idfa", "adid", "uuid", "advertising_id",
-               "ds_user_id")
+# Поля, которые сохраняются из JSON-колонок, device.json и Base64-дампов.
+# DEVICE_KEYS остаётся совместимым со старыми импортёрами, а профильные
+# ключи ниже нормализуются к одному каноническому имени.
+DEVICE_KEYS = (
+    "guid", "uuid", "family_device_id", "phone_id", "device_id",
+    "pigeon_session", "pigeon_session_id", "fb_anon_id", "waterfall_id",
+    "reg_flow_id", "aac_jid", "machine_id", "cloud_trust", "idfa", "adid",
+    "advertising_id", "ds_user_id", "model", "device_model", "ios_version",
+    "android_release", "os_version", "os_build", "resolution", "scale",
+    "manufacturer", "platform", "locale", "tz_name", "app_version",
+    "build_number", "version_code", "app_id", "bloks_version",
+    "bloks_versioning_id",
+)
 
-UA_KEYS = ("device_model", "os_version", "os_build", "resolution", "scale",
-           "locale", "tz_name", "timezone_offset", "accept_language",
-           "ua_version", "ua", "user_agent", "app_version", "build_number")
+UA_KEYS = (
+    "device_model", "model", "phone_model", "os_version", "ios_version",
+    "android_release", "os_build", "resolution", "scale", "manufacturer",
+    "manufacture", "platform", "locale", "language", "tz_name",
+    "timezone_name", "time_zone", "timezone", "timezone_offset",
+    "accept_language", "ua_version", "ua", "user_agent", "app_version",
+    "ig_version", "build_number", "version_code",
+)
 
-APP_KEYS = ("app_id", "build_number", "ua_version", "version", "app_version",
-            "version_code", "bloks_version")
+APP_KEYS = (
+    "app_id", "application_id", "build_number", "version_code", "ua_version",
+    "version", "app_version", "ig_version", "bloks_version",
+    "bloks_versioning_id",
+)
+
+DEVICE_PROFILE_ALIASES = {
+    "model": ("model", "device_model", "phone_model"),
+    "ios_version": ("ios_version", "os_version", "android_release"),
+    "os_build": ("os_build", "build_id", "system_build"),
+    "resolution": ("resolution", "screen_resolution"),
+    "scale": ("scale", "display_scale"),
+    "manufacturer": ("manufacturer", "manufacture", "brand"),
+    "platform": ("platform", "os_type"),
+    "locale": ("locale", "device_locale", "app_locale", "language"),
+    "tz_name": ("tz_name", "timezone_name", "time_zone", "timezone"),
+    "app_version": ("app_version", "ua_version", "ig_version",
+                    "instagram_version"),
+    "build_number": ("build_number", "version_code", "app_build"),
+    "app_id": ("app_id", "application_id"),
+    "bloks_version": ("bloks_version", "bloks_versioning_id"),
+}
+
+DEVICE_PROFILE_KEYS = tuple(DEVICE_PROFILE_ALIASES)
+DEVICE_PROFILE_KEYS += (
+    "android_release", "version_code", "bloks_versioning_id", "ua",
+    "user_agent", "timezone_offset", "accept_language",
+)
+
+_DUMP_PROFILE_BLOCKS = (
+    "ua_profile", "ua", "profile", "device", "ios_device", "device_settings",
+    "device_info", "phone", "app", "session", "_root", "misc", "extra",
+    "android_device", "uuids",
+)
+_DUMP_APP_BLOCKS = (
+    "app", "ua_profile", "ua", "profile", "session", "device",
+    "ios_device", "device_settings", "device_info", "phone", "_root",
+    "misc", "extra",
+)
+_DUMP_DEVICE_BLOCKS = (
+    "device", "uuids", "device_settings", "ios_device", "android_device",
+    "device_info", "phone", "session", "_root", "misc", "extra",
+    "ua_profile", "ua", "profile", "app",
+)
 
 
 def _dump_blocks(dump: dict, names: tuple[str, ...]) -> list[dict]:
@@ -545,6 +602,83 @@ def _dump_blocks(dump: dict, names: tuple[str, ...]) -> list[dict]:
             if isinstance(v, (str, int)) and str(v).strip()}
     if root:
         out.append(root)
+    return out
+
+
+def _scalar_text(value) -> str:
+    """A non-empty JSON scalar as text (including numeric zero)."""
+    if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+        return ""
+    return str(value).strip()
+
+
+def _first_field(blocks, aliases) -> str:
+    """Read the first matching scalar, comparing field names case-insensitively."""
+    aliases = tuple(str(name).lower() for name in aliases)
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        values = {str(key).strip().lower(): value
+                  for key, value in block.items()}
+        for alias in aliases:
+            value = _scalar_text(values.get(alias))
+            if value:
+                return value
+    return ""
+
+
+def normalize_device_profile(raw: dict | str | None) -> dict[str, str]:
+    """Normalize device.json/DB fields to the shared iOS fingerprint shape."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            return {}
+    if not isinstance(raw, dict):
+        return {}
+
+    out: dict[str, str] = {}
+    for target, aliases in DEVICE_PROFILE_ALIASES.items():
+        value = _first_field((raw,), aliases)
+        if value:
+            out[target] = value
+
+    # Keep both the iOS name and legacy client's OS-version alias, and both
+    # app-build names. The aliases are internal only; request-body scrubbers
+    # prevent Android-shaped device fields from leaking into native forms.
+    if out.get("ios_version"):
+        out["android_release"] = out["ios_version"]
+    if out.get("app_version"):
+        out["ua_version"] = out["app_version"]
+    if out.get("build_number"):
+        out["version_code"] = out["build_number"]
+    if out.get("bloks_version"):
+        out["bloks_versioning_id"] = out["bloks_version"]
+    app_id = next((_scalar_text(value) for key, value in raw.items()
+                   if (str(key).strip().lower() in ("app_id", "application_id")
+                       and is_ios_app_id(value))), "")
+    if app_id:
+        out["app_id"] = app_id
+    else:
+        out.pop("app_id", None)
+
+    for key in ("ua", "user_agent", "timezone_offset", "accept_language"):
+        value = _first_field((raw,), (key,))
+        if value:
+            out[key] = value
+    for key, value in normalize_uuids(raw).items():
+        if key in UUID_KEYS and value:
+            out[key] = value
+
+    model = out.get("model", "")
+    platform = str(out.get("platform") or "").strip().lower()
+    if model.lower().startswith("iphone"):
+        platform = platform or "ios"
+        out.setdefault("manufacturer", "Apple")
+    elif platform == "ios":
+        out.setdefault("manufacturer", "Apple")
+    if platform:
+        out["platform"] = platform
     return out
 
 
@@ -629,11 +763,16 @@ def decode_dump(text: str) -> dict:
         return out
 
     # ── блоки ──
-    known = ("session", "device", "app", "ua_profile", "ua", "profile")
-    for name in known:
-        node = obj.get(name)
-        if isinstance(node, dict):
-            target = "ua_profile" if name in ("ua", "profile") else name
+    known_targets = {
+        "session": "session", "device": "device", "app": "app",
+        "ua_profile": "ua_profile", "ua": "ua_profile",
+        "profile": "ua_profile",
+    }
+    known = set(known_targets)
+    for raw_name, node in obj.items():
+        name = str(raw_name).strip().lower()
+        target = known_targets.get(name)
+        if target and isinstance(node, dict):
             out[target].update(node)
 
     # ═══ П.2: НЕ ТЕРЯЕМ ПРОЧИЕ БЛОКИ ДАМПА ═══
@@ -646,7 +785,8 @@ def decode_dump(text: str) -> dict:
     #
     # Сохраняем любой блок-словарь верхнего уровня, которого нет в
     # списке известных: uuids, device_settings, device_info, misc и т.п.
-    for name, node in obj.items():
+    for raw_name, node in obj.items():
+        name = str(raw_name).strip().lower()
         if name in known or name in out:
             continue
         if isinstance(node, dict):
@@ -661,7 +801,8 @@ def decode_dump(text: str) -> dict:
     # ── cookies: ВСЕГДА список или dict, никогда не падаем ──
     # Приходит и [], и [{"name":..,"value":..}], и {..}; приводим к dict
     # имя→значение: на нём потом не должно быть .items() от списка.
-    raw_cookies = obj.get("cookies")
+    raw_cookies = next((value for key, value in obj.items()
+                        if str(key).strip().lower() == "cookies"), None)
     jar: dict[str, str] = {}
     if isinstance(raw_cookies, dict):
         jar = {str(k): str(v) for k, v in raw_cookies.items()}
@@ -705,105 +846,109 @@ def decode_dump(text: str) -> dict:
 
 
 def device_from_dump(dump: dict) -> dict[str, str]:
-    """
-    Все поля устройства из дампа, 1-в-1.
+    """Extract the complete canonical device/app fingerprint from a dump."""
+    if not isinstance(dump, dict):
+        return {}
 
-    Возвращает словарь с ключами DEVICE_KEYS (только найденные) плюс
-    вычисленные model / ios_version — их берём из ua_profile.
-    """
-    out: dict[str, str] = {}
-
-    # ═══ П.2: UUID ЧИТАЕМ ИЗ ВСЕХ ВАРИАНТОВ ВЛОЖЕННОСТИ ═══
-    # Раньше здесь стояло просто dump.get("device"), и если KODA положила
-    # блок устройства в device_settings, uuids или на верхний уровень
-    # JSON — из сессии считывалось «uuids из сессии: 0», а на их место
-    # вставали случайные значения. Живой прогон: zoey155346.bennett
-    # («iPhone · uuids из сессии: 0»).
-    #
-    # Порядок поиска: сначала специализированные блоки (в них поля
-    # принадлежат устройству), затем вложенный device внутри них, и
-    # только в конце — верхний уровень дампа. Первое найденное
-    # значение побеждает: оно и есть «родное» из сессии.
-    candidates: list[dict] = []
-    for holder in ("device", "uuids", "device_settings", "ios_device",
-                   "android_device", "device_info", "phone", "_root",
-                   "misc", "extra"):
+    # Profile blocks retain source priority (KODA's ua_profile first); device
+    # identity blocks are ordered with the canonical `device` section first.
+    profile_blocks = _dump_blocks(dump, _DUMP_PROFILE_BLOCKS)
+    id_blocks: list[dict] = []
+    for holder in _DUMP_DEVICE_BLOCKS:
         block = dump.get(holder)
-        if isinstance(block, dict):
-            candidates.append(block)
-            # внутри блока тоже может быть свой device
-            inner = block.get("device")
-            if isinstance(inner, dict):
-                candidates.append(inner)
-    # верхний уровень — последним
-    candidates.append(dump)
+        if not isinstance(block, dict):
+            continue
+        id_blocks.append(block)
+        inner = block.get("device")
+        if isinstance(inner, dict):
+            id_blocks.append(inner)
+    id_blocks.extend(profile_blocks)
+    id_blocks.append(dump)
 
-    for block in candidates:
-        for key in DEVICE_KEYS:
-            if out.get(key):
+    raw_ids: dict[str, str] = {}
+    id_names = set(UUID_KEYS) | set(UUID_ALIASES) | {
+        "pigeon_session_id", "user_uuid", "family_device", "android_device_id",
+        "device", "ad_id",
+    }
+    for block in id_blocks:
+        for raw_name, value in block.items():
+            name = str(raw_name).strip().lower()
+            if name not in id_names or name in raw_ids:
                 continue
-            val = block.get(key)
-            if isinstance(val, (str, int)) and str(val).strip():
-                out[key] = str(val).strip()
-
-    # расширенный набор ключей (UUID_KEYS): uuid / advertising_id и др.
-    for block in candidates:
-        for key in UUID_KEYS:
-            if out.get(key):
+            text = _scalar_text(value)
+            canonical = UUID_ALIASES.get(name, name)
+            if (text and canonical in ("device_id", "guid", "uuid")
+                    and text.lower().startswith("android-")):
                 continue
-            val = block.get(key)
-            if isinstance(val, (str, int)) and str(val).strip():
-                out[key] = str(val).strip()
+            if text:
+                raw_ids[name] = text
+    out = normalize_uuids(raw_ids)
 
-    ua = dict(dump.get("ua_profile") or {})
-    model = str(ua.get("device_model") or "").strip()
-    if model:
-        out["model"] = model
-    os_ver = str(ua.get("os_version") or "").strip()
-    if os_ver:
-        out["ios_version"] = os_ver
-    os_build = str(ua.get("os_build") or "").strip()
-    if os_build:
-        out["os_build"] = os_build
+    # Resolve device/OS/locale fields across device.json-style blocks and
+    # KODA's ua_profile aliases. `app_from_dump` handles app-specific version,
+    # build, app_id and Bloks aliases separately to avoid treating an app
+    # version as an iOS version (or vice versa).
+    profile: dict[str, str] = {}
+    for target, aliases in DEVICE_PROFILE_ALIASES.items():
+        value = _first_field(profile_blocks, aliases)
+        if value:
+            profile[target] = value
+    ua = ua_from_dump(dump)
+    app = app_from_dump(dump)
+    for key in ("ua", "user_agent", "timezone_offset", "accept_language"):
+        value = ua.get(key)
+        if value:
+            profile[key] = value
+    if profile.get("app_id") and not is_ios_app_id(profile["app_id"]):
+        profile.pop("app_id", None)
+    for target, sources in (
+            ("app_version", (app.get("app_version"), app.get("ua_version"),
+                             ua.get("app_version"), ua.get("ua_version"))),
+            ("build_number", (app.get("build_number"), app.get("version_code"),
+                              ua.get("build_number"), ua.get("version_code"))),
+            ("app_id", (app.get("app_id"),)),
+            ("bloks_version", (app.get("bloks_version"),
+                                app.get("bloks_versioning_id")))):
+        if not profile.get(target):
+            value = next((str(item).strip() for item in sources if item), "")
+            if value:
+                profile[target] = value
 
-    if out.get("model"):
+    normalized = normalize_device_profile(profile)
+    out.update(normalized)
+    if out.get("model", "").lower().startswith("iphone"):
         out.setdefault("manufacturer", "Apple")
-
-    # guid — это device_id в терминах Instagram; если отдельного device_id
-    # в дампе нет, используем guid (так делает и само приложение).
-    # Плюс алиасы дамперов (pigeon_session_id, idfa, adid) приводятся
-    # к каноническим именам.
-    return normalize_uuids(out)
+        out.setdefault("platform", "ios")
+    return out
 
 
 def ua_from_dump(dump: dict) -> dict[str, str]:
-    """
-    Параметры User-Agent из дампа — из любого блока, где они лежат.
-
-    Источники по приоритету: `ua_profile`, `ua`, `profile`, `app`,
-    `session`, затем корень дампа. Раньше читался только `ua_profile`,
-    и дамперы, которые кладут поля в `ua`/`profile`, давали пустую
-    строку — в User-Agent подставлялся шаблон вместо родного телефона.
-    """
+    """Return UA fields from all known KODA/DB/root block shapes."""
+    if not isinstance(dump, dict):
+        return {}
+    blocks = _dump_blocks(dump, _DUMP_PROFILE_BLOCKS)
     out: dict[str, str] = {}
-    for block in _dump_blocks(dump, ("ua_profile", "ua", "profile", "app",
-                                     "session")):
-        for key in UA_KEYS:
-            if out.get(key):
-                continue
-            val = block.get(key)
-            if isinstance(val, (str, int)) and str(val).strip():
-                out[key] = str(val).strip()
-    # готовая строка UA: `ua`, затем `user_agent` (как в дампе)
-    for block in _dump_blocks(dump, ("ua_profile", "ua", "profile", "app",
-                                     "session")):
-        for key in ("ua", "user_agent"):
-            val = block.get(key)
-            if isinstance(val, str) and val.strip():
-                out["ua"] = val.strip()
-                break
-        if out.get("ua"):
-            break
+    for key in UA_KEYS:
+        value = _first_field(blocks, (key,))
+        if value:
+            out[key] = value
+
+    # Retain the old KODA names used by database/UI consumers, and add the
+    # canonical aliases used by device.json and the native client.
+    normalized = normalize_device_profile(out)
+    for key in ("model", "ios_version", "os_build", "resolution", "scale",
+                "manufacturer", "platform", "locale", "tz_name", "app_version",
+                "build_number", "app_id", "bloks_version", "android_release",
+                "version_code", "bloks_versioning_id", "ua", "user_agent",
+                "timezone_offset", "accept_language"):
+        if normalized.get(key):
+            out.setdefault(key, normalized[key])
+    if out.get("model"):
+        out.setdefault("device_model", out["model"])
+    if out.get("ios_version"):
+        out.setdefault("os_version", out["ios_version"])
+    if out.get("app_version"):
+        out.setdefault("ua_version", out["app_version"])
     return out
 
 
@@ -850,28 +995,43 @@ def accept_language_from_dump(dump: dict) -> str:
 
 
 def app_from_dump(dump: dict) -> dict[str, str]:
-    """
-    Параметры приложения Instagram: версия, build, app_id, bloks.
-
-    Источники: блок `app`, затем `ua_profile` и корень дампа — часть
-    дамперов кладёт `build_number`/`version` не в `app`.
-    """
+    """Extract app identity/version aliases without conflating OS versions."""
+    if not isinstance(dump, dict):
+        return {}
+    blocks = _dump_blocks(dump, _DUMP_APP_BLOCKS)
     out: dict[str, str] = {}
-    for block in _dump_blocks(dump, ("app", "ua_profile", "session")):
-        for key in APP_KEYS:
-            if out.get(key):
-                continue
-            val = block.get(key)
-            if isinstance(val, (str, int)) and str(val).strip():
-                out[key] = str(val).strip()
-    # `version` — это и есть версия клиента; `ua_version` из него берём,
-    # если отдельного поля нет.
-    if not out.get("ua_version"):
-        v = out.get("version") or out.get("app_version")
-        if v:
-            out["ua_version"] = v
-    if not out.get("build_number") and out.get("version_code"):
-        out["build_number"] = out["version_code"]
+    for key in APP_KEYS:
+        value = _first_field(blocks, (key,))
+        if value:
+            out[key] = value
+
+    # App dumps use both version / ua_version / app_version / ig_version.
+    # Prefer the explicit app/UA version keys before the generic app.version.
+    app_blocks = _dump_blocks(dump, ("app", "ua_profile", "ua", "profile",
+                                     "session", "_root"))
+    app_version = _first_field(
+        app_blocks, ("app_version", "ua_version", "ig_version",
+                     "instagram_version", "version"))
+    if app_version:
+        out["app_version"] = app_version
+        out["ua_version"] = app_version
+    build = _first_field(app_blocks, ("build_number", "version_code", "app_build"))
+    if build:
+        out["build_number"] = build
+        out["version_code"] = build
+    app_id = next((str(value or "").strip()
+                   for block in blocks
+                   for key, value in block.items()
+                   if (str(key).strip().lower() in ("app_id", "application_id")
+                       and is_ios_app_id(value))), "")
+    if app_id:
+        out["app_id"] = app_id
+    else:
+        out.pop("app_id", None)
+    bloks = _first_field(app_blocks, ("bloks_version", "bloks_versioning_id"))
+    if bloks:
+        out["bloks_version"] = bloks
+        out["bloks_versioning_id"] = bloks
     return out
 
 
@@ -916,14 +1076,16 @@ def session_from_dump(dump: dict) -> dict[str, str]:
     `X-MID` → `mid`). Сам `Bearer IGT:2:…` сохраняется в `authorization`.
     """
     out: dict[str, str] = {}
-    blocks = _dump_blocks(dump, ("session", "headers", "meta", "auth"))
+    blocks = _dump_blocks(dump, (
+        "session", "headers", "meta", "auth", "state", "session_state",
+        "auth_state", "_root", "misc", "extra"))
     for block in blocks:
         for raw_key, value in block.items():
             raw_name = str(raw_key).strip().lower()
             name = SESSION_ALIASES.get(raw_name, raw_name)
             if name not in SESSION_KEYS or out.get(name):
                 continue
-            text = str(value or "").strip()
+            text = _scalar_text(value)
             if not text:
                 continue
             if name == "authorization":
@@ -933,8 +1095,22 @@ def session_from_dump(dump: dict) -> dict[str, str]:
                 elif text.lower().startswith(("bearer ", "igt:2:")):
                     out[name] = text
                 continue
-            out[name] = text
+            out[name] = clean_rur_value(text) if name == "rur" else text
     return out
+
+
+def clean_rur_value(value: object) -> str:
+    """Normalize RUR routing values from cookies, headers, or session metadata."""
+    text = str(value or "").strip()
+    if (len(text) >= 2 and text[0] in ('"', "'")
+            and text[-1] == text[0]):
+        text = text[1:-1]
+    text = unquote(text.replace(r"\054", ",")).strip()
+    if (len(text) >= 2 and text[0] in ('"', "'")
+            and text[-1] == text[0]):
+        text = text[1:-1]
+    text = text.replace("\r", "").replace("\n", "")
+    return "".join(ch for ch in text if ord(ch) < 128 and ch not in "\r\n")
 
 
 def clean_cookie_value(value: object) -> str:
@@ -1058,7 +1234,8 @@ def native_cookies(dump: dict | None, account: dict | None = None) -> dict[str, 
             # may be emitted beside the IGT:2 Authorization header.
             if name not in NATIVE_COOKIE_ALLOWLIST:
                 continue
-            value = clean_cookie_value(raw_value)
+            value = (clean_rur_value(raw_value) if name == "rur"
+                     else clean_cookie_value(raw_value))
             if value:
                 out[name] = value
 
@@ -1107,15 +1284,15 @@ def status_for_ios(raw: str) -> tuple[bool, str]:
     token = extract_token(raw)
     if not token:
         return False, "Нужна iOS-сессия (Base64 / Bearer IGT:2)"
-    data = decode_token(token)
+    data = session_from_dump({"session": decode_token(token)})
     if data.get("sessionid") or data.get("ds_user_id"):
         return True, ""
 
-    # токен не разобрался как JSON — смотрим блок session дампа
+    # токен не разобрался как JSON — смотрим нормализованный блок session.
+    # session_from_dump также принимает варианты регистра/алиасы экспортера.
     dump = decode_dump(raw)
-    sess = dump.get("session") or {}
-    if dump.get("token") and (sess.get("ds_user_id")
-                              or sess.get("sessionid")):
+    sess = session_from_dump(dump)
+    if dump.get("token") and (sess.get("ds_user_id") or sess.get("sessionid")):
         return True, ""
     return False, "Нужна iOS-сессия (Base64 / Bearer IGT:2)"
 
@@ -1127,20 +1304,11 @@ def app_id_for(platform: str) -> str:
 
 
 def dump_from_account(account: dict) -> dict:
-    """
-    Собирает дамп из сохранённых колонок аккаунта.
+    """Reassemble a normalized dump from the four persisted iOS JSON columns."""
+    account = account if isinstance(account, dict) else {}
 
-    В базе лежат `ios_device_json`, `ios_ua_json`, `ios_app_json`,
-    `ios_meta_json`, а в `ios_token` — ТОЛЬКО плоский `Bearer IGT:2:…`
-    (49 символов: ds_user_id + sessionid). Поэтому разбор одной лишь
-    колонки ios_token не видит ни модели, ни UUID, ни версии Instagram —
-    в логе получалось «uuids из сессии: 1» и IG из шаблона.
-
-    Возвращает словарь той же формы, что и decode_dump(): с блоками
-    device / ua_profile / app / session.
-    """
     def load(key: str) -> dict:
-        raw = (account or {}).get(key) or ""
+        raw = account.get(key) or ""
         if not raw:
             return {}
         try:
@@ -1154,9 +1322,16 @@ def dump_from_account(account: dict) -> dict:
     app = load("ios_app_json")
     meta = load("ios_meta_json")
 
-    # Даже если разложенные JSON-блоки отсутствуют, ниже добавляем токен,
-    # сохранённые UUID и ig_user_id. Ранний return терял единственный
-    # доступный источник идентичности у старых/ручных iOS-аккаунтов.
+    # Some older rows kept the only model/OS fields in the scalar columns.
+    # Fill the profile block without overriding values that were explicitly
+    # saved in ios_ua_json.
+    if account.get("ios_model"):
+        ua.setdefault("device_model", str(account["ios_model"]).strip())
+    if account.get("ios_version"):
+        ua.setdefault("os_version", str(account["ios_version"]).strip())
+    if account.get("platform"):
+        dev.setdefault("platform", str(account["platform"]).strip())
+
     dump: dict = {}
     if dev:
         dump["device"] = dict(dev)
@@ -1164,36 +1339,56 @@ def dump_from_account(account: dict) -> dict:
         dump["ua_profile"] = dict(ua)
     if app:
         dump["app"] = dict(app)
-    if meta:
-        session = dict(meta)
-        extra = session.pop("_dump_blocks", {})
-        root = session.pop("_dump_root", {})
-        raw_cookies = session.pop("_dump_cookies", None)
-        dump["session"] = session
-        # Неизвестные для текущей версии KRAKEN блоки сохраняются в
-        # ios_meta_json и возвращаются наверх без потери. Новые поля KODA
-        # можно будет разобрать после обновления приложения.
-        if isinstance(extra, dict):
-            for name, block in extra.items():
-                if isinstance(block, (dict, list)):
-                    dump.setdefault(str(name), block)
-        if isinstance(root, dict) and root:
-            dump["_root"] = root
-        if raw_cookies is not None:
-            dump["cookies"] = raw_cookies
-    # account["cookies"] is the legacy/web cookie column. When an IGT:2
-    # Authorization token exists, importing it beside the native token can
-    # produce a gateway 400. Native cookies must come from the KODA dump
-    # fields (session/meta), never from this generic web-cookie column.
-    token = extract_token((account or {}).get("ios_token") or "")
+
+    # ios_meta_json is primarily session state, but older importers also
+    # stored nested device/UA/app blocks there. Route known blocks back to
+    # their canonical homes and leave every other scalar in session metadata.
+    session: dict = {}
+    extra = meta.pop("_dump_blocks", {})
+    root = meta.pop("_dump_root", {})
+    raw_cookies = meta.pop("_dump_cookies", None)
+    for name, value in meta.items():
+        low = str(name).strip().lower()
+        target = ("ua_profile" if low in ("ua", "profile", "ua_profile") else
+                  "device" if low in ("ios_device", "device_settings",
+                                      "device_info", "phone", "device") else
+                  "app" if low == "app" else
+                  "session" if low == "session" else "")
+        if target and isinstance(value, dict):
+            current = dict(dump.get(target) or {})
+            # The dedicated DB column is the higher-priority source.
+            for key, item in value.items():
+                current.setdefault(key, item)
+            dump[target] = current
+        else:
+            session[name] = value
+    if session:
+        dump["session"] = {**session, **dict(dump.get("session") or {})}
+    if isinstance(extra, dict):
+        for name, block in extra.items():
+            if isinstance(block, (dict, list)):
+                dump.setdefault(str(name), block)
+    if isinstance(root, dict) and root:
+        dump["_root"] = root
+    if raw_cookies is not None:
+        dump["cookies"] = raw_cookies
+
+    # Generic cookies are web state and must not be mixed into native IGT
+    # authentication; only token/session fields from the dedicated columns
+    # are retained here.
+    token = extract_token(account.get("ios_token") or "")
+    if not token:
+        sess = dump.get("session") or {}
+        token = extract_token(str(sess.get("authorization")
+                                 or sess.get("authorization_data")
+                                 or sess.get("token") or ""))
     if token:
         dump["token"] = token
-    # сохранённый словарь uuids — теми же ключами, что блок device
+
     saved_uuids = load("uuids")
     if saved_uuids:
         dump["uuids"] = dict(saved_uuids)
-    # ig_user_id — ds_user_id аккаунта (заполняется при импорте)
-    ig_uid = str((account or {}).get("ig_user_id") or "").strip()
+    ig_uid = str(account.get("ig_user_id") or "").strip()
     if ig_uid:
         sess = dict(dump.get("session") or {})
         sess.setdefault("ds_user_id", ig_uid)
@@ -1216,20 +1411,22 @@ def state_headers_from_dump(account: dict) -> dict:
     `ios_device_json`) и токен. Возвращает только заполненные поля.
     """
     dump = dump_from_account(account or {})
-    token_data = decode_token(extract_token(
-        (account or {}).get("ios_token") or "") or "")
+    token_value = extract_token((account or {}).get("ios_token") or "")
+    token_value = token_value or extract_token(dump.get("token") or "")
+    token_data = decode_token(token_value)
     # нормализованные ключи: `ig-u-rur` → `rur`, `csrftoken` → `csrf`,
     # `X-MID` → `mid`. Без этого заголовки маршрутизации из дампа
     # не попадали в состояние клиента.
     sess = session_from_dump(dump) if dump else {}
-    app = dict(dump.get("app") or {})
-    dev = dict(dump.get("device") or {})
+    app = app_from_dump(dump) if dump else {}
+    dev = device_from_dump(dump) if dump else {}
+    ua_prof = ua_from_dump(dump) if dump else {}
 
     out: dict[str, str] = {}
 
     def put(key: str, *values) -> None:
         for value in values:
-            text = str(value or "").strip()
+            text = _scalar_text(value)
             if text:
                 out[key] = text
                 return
@@ -1238,19 +1435,31 @@ def state_headers_from_dump(account: dict) -> dict:
     put("www_claim", sess.get("www_claim"), token_data.get("www_claim"))
     put("ds_user_id", sess.get("ds_user_id"), token_data.get("ds_user_id"),
         dev.get("ds_user_id"))
-    put("rur", sess.get("rur"), token_data.get("rur"))
+    put("rur", sess.get("rur"), clean_rur_value(token_data.get("rur")))
     put("shbid", sess.get("shbid"), token_data.get("shbid"))
     put("shbts", sess.get("shbts"), token_data.get("shbts"))
     put("direct_region_hint", sess.get("direct_region_hint"),
         token_data.get("direct_region_hint"))
-    ua_prof = dict(dump.get("ua_profile") or {})
     put("timezone_offset", sess.get("timezone_offset"),
-        ua_prof.get("timezone_offset"))
+        ua_prof.get("timezone_offset"), dev.get("timezone_offset"))
     put("accept_language", sess.get("accept_language"),
-        ua_prof.get("accept_language"))
-    put("bloks_version", app.get("bloks_version"))
-    put("app_id", app.get("app_id"))
-    put("locale", app.get("locale"))
+        ua_prof.get("accept_language"), dev.get("accept_language"))
+    put("bloks_version", app.get("bloks_version"),
+        app.get("bloks_versioning_id"), dev.get("bloks_version"))
+    put("app_id", app.get("app_id"), dev.get("app_id"))
+    put("locale", dev.get("locale"), ua_prof.get("locale"), app.get("locale"))
+    put("tz_name", dev.get("tz_name"), ua_prof.get("tz_name"))
+    put("model", dev.get("model"))
+    put("ios_version", dev.get("ios_version"))
+    put("os_build", dev.get("os_build"))
+    put("scale", dev.get("scale"))
+    put("resolution", dev.get("resolution"))
+    put("manufacturer", dev.get("manufacturer"))
+    put("platform", dev.get("platform"))
+    put("app_version", app.get("app_version"), app.get("ua_version"),
+        dev.get("app_version"))
+    put("build_number", app.get("build_number"), app.get("version_code"),
+        dev.get("build_number"), dev.get("version_code"))
     # сам Bearer IGT:2 из дампа — в state.authorization: без него
     # клиент собирал бы заголовок из ios_token, но терял свежий токен,
     # присланный дампером.

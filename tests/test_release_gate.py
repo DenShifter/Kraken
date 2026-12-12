@@ -45,16 +45,16 @@ head("ПУНКТ 1. НОЛЬ ANDROID И НОЛЬ REQUESTS В СЕТЕВОМ ДВ
 
 # Native iOS capabilities, Wi-Fi connection type, and Liger engine are
 # legitimate on this client; audit only Android-only identifiers/fields.
-ANDROID_TOKENS = ("X-IG-Android-ID", "retry_context", "is_sidecar", "nav_chain")
-# `xsharing_user_ids` сюда БОЛЬШЕ НЕ ВХОДИТ: это поле Reels-загрузки, оно
-# легально в `X-Instagram-Rupload-Params` нативного iOS (v2.1.7). Для
-# аватарки его по-прежнему быть не должно — это проверяет
-# tests/test_ios_avatar.py («в Rupload-Params НЕТ xsharing_user_ids»).
+ANDROID_TOKENS = ("X-IG-Android-ID", "is_sidecar", "nav_chain")
+# `retry_context` и `xsharing_user_ids` — обязательные поля Reels-only
+# `X-Instagram-Rupload-Params` в актуальном native upload pipeline. Они не
+# должны проникать в generic signed request params or profile-photo uploads;
+# the dedicated Step 8 pipeline tests check their endpoint-specific placement.
 
 # ── Как считать правильно ──
 # Токен может встречаться в КОДЕ ДВУМЯ способами, и это разные вещи:
-#   • ГЕНЕРАЦИЯ/ОТПРАВКА — `"X-IG-Android-ID": value`, `.update({...})`,
-#     `params["retry_context"] = ...`  → это и есть Android-клиент, запрещено;
+#   • ГЕНЕРАЦИЯ/ОТПРАВКА — `"X-IG-Android-ID": value`, `"is_sidecar": ...`
+#     and Android-only navigation fields are forbidden;
 #   • ЧИСТКА — `headers.pop(...)`, `"X-IG-Android-ID" not in ...`,
 #     кортеж запрещённых для фильтра → наоборот, защита, разрешено.
 # Поэтому ищем не подстроку, а ПРИСВАИВАНИЕ значения.

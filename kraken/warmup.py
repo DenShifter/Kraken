@@ -32,7 +32,8 @@ class IosWarmupEngine:
                     logging.WARNING if level == "warn" else logging.INFO, text)
 
     def _url(self, endpoint: str, version: str = "v1") -> str:
-        return f"https://i.instagram.com/api/{version}/{endpoint.lstrip('/')}"
+        base = getattr(self.cl, "BASE_URL", "https://i.instagram.com")
+        return tls.build_native_api_url(base, endpoint, api_version=version)
 
     def _response_json(self, response) -> dict:
         tls.sync_session_headers(self.cl, response)
@@ -101,6 +102,10 @@ class IosWarmupEngine:
         except Exception:  # noqa: BLE001
             pass
         uuids = getattr(self.cl, "_kraken_ios_uuids", {}) or {}
+        uid = str(getattr(self.cl, "user_id", "")
+                  or uuids.get("ds_user_id", "")).strip()
+        if uid:
+            payload.setdefault("_uid", uid)
         payload.setdefault("_uuid", uuids.get("uuid", getattr(self.cl, "uuid", "")))
         payload.setdefault("device_id", uuids.get("device_id", ""))
         payload.setdefault("phone_id", uuids.get("phone_id", ""))
@@ -113,12 +118,11 @@ class IosWarmupEngine:
             except Exception as exc:
                 raise classify_exception(exc) from exc
         headers = {"Content-Type": "application/json" if json_body else
-                   "application/x-www-form-urlencoded; charset=UTF-8"}
+                   tls.FORM_CONTENT_TYPE}
+        body = json.dumps(payload) if json_body else tls.encode_signed_form(payload)
         try:
             response = self.cl.private.post(
-                self._url(endpoint, version),
-                data=(json.dumps(payload) if json_body else payload),
-                headers=headers)
+                self._url(endpoint, version), data=body, headers=headers)
         except Exception as exc:
             raise classify_exception(exc) from exc
         self.successful_requests += 1 if response.status_code < 400 else 0

@@ -56,15 +56,16 @@ def _tables(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     """
     try:
         conn.commit()
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        log.debug("SQLite commit before table inventory failed: %s", exc)
     names: list[str] = []
     try:
         for row in conn.execute("PRAGMA table_list"):
             name = row[1]
             if name not in _SYSTEM and not name.startswith("sqlite_"):
                 names.append(name)
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        log.debug("PRAGMA table_list unavailable; using sqlite_master: %s", exc)
         names = []
     if not names:
         names = [r[0] for r in conn.execute(
@@ -206,7 +207,8 @@ def drop_orphan_old_tables(conn: sqlite3.Connection) -> list[str]:
             continue
         try:
             count = conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            log.debug("не удалось посчитать строки %s: %s", name, exc)
             count = 0
         if base not in existing and count:
             # живой таблицы нет — это единственная копия, возвращаем имя
@@ -242,8 +244,8 @@ def restore_old_tables(conn: sqlite3.Connection) -> list[str]:
     existing = {n for n, _ in _tables(conn)}
     try:
         conn.commit()
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        log.debug("SQLite commit before restoring old tables failed: %s", exc)
     prev_fk = conn.execute("PRAGMA foreign_keys").fetchone()[0]
     conn.execute("PRAGMA foreign_keys = OFF")
     conn.execute("PRAGMA legacy_alter_table = ON")
@@ -255,7 +257,9 @@ def restore_old_tables(conn: sqlite3.Connection) -> list[str]:
             try:
                 rows_old = conn.execute(
                     f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
-            except sqlite3.Error:
+            except sqlite3.Error as exc:
+                log.debug("не удалось посчитать строки %s при восстановлении: %s",
+                          name, exc)
                 rows_old = 0
 
             if base not in existing:
@@ -299,8 +303,8 @@ def restore_old_tables(conn: sqlite3.Connection) -> list[str]:
         conn.execute(f"PRAGMA foreign_keys = {'ON' if prev_fk else 'OFF'}")
         try:
             conn.commit()
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            log.debug("SQLite commit after restoring old tables failed: %s", exc)
     return out
 
 
@@ -316,6 +320,7 @@ def check_consistency(conn: sqlite3.Connection) -> dict:
     except sqlite3.Error as exc:
         out["integrity"] = f"foreign_key_check не выполнился: {exc}"
         out["ok"] = False
+        log.error("БД: foreign_key_check не выполнился: %s", exc)
         return out
     try:
         rows = [r[0] for r in conn.execute("PRAGMA integrity_check")]
@@ -323,6 +328,7 @@ def check_consistency(conn: sqlite3.Connection) -> dict:
     except sqlite3.Error as exc:
         out["integrity"] = f"integrity_check не выполнился: {exc}"
         out["ok"] = False
+        log.error("БД: integrity_check не выполнился: %s", exc)
     if out["fk"]:
         out["ok"] = False
         log.warning("БД: foreign_key_check нашёл %s битых ссылок",
@@ -356,4 +362,5 @@ def audit(conn: sqlite3.Connection, *, repair: bool = True) -> dict:
     except sqlite3.Error as exc:
         report["ok"] = False
         report["integrity"] = f"аудит не выполнился: {exc}"
+        log.error("БД: аудит не выполнился: %s", exc)
     return report
