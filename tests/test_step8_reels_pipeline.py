@@ -1,0 +1,499 @@
+"""Offline Step 8 tests for the native iOS Reels upload pipeline.
+
+All HTTP is served by an in-memory transport. Codec probing/transcoding tests
+mock the media boundary, so this suite does not require curl_cffi or ffmpeg.
+Run with: python tests/test_step8_reels_pipeline.py
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from kraken import http_log, ios_upload, media, tls  # noqa: E402
+from kraken.engines.api_engine import ApiEngine  # noqa: E402
+from kraken.engines.base import UploadResult  # noqa: E402
+
+
+class FakeResponse:
+    def __init__(self, payload=None, *, status=200, text=None, headers=None):
+        self.status_code = status
+        self.reason = {200: "OK", 202: "Accepted", 400: "Bad Request",
+                       412: "Precondition Failed"}.get(status, "HTTP error")
+        self._payload = payload if payload is not None else {"status": "ok"}
+        self.text = (text if text is not None
+                     else json.dumps(self._payload, ensure_ascii=False))
+        self.headers = dict(headers or {})
+        self.http_version = 2
+        self.url = ""
+
+    def json(self):
+        return self._payload
+
+
+class FakeCookies:
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+
+    def get_dict(self):
+        return dict(self.values)
+
+    def set(self, name, value, **kwargs):
+        self.values[name] = value
+
+    def delete(self, name, **kwargs):
+        self.values.pop(name, None)
+
+    def __iter__(self):
+        return iter(())
+
+
+class FakeHttpSession:
+    """Small requests-like transport; never imports/constructs curl_cffi."""
+
+    def __init__(self, responder=None, cookies=None):
+        self.headers = tls.CaseInsensitiveDict()
+        self.cookies = FakeCookies(cookies)
+        self.calls = []
+        self.responder = responder or (
+            lambda method, url, kwargs: FakeResponse())
+        self.proxy = ""
+        self.last_ip = ""
+
+    def request(self, method, url, **kwargs):
+        row = {
+            "method": str(method).upper(),
+            "url": url,
+            "kwargs": kwargs,
+            "cookies_at_request": self.cookies.get_dict(),
+        }
+        self.calls.append(row)
+        response = self.responder(str(method).upper(), url, kwargs)
+        response.url = url
+        return response
+
+    def _remember(self, *args, **kwargs):
+        pass
+
+    def close(self):
+        pass
+
+
+def make_client(responder=None, cookies=None):
+    token = "Bearer IGT:2:offline-test-token"
+    client = tls.NativeIosClient.__new__(tls.NativeIosClient)
+    client.account = {"ios_token": token}
+    client.state = {"authorization": token, "cookies": {},
+                    "ds_user_id": "123456"}
+    client.uuids = {"ds_user_id": "123456", "device_id": "device-id",
+                    "phone_id": "phone-id", "guid": "device-id"}
+    client.user_id = "123456"
+    client.headers = tls.CaseInsensitiveDict({
+        "Authorization": token,
+        "X-IG-App-ID": tls.NativeIosClient.APP_ID,
+        "User-Agent": "Instagram 456.0.0.1.1 (iPhone; iOS 18_0; en_US)",
+    })
+    client.private = FakeHttpSession(responder, cookies)
+    client.private.headers.update(client.headers)
+    client._on_state_update = Mock()
+    client._save_state = Mock()
+    return client
+
+
+def header(call, name):
+    want = name.lower()
+    for key, value in (call["kwargs"].get("headers") or {}).items():
+        if str(key).lower() == want:
+            return str(value)
+    return ""
+
+
+class Step8ReelsPipelineTests(unittest.TestCase):
+    def test_full_video_cover_configure_pipeline_and_rupload_schema(self):
+        upload_id = "STEP8-UPLOAD-100"
+        configure_payload = {
+            "status": "ok",
+            "media_id": "99001_123456",
+            "media_code": "REELCODE8",
+        }
+        client = make_client(
+            responder=lambda method, url, kwargs: FakeResponse(configure_payload))
+        result = ios_upload.publish_reels(
+            client,
+            video_bytes=b"binary-mp4-data",
+            cover_bytes=b"binary-jpeg-data",
+            cover_enabled=True,
+            caption="offline reels",
+            video_meta={"width": 1080, "height": 1920,
+                        "duration_sec": 12.5, "duration_ms": 12500},
+            upload_id=upload_id,
+            transcode_wait=(0, 0),
+        )
+
+        self.assertEqual(result, configure_payload)
+        self.assertEqual(len(client.private.calls), 3)
+        calls = client.private.calls
+        self.assertEqual([row["method"] for row in calls], ["POST", "POST", "POST"])
+        self.assertIn("/rupload_igvideo/", calls[0]["url"])
+        self.assertIn("/rupload_igphoto/", calls[1]["url"])
+        self.assertIn("/api/v1/media/configure_to_clips/", calls[2]["url"])
+
+        expected_entity = f"fb_uploader_{upload_id}"
+        video, cover = calls[0], calls[1]
+        self.assertEqual(video["url"].rsplit("/", 1)[-1], expected_entity)
+        self.assertEqual(header(video, "X-Entity-Name"), expected_entity)
+        self.assertEqual(cover["url"].rsplit("/", 1)[-1], expected_entity)
+        self.assertEqual(header(cover, "X-Entity-Name"), expected_entity)
+        self.assertFalse(video["url"].endswith(".mp4"))
+        self.assertFalse(cover["url"].endswith(".jpg"))
+
+        self.assertEqual(video["kwargs"]["data"], b"binary-mp4-data")
+        self.assertEqual(cover["kwargs"]["data"], b"binary-jpeg-data")
+        self.assertEqual(header(video, "Offset"), "0")
+        self.assertEqual(header(video, "Segment-Start-Offset"), "0")
+        self.assertEqual(header(video, "Segment-Type"), "")
+        self.assertTrue(header(video, "Authorization").startswith("Bearer IGT:2:"))
+
+        video_params = json.loads(header(video, "X-Instagram-Rupload-Params"))
+        self.assertEqual(video_params["media_type"], "2")
+        self.assertEqual(video_params["is_clips_video"], "1")
+        self.assertEqual(video_params["upload_id"], upload_id)
+        self.assertEqual(video_params["upload_media_duration_ms"], "12500")
+        self.assertEqual(video_params["upload_media_width"], "1080")
+        self.assertEqual(video_params["upload_media_height"], "1920")
+        self.assertEqual(video_params["xsharing_user_ids"], "[]")
+        retry_context = json.loads(video_params["retry_context"])
+        self.assertEqual(retry_context, {
+            "num_step_auto_retry": 0,
+            "num_reupload": 0,
+            "num_step_manual_retry": 0,
+        })
+
+        cover_params = json.loads(header(cover, "X-Instagram-Rupload-Params"))
+        self.assertEqual(cover_params["media_type"], "2")
+        self.assertEqual(cover_params["upload_id"], upload_id)
+        self.assertEqual(cover_params["upload_media_width"], "1080")
+        self.assertEqual(cover_params["upload_media_height"], "1920")
+        self.assertIn("image_compression", cover_params)
+        self.assertEqual(json.loads(cover_params["retry_context"]), retry_context)
+        self.assertEqual(json.loads(cover_params["image_compression"])["lib_name"],
+                         "ios")
+
+    def test_standalone_photo_keeps_photo_rupload_schema(self):
+        client = make_client()
+        client.upload_photo("PHOTO-ENTITY", b"jpeg", "PHOTO-1")
+        call = client.private.calls[0]
+        params = json.loads(header(call, "X-Instagram-Rupload-Params"))
+        self.assertEqual(params["media_type"], "1")
+        self.assertEqual(params["upload_id"], "PHOTO-1")
+        self.assertNotIn("retry_context", params)
+        self.assertNotIn("upload_media_width", params)
+        self.assertEqual(call["kwargs"]["data"], b"jpeg")
+
+    def test_cover_rupload_is_skipped_when_toggle_is_off(self):
+        client = make_client()
+        result = ios_upload.publish_reels(
+            client, video_bytes=b"video", cover_bytes=b"ignored-cover",
+            cover_enabled="0", caption="no custom cover",
+            video_meta={"duration_sec": 3, "duration_ms": 3000},
+            upload_id="NO-COVER-1", transcode_wait=(0, 0))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(client.private.calls), 2)
+        self.assertIn("/rupload_igvideo/", client.private.calls[0]["url"])
+        self.assertIn("configure_to_clips", client.private.calls[1]["url"])
+        self.assertNotIn("rupload_igphoto", client.private.calls[1]["url"])
+
+    def test_igt2_cookie_pruning_and_http_412_diagnostics(self):
+        raw_body = '{"message":"precondition_failed","detail":"raw-body-412"}'
+        cookies = {
+            "sessionid": "web-session-secret",
+            "ig_did": "browser-id",
+            "shbid": "browser-shbid",
+            "shbts": "browser-shbts",
+            "mid": "technical-mid",
+            "csrftoken": "technical-csrf",
+            "rur": "RVA,1",
+            "ds_user_id": "123456",
+        }
+        client = make_client(
+            responder=lambda method, url, kwargs: FakeResponse(
+                status=412, text=raw_body,
+                headers={"Content-Type": "application/json"}),
+            cookies=cookies,
+        )
+        meta = {"width": 1080, "height": 1920,
+                "duration_sec": 4, "duration_ms": 4000}
+
+        with patch.object(http_log, "record", wraps=http_log.record) as records:
+            with self.assertLogs("kraken.tls", level="ERROR") as captured:
+                with self.assertRaises(tls.NativeHttpError) as raised:
+                    client.upload_video("fb_uploader_412", b"video", "412",
+                                        "waterfall", meta)
+
+        self.assertEqual(raised.exception.response.status_code, 412)
+        self.assertEqual(len(client.private.calls), 1, "412 must not start a resume GET")
+        sent = client.private.calls[0]
+        self.assertEqual(sent["url"],
+                         "https://i.instagram.com/rupload_igvideo/fb_uploader_412")
+        self.assertTrue(header(sent, "Authorization").startswith("Bearer IGT:2:"))
+        self.assertNotIn("Cookie", {key.title(): value
+                                     for key, value in sent["kwargs"]["headers"].items()})
+        forbidden = {"sessionid", "ig_did", "shbid", "shbts"}
+        self.assertFalse(forbidden.intersection(
+            {name.lower() for name in sent["cookies_at_request"]}))
+        self.assertTrue({"mid", "csrftoken", "rur", "ds_user_id"}.issubset(
+            {name.lower() for name in sent["cookies_at_request"]}))
+
+        diag_calls = [call for call in records.call_args_list
+                      if call.kwargs.get("context")]
+        self.assertTrue(diag_calls, "HTTP error should create forced diagnostics")
+        self.assertFalse(diag_calls[-1].kwargs["context"]["has_cookie_sessionid"])
+        joined_logs = "\n".join(captured.output)
+        self.assertIn("HTTP 412", joined_logs)
+        self.assertIn("rupload_igvideo/fb_uploader_412", joined_logs)
+        self.assertIn(raw_body, joined_logs)
+        self.assertIn("has_cookie_sessionid=False", joined_logs)
+
+    def test_rupload_application_failure_logs_raw_body_without_resume_get(self):
+        raw_body = '{"status":"fail","message":"upload rejected","code":412}'
+        payload = {"status": "fail", "message": "upload rejected", "code": 412}
+        client = make_client(responder=lambda method, url, kwargs: FakeResponse(
+            payload, text=raw_body))
+        meta = {"width": 1080, "height": 1920,
+                "duration_sec": 4, "duration_ms": 4000}
+        with self.assertLogs("kraken.tls", level="ERROR") as captured:
+            with self.assertRaises(tls.NativeHttpError):
+                client.upload_video("fb_uploader_FAIL", b"video", "FAIL",
+                                    "waterfall", meta)
+        self.assertEqual(len(client.private.calls), 1)
+        self.assertIn(raw_body, "\n".join(captured.output))
+
+    def test_cookie_pruning_is_scoped_to_effective_igt2_and_native_host(self):
+        cookies = {"sessionid": "web-session", "mid": "native-mid"}
+        client = make_client(cookies=cookies)
+        client.request(
+            "GET", "/api/v1/accounts/current_user/",
+            headers={"Authorization": "Not-IGT:2-token"})
+        self.assertIn("sessionid", client.private.cookies.get_dict())
+        sent = client.private.calls[0]
+        self.assertEqual(header(sent, "Authorization"),
+                         "Bearer Not-IGT:2-token")
+
+        external = make_client(cookies=cookies)
+        external._prune_native_cookies(
+            "https://www.instagram.com/api/v1/accounts/current_user/",
+            "Bearer IGT:2:offline-test-token")
+        self.assertIn("sessionid", external.private.cookies.get_dict())
+
+        failed = make_client(cookies=cookies)
+        def reissue_cookie_then_fail(_method, _url, _kwargs):
+            failed.private.cookies.set("sessionid", "unexpected-web-cookie")
+            raise ConnectionError("offline transport failure")
+        failed.private.responder = reissue_cookie_then_fail
+        with self.assertRaises(ConnectionError):
+            failed.request("GET", "/api/v1/accounts/current_user/")
+        self.assertNotIn("sessionid", failed.private.cookies.get_dict())
+
+    def test_ffmpeg_probe_captures_pixel_format_and_audio_codec(self):
+        with tempfile.TemporaryDirectory(prefix="kr-step8-probe-") as tmp:
+            source = Path(tmp) / "sample.mp4"
+            source.write_bytes(b"fake-media")
+            output = SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr=(
+                    "Duration: 00:00:12.50, start: 0.000000, bitrate: 800 kb/s\n"
+                    "Stream #0:0(und): Video: h264 (High), "
+                    "yuv420p(tv, bt709), 1080x1920, 30 fps\n"
+                    "Stream #0:1(eng): Audio: aac (LC), 44100 Hz, stereo\n"),
+            )
+            with patch.object(media, "have_ffmpeg", return_value=True), \
+                    patch.object(media.subprocess, "run", return_value=output):
+                info = media.probe(source)
+        self.assertEqual(info.vcodec.lower(), "h264")
+        self.assertEqual(info.pix_fmt, "yuv420p")
+        self.assertEqual(info.acodec.lower(), "aac")
+        self.assertTrue(media.reels_compatibility(info)["ok"])
+
+    def test_normalize_can_add_a_silent_aac_stream(self):
+        with tempfile.TemporaryDirectory(prefix="kr-step8-silent-") as tmp:
+            source = Path(tmp) / "source.mp4"
+            target = Path(tmp) / "normalized.mp4"
+            source.write_bytes(b"video-without-audio")
+
+            def fake_ffmpeg(command, **_kwargs):
+                Path(command[-1]).write_bytes(b"normalized-mp4")
+                return SimpleNamespace(returncode=0, stderr="")
+
+            with patch.object(media, "have_ffmpeg", return_value=True), \
+                    patch.object(media, "ffmpeg_path", return_value="ffmpeg"), \
+                    patch.object(media.subprocess, "run",
+                                 side_effect=fake_ffmpeg) as run:
+                media.normalize(source, target,
+                                {"reels_add_silent_audio": True})
+            command = run.call_args.args[0]
+            self.assertIn("anullsrc=channel_layout=stereo:sample_rate=44100",
+                          command)
+            self.assertIn("-c:a", command)
+            self.assertEqual(command[command.index("-c:a") + 1], "aac")
+            self.assertEqual(target.read_bytes(), b"normalized-mp4")
+
+    def test_reels_compatibility_transcodes_or_falls_back_without_ffmpeg(self):
+        with tempfile.TemporaryDirectory(prefix="kr-step8-media-") as tmp:
+            root = Path(tmp)
+            src = root / "source.mp4"
+            dst = root / "normalized.mp4"
+            src.write_bytes(b"source-video")
+            compatible = media.Probe(
+                width=1080, height=1920, duration=5, vcodec="h264",
+                acodec="aac", fps=30, size_mb=0.1, pix_fmt="yuv420p")
+
+            with patch.object(media, "have_ffmpeg", return_value=False), \
+                    patch.object(media, "probe", return_value=compatible), \
+                    patch.object(media, "normalize") as normalize:
+                selected, probe, converted = media.prepare_reels_video(src, dst)
+            self.assertEqual(selected, src)
+            self.assertIs(probe, compatible)
+            self.assertFalse(converted)
+            normalize.assert_not_called()
+
+            incompatible = media.Probe(
+                width=1920, height=1080, duration=5, vcodec="hevc",
+                acodec="mp3", fps=30, size_mb=0.1, pix_fmt="yuv422p")
+            transcoded_probe = media.Probe(
+                width=1080, height=1920, duration=5, vcodec="h264",
+                acodec="aac", fps=30, size_mb=0.1, pix_fmt="yuv420p")
+
+            def mock_normalize(_src, target, _cfg):
+                Path(target).write_bytes(b"transcoded-video")
+                return Path(target)
+
+            with patch.object(media, "have_ffmpeg", return_value=True), \
+                    patch.object(media, "probe",
+                                 side_effect=[incompatible, transcoded_probe]), \
+                    patch.object(media, "normalize", side_effect=mock_normalize) as normalize:
+                selected, probe, converted = media.prepare_reels_video(src, dst)
+            self.assertEqual(selected, dst)
+            self.assertIs(probe, transcoded_probe)
+            self.assertTrue(converted)
+            self.assertEqual(selected.read_bytes(), b"transcoded-video")
+            normalize.assert_called_once()
+
+            silent_source = media.Probe(
+                width=1080, height=1920, duration=5, vcodec="h264",
+                acodec="", fps=30, size_mb=0.1, pix_fmt="yuv422p")
+            with patch.object(media, "have_ffmpeg", return_value=True), \
+                    patch.object(media, "probe",
+                                 side_effect=[silent_source, transcoded_probe]), \
+                    patch.object(media, "normalize",
+                                 side_effect=mock_normalize) as normalize:
+                selected, _probe, converted = media.prepare_reels_video(src, dst)
+            self.assertEqual(selected, dst)
+            self.assertTrue(converted)
+            self.assertTrue(normalize.call_args.args[2]["reels_add_silent_audio"])
+
+    def test_api_engine_honors_cover_toggle_and_extracts_media_id_and_code(self):
+        compatible = media.Probe(
+            width=1080, height=1920, duration=6, vcodec="h264",
+            acodec="aac", fps=30, size_mb=0.1, pix_fmt="yuv420p")
+        configure_result = {
+            "status": "ok",
+            "media_id": "12345_67890",
+            "media_code": "REEL-SHORTCODE",
+        }
+        with tempfile.TemporaryDirectory(prefix="kr-step8-engine-") as tmp:
+            video = Path(tmp) / "video.mp4"
+            cover = Path(tmp) / "cover.jpg"
+            video.write_bytes(b"source-video")
+            cover.write_bytes(b"cover-image")
+
+            def engine_for(settings):
+                engine = ApiEngine.__new__(ApiEngine)
+                engine.account = {}
+                engine.account_name = "offline"
+                engine.settings = dict(settings)
+                engine._logged_in = True
+                engine.max_retries = 1
+                engine.verify = False
+                engine.upload_mode = "clip"
+                engine.cl = SimpleNamespace()
+                engine.step = Mock()
+                engine.save = Mock()
+                engine.check_session = Mock()
+                engine._ensure_thumb = Mock(return_value=cover)
+                return engine
+
+            with patch.object(media, "prepare_reels_video",
+                              return_value=(video, compatible, False)), \
+                    patch.object(ios_upload, "publish_reels",
+                                 return_value=configure_result) as publish:
+                disabled = engine_for({"cover_enabled": "0",
+                                       "ios_transcode_wait_min": 0,
+                                       "ios_transcode_wait_max": 0})
+                disabled_result = disabled.upload(video, "caption", cover)
+                disabled._ensure_thumb.assert_not_called()
+                self.assertFalse(publish.call_args.kwargs["cover_enabled"])
+                self.assertEqual(publish.call_args.kwargs["cover_bytes"], b"")
+                self.assertEqual(disabled_result.media_pk, "12345")
+                self.assertEqual(disabled_result.media_code, "REEL-SHORTCODE")
+                self.assertTrue(disabled_result.url.endswith("/reel/REEL-SHORTCODE/"))
+
+                enabled = engine_for({"cover_enabled": 1,
+                                      "ios_transcode_wait_min": 0,
+                                      "ios_transcode_wait_max": 0})
+                enabled_result = enabled.upload(video, "caption", cover)
+                enabled._ensure_thumb.assert_called_once_with(video, cover)
+                self.assertTrue(publish.call_args.kwargs["cover_enabled"])
+                self.assertEqual(publish.call_args.kwargs["cover_bytes"], b"cover-image")
+                self.assertEqual(enabled_result.media_pk, "12345")
+                self.assertEqual(enabled_result.media_code, "REEL-SHORTCODE")
+
+    def test_worker_passes_the_preset_cover_toggle_to_engine_settings(self):
+        # Worker imports a requests-backed proxy module at startup; stub that
+        # optional path so the setting-propagation test remains offline.
+        requests_stub = ModuleType("requests")
+        requests_stub.get = Mock()
+        with patch.dict(sys.modules, {"requests": requests_stub}):
+            from kraken.worker import Runner
+
+        runner = Runner.__new__(Runner)
+        runner.store = SimpleNamespace(sbool=lambda _key: False)
+        settings = {"cover_enabled": 1, "cover_on": 1}
+        # Cover switches are preset-owned; without a selected preset, a generic
+        # preview must not be promoted to a custom Reels cover.
+        unscoped = Runner._warmup_settings(runner, None, settings)
+        self.assertEqual(unscoped["cover_enabled"], 0)
+        self.assertEqual(unscoped["cover_on"], 0)
+        disabled = Runner._warmup_settings(
+            runner, None, settings,
+            preset={"cover_enabled": "0", "cover_on": "0"})
+        self.assertEqual(disabled["cover_enabled"], 0)
+        self.assertEqual(disabled["cover_on"], 0)
+        enabled = Runner._warmup_settings(
+            runner, None, settings,
+            preset={"cover_enabled": "0", "cover_on": "1"})
+        self.assertEqual(enabled["cover_enabled"], 1)
+        self.assertEqual(enabled["cover_on"], 1)
+
+    def test_optional_publication_verification_matches_media_code(self):
+        engine = ApiEngine.__new__(ApiEngine)
+        engine.account_name = "offline"
+        engine.cl = object()
+        engine._unsupported_native = Mock(return_value={
+            "media_id": "777_123", "media_code": "CODE-VERIFY"})
+        result = UploadResult(ok=True, media_pk="777", media_code="CODE-VERIFY")
+        with patch("kraken.engines.api_engine.time.sleep", return_value=None):
+            self.assertTrue(engine.verify_upload(result))
+        engine._unsupported_native.assert_called_once_with(
+            "media_info", "777", use_cache=False)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

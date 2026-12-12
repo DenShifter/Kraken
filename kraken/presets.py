@@ -14,6 +14,7 @@ KRAKEN · Пресеты.
 from __future__ import annotations
 
 import logging
+import os
 import random
 import re
 import shutil
@@ -21,11 +22,20 @@ from pathlib import Path
 
 # Расширения — из общего модуля: раньше здесь был свой список без .avi,
 # и .avi-ролик в одних местах считался видео, а в других нет.
-from .media_types import IMAGE_EXT, MEDIA_EXT  # noqa: E401
+from .media_types import (IMAGE_EXT, MEDIA_EXT, STORY_MEDIA_EXT, VIDEO_EXT)  # noqa: E401
 
 log = logging.getLogger("kraken.presets")
 
 KINDS = ("media", "covers", "avatars", "stories")
+
+
+def flag_is_on(value) -> bool:
+    """Interpret SQLite/API 0/1 flags without treating the string "0" as on."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def safe_name(name: str) -> str:
@@ -56,18 +66,80 @@ def guess_kind(filename: str) -> str:
     return "media"
 
 
+def publication_format(preset: dict | None) -> str:
+    """Return the canonical media format for both current and legacy presets.
+
+    ``post_format`` is authoritative for current presets. Older presets only
+    have ``media_type`` (``reels``/``slideshow``); preserve those values even
+    though a migrated row may have the default ``post_format='reels'``.
+    Story-only presets are also treated as a first-class format.
+    """
+    preset = preset or {}
+    post_format = str(preset.get("post_format") or "").strip().lower()
+    media_type = str(preset.get("media_type") or "").strip().lower()
+
+    if (post_format == "stories" or media_type in ("story", "stories")
+            or (flag_is_on(preset.get("stories_on"))
+                and (preset.get("story_order") or "after") == "only")):
+        return "stories"
+    if post_format in ("photo", "carousel"):
+        return post_format
+
+    # ``slideshow`` was the old name for a photo publication. Honour its
+    # legacy slide count when post_format is still the migrated default.
+    if post_format in ("", "reels"):
+        if media_type in ("photo", "carousel"):
+            return media_type
+        if media_type == "slideshow":
+            try:
+                return "carousel" if int(preset.get("slides_count") or 1) > 1 else "photo"
+            except (TypeError, ValueError):
+                return "photo"
+    return "reels"
+
+
+def _allowed_extensions(kind: str) -> set[str]:
+    kind = (kind or "media").strip().lower()
+    if kind in ("reels", "video", "videos"):
+        return VIDEO_EXT
+    if kind in ("photo", "photos", "carousel", "image", "images",
+                "covers", "avatars", "story_covers"):
+        return IMAGE_EXT
+    if kind in ("story", "stories"):
+        return STORY_MEDIA_EXT
+    return VIDEO_EXT | IMAGE_EXT
+
+
+def _expanded_folder(folder: str | Path) -> Path:
+    raw = os.path.expandvars(os.path.expanduser(str(folder)))
+    return Path(raw)
+
+
+def _filter_files(files: list[dict], kind: str) -> list[dict]:
+    allowed = _allowed_extensions(kind)
+    out = []
+    for item in files:
+        path = item.get("path") or item.get("filename") or ""
+        if Path(path).suffix.lower() in allowed:
+            out.append(item)
+    return out
+
+
 def scan(folder: Path, kind: str = "media") -> list[dict]:
     """Что лежит в папке: имя, путь, размер."""
     folder = Path(folder)
-    if not folder.exists():
+    if not folder.is_dir():
         return []
-    allowed = IMAGE_EXT if kind == "covers" else MEDIA_EXT | IMAGE_EXT
+    allowed = _allowed_extensions(kind)
     out = []
-    for f in sorted(folder.iterdir()):
-        if not f.is_file() or f.suffix.lower() not in allowed:
-            continue
-        out.append({"filename": f.name, "path": str(f),
-                    "size_mb": round(f.stat().st_size / 1048576, 2)})
+    try:
+        for f in sorted(folder.iterdir()):
+            if not f.is_file() or f.suffix.lower() not in allowed:
+                continue
+            out.append({"filename": f.name, "path": str(f),
+                        "size_mb": round(f.stat().st_size / 1048576, 2)})
+    except OSError as exc:
+        log.warning("не удалось просканировать папку пресета %s: %s", folder, exc)
     return out
 
 
@@ -87,7 +159,7 @@ def import_files(store, preset: dict, root: Path, kind: str,
             skipped.append("файл без имени")
             continue
         ext = Path(clean).suffix.lower()
-        allowed = IMAGE_EXT if kind == "covers" else (MEDIA_EXT | IMAGE_EXT)
+        allowed = _allowed_extensions(kind)
         if ext not in allowed:
             skipped.append(f"{clean}: формат {ext or '?'} не подходит")
             continue
@@ -140,7 +212,7 @@ def folder_files(folder: str, kind: str = "media") -> list[dict]:
     """
     if not folder:
         return []
-    return scan(Path(folder).expanduser(), kind)
+    return scan(_expanded_folder(folder), kind)
 
 
 def count_media(folder: str) -> dict:
@@ -153,19 +225,166 @@ def count_media(folder: str) -> dict:
             "total": len(files), "mb": total_mb}
 
 
-def preset_media(store, preset: dict, kind: str = "media") -> list[dict]:
+def preset_media_selection(store, preset: dict,
+                           kind: str | None = "media") -> dict:
+    """Resolve the files for one publication format from one shared rule set.
+
+    ``kind='media'`` follows the preset's post_format/media_type. Explicit
+    ``photo``, ``carousel`` and ``stories`` are used by the worker for their
+    secondary publication paths. Reels may fall back to uploaded ``media``
+    files; stories may fall back to uploaded ``stories`` files. Legacy
+    ``media_type='slideshow'`` presets also retain their uploaded image files.
     """
-    Откуда брать файлы пресета: сначала папка на диске, потом — то,
-    что загружено внутрь папки пресета (старый способ).
-    """
-    field = {"media": "video_folder", "covers": "cover_folder",
-             "stories": "story_folder"}.get(kind, "video_folder")
-    folder = (preset.get(field) or "").strip()
-    if folder:
-        files = folder_files(folder, kind)
-        if files:
-            return files
-    return store.preset_files(preset["id"], kind)
+    preset = preset or {}
+    requested = (kind or "media").strip().lower()
+    if requested in ("media", ""):
+        fmt = publication_format(preset)
+    elif requested in ("story", "stories"):
+        fmt = "stories"
+    elif requested in ("photo", "photos"):
+        fmt = "photo"
+    elif requested in ("carousel",):
+        fmt = "carousel"
+    elif requested in ("video", "videos", "reels"):
+        fmt = "reels"
+    elif requested in ("covers", "avatars", "story_covers"):
+        fmt = requested
+    else:
+        fmt = publication_format(preset)
+
+    spec = {
+        "reels": ("video_folder", "media", "reels"),
+        "photo": ("photo_folder", "", "photo"),
+        "carousel": ("photo_folder", "", "carousel"),
+        "stories": ("story_folder", "stories", "stories"),
+        "covers": ("cover_folder", "covers", "covers"),
+        "avatars": ("avatar_folder", "avatars", "avatars"),
+        "story_covers": ("story_cover_folder", "story_covers", "covers"),
+    }
+    field, fallback_kind, scan_kind = spec.get(
+        fmt, ("video_folder", "media", "reels"))
+
+    # Old ``slideshow`` presets stored their local source in video_folder and
+    # uploaded assets under the generic ``media`` category. Prefer the newer
+    # photo_folder when it exists, but keep the old field as a filtered
+    # image-only fallback for those migrated rows.
+    legacy_slideshow = (
+        str(preset.get("media_type") or "").strip().lower() == "slideshow"
+        and str(preset.get("post_format") or "").strip().lower()
+        in ("", "reels"))
+    if fmt in ("photo", "carousel") and legacy_slideshow:
+        fallback_kind = "media"
+        if not str(preset.get("photo_folder") or "").strip():
+            field = "video_folder"
+
+    raw_folder = str(preset.get(field) or "").strip()
+    folder_path = _expanded_folder(raw_folder) if raw_folder else None
+    folder_issue = ""
+    files: list[dict] = []
+    if not raw_folder:
+        folder_issue = "не задана"
+    elif folder_path is None or not folder_path.exists():
+        folder_issue = "не существует"
+    elif not folder_path.is_dir():
+        folder_issue = "не является папкой"
+    else:
+        files = folder_files(str(folder_path), scan_kind)
+        if not files:
+            folder_issue = "не содержит файлов подходящего формата"
+
+    fallback_used = False
+    if not files and fallback_kind and preset.get("id"):
+        uploaded = store.preset_files(int(preset["id"]), fallback_kind)
+        files = _filter_files(uploaded, scan_kind)
+        fallback_used = bool(files)
+
+    return {
+        "format": fmt,
+        "folder_field": field,
+        "folder": str(folder_path) if folder_path is not None else "",
+        "folder_issue": folder_issue,
+        "allowed_extensions": sorted(_allowed_extensions(scan_kind)),
+        "fallback_kind": fallback_kind,
+        "fallback_used": fallback_used,
+        "files": files,
+    }
+
+
+def media_selection_warning(selection: dict) -> str:
+    """Describe an unset/broken source path without hiding a valid fallback."""
+    issue = str(selection.get("folder_issue") or "")
+    if not issue:
+        return ""
+    fmt = str(selection.get("format") or "media")
+    field = str(selection.get("folder_field") or "папка")
+    path = str(selection.get("folder") or "—")
+    allowed = "/".join(selection.get("allowed_extensions") or [])
+    message = (f"формат {fmt}: папка {field} {issue} (путь: {path}; "
+               f"подходящие расширения: {allowed or 'не заданы'})")
+    if selection.get("fallback_used"):
+        message += (f"; используется загруженная категория "
+                    f"{selection.get('fallback_kind')} "
+                    f"({len(selection.get('files') or [])} файлов)")
+    elif not selection.get("files"):
+        message += "; подходящие файлы не найдены"
+    return message
+
+
+def preset_media(store, preset: dict,
+                 kind: str | None = "media") -> list[dict]:
+    """Return filtered media from the configured folder or preset uploads."""
+    return preset_media_selection(store, preset, kind)["files"]
+
+
+def carousel_slide_range(preset: dict) -> tuple[int, int]:
+    """Validated slide-count range for carousel and legacy slideshow presets."""
+    preset = preset or {}
+    fmt = publication_format(preset)
+    if fmt != "carousel":
+        return 1, 1
+
+    media_type = str(preset.get("media_type") or "").strip().lower()
+    post_format = str(preset.get("post_format") or "").strip().lower()
+    legacy_slideshow = media_type == "slideshow" and post_format in ("", "reels")
+    if legacy_slideshow:
+        try:
+            count = int(preset.get("slides_count") or 2)
+        except (TypeError, ValueError):
+            count = 2
+        count = max(2, min(10, count))
+        return count, count
+
+    try:
+        low = int(preset.get("carousel_min") or 2)
+    except (TypeError, ValueError):
+        low = 2
+    try:
+        high = int(preset.get("carousel_max") or preset.get("slides_count") or low)
+    except (TypeError, ValueError):
+        high = low
+    low = max(2, min(10, low))
+    high = max(low, min(10, high))
+    return low, high
+
+
+def pick_media_files(files: list[dict], count: int,
+                     order: str = "random", *,
+                     avoid: set[str] | None = None,
+                     rng: random.Random | None = None) -> list[dict]:
+    """Select ordered slides or story media from resolved file rows."""
+    if not files or count <= 0:
+        return []
+    available = list(files)
+    avoid_paths = {str(Path(path)) for path in (avoid or set())}
+    fresh = [item for item in available
+             if str(Path(item.get("path") or "")) not in avoid_paths]
+    if not fresh:
+        fresh = available
+    count = max(1, min(int(count), len(fresh)))
+    if order == "sequential":
+        return fresh[:count]
+    chooser = rng or random
+    return chooser.sample(fresh, count) if count < len(fresh) else chooser.sample(fresh, len(fresh))
 
 
 def spread(files: list[dict], total: int, *,
@@ -281,12 +500,8 @@ def pick_cover(store, preset: dict, index: int = 0,
 
     Возвращает {"path", "id", "filename"} или None.
     """
-    # Выключатель обложек. В базе есть два поля: новое cover_enabled
-    # («Ставить свою обложку») и старое cover_on. Читаем оба: у пресетов,
-    # созданных до доработки, заполнено только cover_on, а у новых —
-    # только cover_enabled. Проверка одного лишь cover_on молча
-    # отключала обложки там, где тумблер включён.
-    if not (preset.get("cover_enabled") or preset.get("cover_on")):
+    if not (flag_is_on(preset.get("cover_enabled"))
+            or flag_is_on(preset.get("cover_on"))):
         return None
     # Обложка берётся ТОЛЬКО из папки обложек пресета (cover_folder). Раньше
     # откат шёл на загруженные вручную файлы, а при пустом cover_folder —

@@ -289,9 +289,13 @@ rec = Recorder()
 cl2.private.request = rec
 
 cl2.set_biography("привет")
-bio = rec.find("/api/v1/accounts/set_biography/")
-chk("set_biography: ровно один POST", len(bio) == 1,
-    str([c["method"] for c in bio]))
+bio = rec.find("/api/v1/accounts/edit_profile/")
+chk("set_biography: один POST в accounts/edit_profile",
+    len(bio) == 1 and bio[0]["method"] == "POST",
+    str([(c["method"], c["url"]) for c in bio]))
+chk("set_biography: предварительно загружены актуальные поля",
+    len(rec.find("/api/v1/accounts/current_user/?edit=true")) == 1,
+    str([c["url"] for c in rec.calls]))
 if bio:
     check_post(bio[0], "set_biography")
     body = parse_signed(bio[0]["kw"].get("data"))
@@ -299,6 +303,8 @@ if bio:
         str(body.get("_uid")) == "5522113344"
         and body.get("_uuid") == "DEV-DUMP"
         and body.get("device_id") == "PHONE-DUMP", str(body)[:110])
+    chk("set_biography: biography на месте",
+        body.get("biography") == "привет", str(body.get("biography")))
     chk("set_biography: тело signed_body=SIGNATURE.<json>",
         str(bio[0]["kw"].get("data", "")).startswith("signed_body=SIGNATURE."))
     chk("set_biography: Content-Type form-urlencoded",
@@ -353,9 +359,9 @@ if cov:
     chk("обложка: URL совпадает с X-Entity-Name",
         name == hdr(c, "X-Entity-Name"),
         f"{name} != {hdr(c, 'X-Entity-Name')}")
-    chk("обложка: имя {upload_id}_0_{rand}",
-        name.startswith(upload_id + "_0_") and len(name) > len(upload_id) + 3,
-        name)
+    chk("обложка: fb_uploader_{upload_id} entity без расширения",
+        name == "fb_uploader_" + upload_id
+        and not name.endswith((".jpg", ".jpeg", ".png")), name)
     check_post(c, "обложка")
     chk("обложка: X-Entity-Type image/jpeg",
         hdr(c, "X-Entity-Type") == "image/jpeg", hdr(c, "X-Entity-Type"))
@@ -366,10 +372,11 @@ if cov:
         hdr(c, "Content-Type"))
     chk("обложка: Offset=0", hdr(c, "Offset") == "0", hdr(c, "Offset"))
     p = json.loads(hdr(c, "X-Instagram-Rupload-Params") or "{}")
-    chk("обложка: params media_type=2 + размеры кадра",
+    chk("обложка: params media_type=2 + dimensions/compression/retry",
         p.get("media_type") == "2" and p.get("upload_id") == upload_id
         and p.get("upload_media_width") == "1080"
-        and p.get("upload_media_height") == "1920", str(p)[:90])
+        and p.get("upload_media_height") == "1920"
+        and "image_compression" in p and "retry_context" in p, str(p)[:160])
 
 # ── шаг 2: видео ─────────────────────────────────────────────────
 vid = rec3.find("/rupload_igvideo/")
@@ -379,19 +386,22 @@ if vid:
     post_c = vid[0]
     chk("видео: метод POST", post_c["method"] == "POST", post_c["method"])
     video_entity_name = hdr(post_c, "X-Entity-Name")
-    chk("видео: URL посимвольно совпадает с X-Entity-Name",
+    chk("видео: URL посимвольно совпадает с entity без расширения",
         post_c["url"].rsplit("/", 1)[-1] == video_entity_name
-        and video_entity_name.endswith(".mp4"),
+        and video_entity_name == "fb_uploader_" + upload_id
+        and not video_entity_name.endswith(".mp4"),
         f"{post_c['url']} ; {video_entity_name}")
     check_post(post_c, "видео POST")
     chk("видео POST: X-Entity-Type video/mp4",
         hdr(post_c, "X-Entity-Type") == "video/mp4", hdr(post_c, "X-Entity-Type"))
     p = json.loads(hdr(post_c, "X-Instagram-Rupload-Params") or "{}")
-    chk("видео POST: params с duration/xsharing/extract",
+    chk("видео POST: params с duration/xsharing/retry/extract",
         p.get("media_type") == "2"
         and p.get("upload_media_duration_ms") == "12500"
+        and p.get("is_clips_video") == "1"
         and p.get("xsharing_user_ids") == "[]"
-        and p.get("extract_audio_chunk") == "0", str(p)[:90])
+        and "retry_context" in p
+        and p.get("extract_audio_chunk") == "0", str(p)[:120])
     chk("видео POST: тело — бинарный mp4, НЕ JSON",
         post_c["kw"].get("data") == video_bytes,
         str(type(post_c["kw"].get("data"))))

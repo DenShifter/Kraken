@@ -168,7 +168,7 @@ cl._build_headers()
 rec = Recorder()
 cl.private.request = rec
 cover_bytes = b"\xff\xd8cover-jpeg-bytes\xff\xd9"
-cover_name = "1760000000000_0_ab12cd34ef567"
+cover_name = "fb_uploader_1760000000000"
 cl.upload_photo(cover_name, cover_bytes, "1760000000000", META)
 cov = rec.find("/rupload_igphoto/")
 chk("обложка: новый upload — один POST без preflight GET",
@@ -179,7 +179,7 @@ if cov:
     chk("обложка: URL совпадает с X-Entity-Name",
         c["url"].rsplit("/", 1)[-1] == hdr(c, "X-Entity-Name"),
         f"{c['url']} ; {hdr(c, 'X-Entity-Name')}")
-    chk("обложка: адрес /rupload_igphoto/{upload_id}_0_{rand}",
+    chk("обложка: адрес /rupload_igphoto/fb_uploader_{upload_id}",
         c["url"].endswith("/rupload_igphoto/" + cover_name), c["url"])
     chk("обложка: X-Entity-Type image/jpeg",
         hdr(c, "X-Entity-Type") == "image/jpeg", hdr(c, "X-Entity-Type"))
@@ -193,12 +193,14 @@ if cov:
         hdr(c, "X-Entity-Length") == str(len(cover_bytes)),
         hdr(c, "X-Entity-Length"))
     params = json.loads(hdr(c, "X-Instagram-Rupload-Params") or "{}")
-    chk("обложка: в params media_type=2 (видео)",
+    chk("обложка: в params media_type=2 (Reels cover)",
         params.get("media_type") == "2", str(params.get("media_type")))
-    chk("обложка: в params upload_id и размеры",
+    chk("обложка: upload_id, размеры, compression и retry_context",
         params.get("upload_id") == "1760000000000"
         and params.get("upload_media_width") == "1080"
-        and params.get("upload_media_height") == "1920", str(params)[:80])
+        and params.get("upload_media_height") == "1920"
+        and "image_compression" in params
+        and "retry_context" in params, str(params)[:160])
     chk("обложка: Authorization Bearer IGT:2",
         hdr(c, "Authorization").startswith("Bearer IGT:2:"),
         hdr(c, "Authorization")[:18])
@@ -237,12 +239,13 @@ if up:
     chk("POST: X-IG-Device-ID из дампа",
         hdr(post, "X-IG-Device-ID") == "DEV-1", hdr(post, "X-IG-Device-ID"))
     p = json.loads(hdr(post, "X-Instagram-Rupload-Params") or "{}")
-    chk("POST: params media_type=2, duration, clips-video; no Android fields",
+    chk("POST: Reels params media_type/duration/clips/xsharing/retry",
         p.get("media_type") == "2"
         and p.get("upload_media_duration_ms") == "12500"
         and p.get("is_clips_video") == "1"
-        and "xsharing_user_ids" not in p
-        and p.get("extract_audio_chunk") == "0", str(p)[:120])
+        and p.get("xsharing_user_ids") == "[]"
+        and "retry_context" in p
+        and p.get("extract_audio_chunk") == "0", str(p)[:160])
     chk("POST: тело — байты ролика, НЕ JSON",
         post["kw"].get("data") == payload, str(type(post["kw"].get("data"))))
     chk("POST: Content-Type application/octet-stream",
@@ -413,11 +416,11 @@ def post_call(fn, name):
 
 body = post_call(lambda: cl2.set_biography("привет"), "set_biography")
 if body is not None:
-    chk("set_biography: путь /api/v1/accounts/set_biography/",
-        rec4.calls[-1]["url"].endswith("/api/v1/accounts/set_biography/"),
+    chk("set_biography: нативный путь accounts/edit_profile",
+        rec4.calls[-1]["url"].endswith("/api/v1/accounts/edit_profile/"),
         rec4.calls[-1]["url"])
-    chk("set_biography: raw_text на месте",
-        body.get("raw_text") == "привет", str(body.get("raw_text")))
+    chk("set_biography: biography на месте",
+        body.get("biography") == "привет", str(body.get("biography")))
     chk("set_biography: live first_name/username/email/phone preserved",
         {key: body.get(key) for key in (
             "first_name", "username", "email", "phone_number")} == {

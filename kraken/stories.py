@@ -18,12 +18,14 @@ import tempfile
 import time
 from pathlib import Path
 
+from .media_types import IMAGE_EXT, STORY_VIDEO_EXT
+
 log = logging.getLogger("kraken.stories")
 
 # Расширения, которые Instagram принимает в сторис. Берём из общего
 # модуля, но для сторис список у́же: там не принимают .avi/.mkv/.webm.
-PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
-VIDEO_EXT = {".mp4", ".mov", ".m4v"}
+PHOTO_EXT = IMAGE_EXT
+VIDEO_EXT = STORY_VIDEO_EXT
 
 # Безопасная зона для стикера ссылки. Instagram считает координаты
 # относительно центра экрана: 0.0 — центр, диапазон примерно -0.5…0.5.

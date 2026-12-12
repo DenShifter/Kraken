@@ -13,10 +13,10 @@ from datetime import datetime, timedelta, tzinfo, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import (captions, media, photos, proxies, scenarios, stories,
+from . import (captions, media, photos, presets, proxies, scenarios, stories,
                tagbank, uniqueizer)
 from . import scenarios as scenes
-from .engines import EngineError, ErrorKind, make_engine
+from .engines import (EngineError, ErrorKind, classify_exception, make_engine)
 from .media_types import IMAGE_EXT, VIDEO_EXT
 from .paths import TMP_DIR
 from .store import Store
@@ -90,7 +90,8 @@ def get_timezone(tz_name: str | None) -> tzinfo:
 try:                                    # есть ли пакет tzdata в системе
     import tzdata as _tzdata           # noqa: F401
     HAVE_TZDATA = True
-except Exception:                       # noqa: BLE001
+except Exception as exc:                # noqa: BLE001
+    log.debug("пакет tzdata недоступен; использую системные пояса: %s", exc)
     HAVE_TZDATA = False
 
 
@@ -117,12 +118,8 @@ class Runner:
         self._account_locks: dict[int, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._engines: dict[int, object] = {}
-        # id задания, в рамках которого идёт текущий залив.
-        # Всё, что воркер пишет в ленту, дублируется в лог этого задания.
-        # id текущего задания (task_id). Ниже — свойство, которое держит
-        # это значение ещё и в store: store.step() дублирует строки в
-        # task_logs, только если видит для себя «текущее задание».
-        self._current_task_id: int | None = None
+        # Пер-контекст job-поля находятся в threading.local (см. _CTX_DEFAULTS);
+        # у Runner нет общего изменяемого task/config/preset состояния.
         self._explain_at = 0.0
         # Последняя записанная в лог ПРИЧИНА простоя. Нужна, чтобы не
         # повторять одну и ту же строку каждые 20 секунд: в историю
@@ -140,13 +137,6 @@ class Runner:
         # перед каждым заданием, иначе хеш предыдущего поста уйдёт в
         # историю следующего (дубли «находились» бы там, где их нет)
         self._ready_phash = ""
-        # активный пресет и конфигурация текущего запуска — нужны
-        # _daily_limit и _prepare; создаём сразу, а не в start()
-        self.active_preset: dict | None = None
-        self.active_config: dict | None = None
-        # сколько публикаций попросили в текущей пачке (из пресета/GUI):
-        # нужно, чтобы прогрев не урезал явно заданный размер
-        self._requested_posts = 0
         # ═══ ПОТОКО-ЛОКАЛЬНЫЙ КОНТЕКСТ ЗАДАНИЯ ═══
         # Раньше _temp_path / _ready_hash / _ready_phash /
         # _active_account_id / _photo_ready были обычными атрибутами
@@ -202,7 +192,8 @@ class Runner:
                             continue
                         shutil.rmtree(d, ignore_errors=True)
                         removed += 1
-                    except OSError:
+                    except OSError as exc:
+                        log.debug("не проверена временная папка %s: %s", d, exc)
                         continue
         except Exception as exc:  # noqa: BLE001
             log.debug("уборка временных каталогов: %s", exc)
@@ -227,6 +218,9 @@ class Runner:
         # отложенный старт» для заданий, которые уже никогда не поедут.
         "_batch_jobs": None,
         "_batch_aborted": False,
+        "_job_task_id": 0,
+        "_job_config": None,
+        "_job_preset": None,
     }
 
     def _ctx_local(self):
@@ -312,26 +306,6 @@ class Runner:
     def _photo_ready(self, value):
         self._ctx_set("_photo_ready", list(value or []))
 
-    @property
-    def current_task_id(self) -> int | None:
-        return self._current_task_id
-
-    @current_task_id.setter
-    def current_task_id(self, tid: int | None) -> None:
-        """
-        Ставит текущее задание сразу в двух местах: у воркера и в store.
-
-        Воркеру оно нужно для счётчиков (`_task_count`), а store — для того,
-        чтобы каждый `store.step(...)` дублировался в `task_logs` этого
-        запуска. Раньше значение жило только в воркере, поэтому логи по
-        task_id оставались пустыми, хотя шаги шли.
-        """
-        self._current_task_id = int(tid) if tid else None
-        try:
-            self.store.current_task_id = self._current_task_id
-        except Exception as exc:  # noqa: BLE001
-            log.debug("не записал task_id в store: %s", exc)
-
     # ---------- логирование шагов ----------
 
     def step(self, message: str, stage: str = "info",
@@ -348,7 +322,7 @@ class Runner:
             aid = self._active_account_id
         try:
             self.store.step(aid, message, stage=stage, level=level,
-                            task_id=self.current_task_id)
+                            task_id=int(self._ctx_get("_job_task_id") or 0))
         except Exception as exc:  # noqa: BLE001
             # логирование не должно ломать публикацию
             log.warning("не записал шаг «%s»: %s", message[:60], exc)
@@ -361,7 +335,8 @@ class Runner:
         return datetime.now(tz).replace(
             hour=0, minute=0, second=0, microsecond=0).timestamp()
 
-    def _daily_limit(self, account: dict) -> int:
+    def _daily_limit(self, account: dict, preset: dict | None = None,
+                     requested_posts: int = 0) -> int:
         """Суточный лимит публикаций аккаунта.
 
         Берётся из ПРЕСЕТА (posts_per_acc), а не из аккаунта: поле
@@ -369,21 +344,10 @@ class Runner:
         источников правды. У аккаунта остаётся только прогрев.
         """
         base = 3
-        # Пресет берём в таком порядке:
-        #   1) пресет активного запуска (active_preset) — это то, что выбрал
-        #      пользователь в конфигурации;
-        #   2) preset_id у аккаунта (поле есть не во всех версиях базы);
-        #   3) первый пресет типа content.
-        #
-        # Раньше был только шаг 2. В таблице accounts колонки preset_id нет,
-        # account.get("preset_id") всегда давал None, и лимит падал на
-        # дефолт base=3. Из-за этого «20 постов на аккаунт» молча
-        # превращались в 3 задания на аккаунт.
-        preset = None
-        active = getattr(self, "active_preset", None)
-        if active:
-            preset = self.store.preset(int(active.get("id") or 0))
-        if not preset:
+        # The caller may supply the run's preset explicitly. Generic queue
+        # checks fall back to the account's legacy preset (if any), then the
+        # first content preset; no shared Runner state is consulted.
+        if preset is None:
             pid = account.get("preset_id") or 0
             preset = self.store.preset(int(pid)) if pid else None
         if not preset:
@@ -411,7 +375,7 @@ class Runner:
         # Теперь прогрев применяется, только если он включён В САМОМ
         # ПРЕСЕТЕ (warmup_on). Аккаунт, у которого пресет просит 20
         # публикаций, получает 20 — как и написано в настройках.
-        preset_warmup = bool(preset and preset.get("warmup_on"))
+        preset_warmup = bool(preset and _int_flag(preset.get("warmup_on")))
         if not preset_warmup:
             return base
 
@@ -425,8 +389,8 @@ class Runner:
         start = max(1, int(preset.get("warmup_posts_min") or 1))
         span = max(0, base - start)
         grown = start + int(span * age / max(1, warm))
-        if self._requested_posts:
-            grown = max(grown, min(base, self._requested_posts))
+        if requested_posts:
+            grown = max(grown, min(base, int(requested_posts)))
         return max(1, min(base, grown))
 
     def _in_active_hours(self) -> bool:
@@ -449,7 +413,9 @@ class Runner:
                 " AND status = 'pending' AND COALESCE(force_now, 0) = 1"
                 " LIMIT 1", (int(account_id),))
             return bool(row)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("не удалось проверить force_now для аккаунта #%s: %s",
+                        account_id, exc)
             return False
 
     def _job_should_stop(self, job: dict | None = None) -> bool:
@@ -479,7 +445,8 @@ class Runner:
         own = int(account.get("batch_size") or 0)
         return own if own > 0 else self.store.sint("batch_size", 20)
 
-    def can_post(self, account: dict) -> tuple[bool, str]:
+    def can_post(self, account: dict,
+                 job: dict | None = None) -> tuple[bool, str]:
         if not account["enabled"]:
             return False, "выключен"
         # «Отработан» — аккаунт выполнил план по пресету. Повторно не берём:
@@ -502,7 +469,8 @@ class Runner:
             if not self._in_active_hours() and not force:
                 return False, "вне активных часов"
             done = self.store.published_since(account["id"], self._day_start())
-            limit = self._daily_limit(account)
+            limit = self._daily_limit(
+                account, preset=self._preset_for(job) if job else None)
             if done >= limit:
                 return False, f"дневной лимит {done}/{limit}"
 
@@ -534,9 +502,10 @@ class Runner:
         """
         return "api"
 
-    def _config_settings(self, settings: dict) -> dict:
+    def _config_settings(self, settings: dict,
+                         config: dict | None = None) -> dict:
         """
-        Пробрасывает параметры эмуляции из активной конфигурации в движок.
+        Пробрасывает параметры эмуляции конфигурации конкретной job в движок.
 
         Без этого выбор «Версия iOS / Версия Instagram / TLS-отпечаток /
         Способ входа» в конфигурации оставался бы только надписью в интерфейсе:
@@ -545,7 +514,7 @@ class Runner:
         Ключи называются так же, как их ждёт api_engine:
           ig_version, ios_version, tls_mode, auth_mode.
         """
-        cfg = getattr(self, "active_config", None)
+        cfg = config or {}
         if not cfg:
             return settings
         out = dict(settings)
@@ -560,22 +529,33 @@ class Runner:
         return out
 
     def _warmup_settings(self, preset_id: int | None,
-                         settings: dict) -> dict:
+                         settings: dict, config: dict | None = None,
+                         preset: dict | None = None) -> dict:
         """Resolve one canonical Reels warmup config for the account job."""
-        settings = self._config_settings(settings)
+        settings = self._config_settings(settings, config)
         # The worker owns the one canonical warmup phase. Disable ApiEngine's
         # best-effort login warmup so enabled jobs do not warm twice and a
         # disabled preset cannot be bypassed during login.
         settings["api_warmup_session"] = "0"
-        pr = self.store.preset(preset_id) if preset_id else None
+        pr = (preset if preset is not None else
+              self.store.preset(preset_id) if preset_id else None)
         out = dict(settings)
+        # The API engine receives settings, not the full preset. Carry the
+        # preset's authoritative cover switch into that boundary so a generic
+        # generated preview (`make_thumbnail`) cannot be mistaken for an
+        # enabled custom Reels cover when the preset toggle is off.
+        cover_enabled = bool(pr and (
+            _int_flag(pr.get("cover_enabled"))
+            or _int_flag(pr.get("cover_on"))))
+        out["cover_enabled"] = int(cover_enabled)
+        out["cover_on"] = int(cover_enabled)
         if not self.store.sbool("warmup_enabled"):
             out["_warmup"] = {
                 "enabled": False,
                 "skip_reason": "глобальный переключатель warmup_enabled выключен",
             }
             return out
-        if pr and not bool(pr.get("warmup_on")):
+        if pr and not _int_flag(pr.get("warmup_on")):
             out["_warmup"] = {
                 "enabled": False,
                 "skip_reason": f"в пресете #{preset_id} выключен warmup_on",
@@ -618,7 +598,7 @@ class Runner:
         Баны и лимиты учитываются отдельно в _handle_error, потому что
         оттуда известно, ЧЕМ именно закончилась ошибка.
         """
-        tid = self.current_task_id
+        tid = int(self._ctx_get("_job_task_id") or 0)
         if not tid:
             return
         try:
@@ -631,7 +611,7 @@ class Runner:
 
     def _task_mark(self, kind: str, acc: dict, text: str = "") -> None:
         """Отмечает в текущем задании бан/лимит/пропуск."""
-        tid = self.current_task_id
+        tid = int(self._ctx_get("_job_task_id") or 0)
         if not tid:
             return
         field = {"ban": "ban_count", "limit": "limit_count",
@@ -653,7 +633,9 @@ class Runner:
         """
         try:
             jar = engine.session_cookies() if hasattr(engine, "session_cookies") else {}
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] не прочитались cookies движка: %s",
+                      acc.get("username"), exc)
             return
         sid = (jar.get("sessionid") or "").strip()
         ds = (jar.get("ds_user_id") or "").strip()
@@ -678,26 +660,29 @@ class Runner:
         except Exception as exc:  # noqa: BLE001
             log.debug("сессия в базу не легла: %s", exc)
 
-    def _preset_for(self, job: dict | None) -> dict | None:
-        """
-        Пресет для конкретного задания.
+    def _config_for(self, job: dict | None) -> dict | None:
+        """Return the SQLite config loaded for this job, without shared state."""
+        row = job or {}
+        if "_config" in row:
+            return row.get("_config")
+        config_id = int(row.get("config_id") or 0)
+        return self.store.config(config_id)
 
-        Приоритет: preset_id самого задания -> активный пресет воркера.
-        Это убирает race condition, когда два потока лили из разных
-        пресетов и брали чужую папку/подпись/теги.
-        """
-        pid = int((job or {}).get("preset_id") or 0)
-        if pid:
-            pr = self.store.preset(pid)
-            if pr:
-                return pr
-        return getattr(self, "active_preset", None)
+    def _preset_for(self, job: dict | None) -> dict | None:
+        """Return the SQLite preset selected by this job's own preset_id."""
+        row = job or {}
+        if "_preset" in row:
+            return row.get("_preset")
+        preset_id = int(row.get("preset_id") or 0)
+        return self.store.preset(preset_id)
 
     def schedule_batch(self, account_ids: list[int] | None = None,
                        creative_ids: list[int] | None = None,
                        size: int | None = None,
                        preset_id: int | None = None,
-                       force_now: bool = False) -> dict:
+                       force_now: bool = False,
+                       task_id: int | None = None,
+                       config_id: int | None = None) -> dict:
         """
         Пачка: каждому аккаунту по N видиков, аккаунты идут по очереди.
 
@@ -706,11 +691,15 @@ class Runner:
           shared  — все аккаунты получают один и тот же набор
           random  — случайные N для каждого
         """
-        # пресет, к которому привязать создаваемые задания
-        pid = int(preset_id or 0)
-        if not pid:
-            ap = getattr(self, "active_preset", None)
-            pid = int(ap.get("id") or 0) if ap else 0
+        # Resolve configuration and preset from the IDs supplied for this
+        # launch. No mutable Runner-wide context is consulted.
+        cid = int(config_id or 0)
+        cfg = self.store.config(cid) if cid else None
+        if cid and cfg is None:
+            return {"created": 0,
+                    "reason": f"конфигурация #{cid} не найдена"}
+        pid = int(preset_id or (cfg or {}).get("preset_id") or 0)
+        pr = self.store.preset(pid) if pid else None
 
         accounts = [a for a in self.store.accounts(only_enabled=True)
                     if not account_ids or a["id"] in account_ids]
@@ -729,7 +718,6 @@ class Runner:
         # в сеть с домашнего IP нельзя: это подставит все аккаунты разом.
         # Раньше здесь ничего не проверялось, движок получал proxy_dsn=None
         # и молча ходил напрямую.
-        cfg = getattr(self, "active_config", None) or {}
         if cfg:
             prx = self.assign_proxies(cfg, accounts)
             if not prx["ok"]:
@@ -739,7 +727,6 @@ class Runner:
                 return {"created": 0, "reason": prx["reason"],
                         "proxy_error": True}
 
-        self._requested_posts = int(size or 0)
         mode = self.store.setting("batch_creative_mode", "unique")
         # «Как раздавать видео на пачку» — главный выбор в GUI.
         pick = self.store.setting("creative_pick", "unique")
@@ -748,14 +735,14 @@ class Runner:
         # Если запуск идёт по пресету, его настройки главнее старых
         # глобальных (вкладки «Залив»/«Настройки»). Иначе пресет,
         # где явно сказано «случайный порядок», лился бы по алфавиту.
-        pr = self.store.preset(pid) if pid else None
         if pr:
-            if pr.get("shuffle_files"):
+            if _int_flag(pr.get("shuffle_files")):
                 pool = list(pool)
                 random.shuffle(pool)
             pick = "unique"   # пресет всегда раздаёт разные ролики
             if not size:
                 size = int(pr.get("posts_per_acc") or 0) or None
+        requested_posts = int(size or 0)
         # --- ПАУЗА МЕЖДУ ПОСТАМИ ВНУТРИ ПАЧКИ ---
         # Приоритет: пресет → глобальная настройка → дефолт.
         #
@@ -890,7 +877,8 @@ class Runner:
             # ГЛАВНАЯ ЗАЩИТА ОТ БАНА: дневной лимит.
             # Раньше пачка лила сколько задано, лимит игнорировался —
             # аккаунты и улетали в бан на 2-3 десятке за день.
-            limit = self._daily_limit(acc)
+            limit = self._daily_limit(
+                acc, preset=pr, requested_posts=requested_posts)
             done_today = self.store.published_since(
                 acc["id"], self._day_start())
             left_today = max(0, limit - done_today)
@@ -918,8 +906,9 @@ class Runner:
             when = time.time() if force_now else cursor
             jid = self.store.add_job(
                 acc["id"], ids[0], when, preset_id=pid,
-                task_id=self.current_task_id or 0, force_now=force_now,
-                creative_ids=ids, total_count=len(ids))
+                task_id=int(task_id or 0), config_id=cid,
+                force_now=force_now, creative_ids=ids,
+                total_count=len(ids))
             if jid:
                 created += 1
                 total_posts += len(ids)
@@ -946,8 +935,6 @@ class Runner:
                 wave += 1
                 wave_span = 0.0
 
-        self.store.log(None, "info",
-                       "1 задание на 1 аккаунт (прогрев + профиль + N публикаций)")
         return {"created": created, "total_posts": total_posts,
                 "jobs_per_account": 1, "mode": mode, "plan": plan,
                 "warnings": warnings, "parallel": parallel,
@@ -994,7 +981,7 @@ class Runner:
                     "reason": f"в пуле прокси #{plist_id} нет ни одного "
                               f"рабочего адреса", "map": {}}
 
-        if self.store.sbool("proxy_shuffle") or cfg.get("proxy_shuffle"):
+        if self.store.sbool("proxy_shuffle") or _int_flag(cfg.get("proxy_shuffle")):
             pool = list(pool)
             random.shuffle(pool)
 
@@ -1017,7 +1004,18 @@ class Runner:
         return {"ok": True, "assigned": len(assigned), "reason": "",
                 "map": assigned}
 
-    def schedule_all(self) -> dict:
+    def schedule_all(self, task_id: int | None = None,
+                     config_id: int | None = None,
+                     preset_id: int | None = None) -> dict:
+        """Legacy single-post scheduler with explicit optional run IDs."""
+        cid = int(config_id or 0)
+        cfg = self.store.config(cid) if cid else None
+        if cid and cfg is None:
+            return {"created": 0,
+                    "reason": f"конфигурация #{cid} не найдена"}
+        pid = int(preset_id or (cfg or {}).get("preset_id") or 0)
+        preset = self.store.preset(pid) if pid else None
+        tid = int(task_id or 0)
         accounts = self.store.accounts(only_enabled=True)
         creatives = [c for c in self.store.creatives() if c["enabled"]]
         if not accounts or not creatives:
@@ -1030,7 +1028,7 @@ class Runner:
         start_hour = self.store.sint("active_from", 9)
 
         for acc in accounts:
-            limit = self._daily_limit(acc)
+            limit = self._daily_limit(acc, preset=preset)
             done = self.store.published_since(acc["id"], self._day_start())
             slots = max(0, limit - done)
             base = datetime.now(tz).replace(
@@ -1043,11 +1041,9 @@ class Runner:
                 if slots <= 0:
                     break
                 when = base + timedelta(minutes=offset)
-                ap = getattr(self, "active_preset", None)
                 if self.store.add_job(acc["id"], creative["id"],
-                                      when.timestamp(),
-                                      preset_id=int(ap.get("id") or 0) if ap else 0,
-                                      task_id=self.current_task_id or 0):
+                                      when.timestamp(), preset_id=pid,
+                                      task_id=tid, config_id=cid):
                     created += 1
                     slots -= 1
                     offset += gap + random.randint(0, max(1, jitter))
@@ -1068,7 +1064,7 @@ class Runner:
         if not preset:
             return "подпись: пресет не выбран — текст из карточки ролика"
         text = preset.get("caption") or ""
-        cap_on = bool(preset.get("caption_on"))
+        cap_on = bool(_int_flag(preset.get("caption_on")))
         n_lines = len([ln for ln in text.splitlines() if ln.strip()])
         has_tags = "{tags}" in text or "{tagset}" in text
         try:
@@ -1225,7 +1221,7 @@ class Runner:
         # выключенной глобальной настройке.
         uniq_on = self.store.sbool("uniqueizer_enabled")
         if preset is not None:
-            uniq_on = bool(preset.get("uniq_on"))
+            uniq_on = bool(_int_flag(preset.get("uniq_on")))
 
         # Режим и тумблеры уникализации: пресет главнее глобальных.
         def uopt(pkey: str, gkey: str, default):
@@ -1273,7 +1269,7 @@ class Runner:
         # Старый режим остаётся как откат: если глубокий не собрался
         # (нет ffmpeg, битый граф), публикуем через прежний путь, а
         # причину пишем в лог задачи — падать всем заданием нельзя.
-        deep_on = bool(preset and preset.get("deep_uniq"))
+        deep_on = bool(preset and _int_flag(preset.get("deep_uniq")))
         video = None
         status = ""
         # подложка выбирается ОДИН раз на весь ролик: при повторной
@@ -1403,7 +1399,8 @@ class Runner:
         # тумблер включён новым полем, обложка молча превращалась в кадр
         # из ролика, а папка обложек игнорировалась.
         cover_wanted = bool(preset and (
-            preset.get("cover_enabled") or preset.get("cover_on")))
+            _int_flag(preset.get("cover_enabled"))
+            or _int_flag(preset.get("cover_on"))))
         cover = None
         if cover_wanted:
             from . import presets as pmod
@@ -1440,7 +1437,8 @@ class Runner:
                             self.step(f"обложка не уникализировалась "
                                       f"({exc}) — беру как есть", "uniq")
                             cover = cp
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("обложка не подготовлена, беру кадр видео: %s", exc)
                     cover = None
             if cover is None:
                 self.step("обложка: своя не найдена — кадр из ролика "
@@ -1456,7 +1454,8 @@ class Runner:
             if not thumb.exists():
                 try:
                     media.thumbnail(video, thumb, offset=1.0)
-                except media.MediaError:
+                except media.MediaError as exc:
+                    log.debug("превью %s не создано: %s", video.name, exc)
                     thumb = None
             if thumb and not thumb.exists():
                 thumb = None
@@ -1548,9 +1547,36 @@ class Runner:
     # ---------- задание ----------
 
     def _process_job(self, job: dict) -> None:
-        """Обработчик с эксклюзивным lock на весь жизненный цикл аккаунта."""
-        with self._get_account_lock(int(job["account_id"])):
-            return self._process_job_locked_account(job)
+        """Load immutable job context and process under its account lock."""
+        job = dict(job)
+        task_id = int(job.get("task_id") or 0)
+        config_id = int(job.get("config_id") or 0)
+        preset_id = int(job.get("preset_id") or 0)
+        # The queue row is the source of truth. Read its config and preset
+        # from SQLite here, at claim time, never from launch-thread globals.
+        config = self.store.config(config_id)
+        preset = self.store.preset(preset_id)
+        job["_config"] = config
+        job["_preset"] = preset
+
+        local = self._ctx_local()
+        missing = object()
+        keys = ("_job_task_id", "_job_config", "_job_preset")
+        previous = {key: getattr(local, key, missing) for key in keys}
+        self._ctx_set("_job_task_id", task_id)
+        self._ctx_set("_job_config", config)
+        self._ctx_set("_job_preset", preset)
+        try:
+            with self.store.task_context(task_id):
+                with self._get_account_lock(int(job["account_id"])):
+                    return self._process_job_locked_account(job)
+        finally:
+            for key, value in previous.items():
+                if value is missing:
+                    if hasattr(local, key):
+                        delattr(local, key)
+                else:
+                    setattr(local, key, value)
 
     def _process_job_locked_account(self, job: dict) -> None:
         """Обработать задание. Если это первый ролик пачки — сразу всю пачку.
@@ -1570,8 +1596,9 @@ class Runner:
         # включительно: смена IP посреди пачки выглядит как переезд
         # аккаунта между странами и провоцирует чекпоинт.
         lease = proxies.LEASES
-        leased = lease.claim(int(acc["id"]), self._lease_pool(acc),
-                             per_proxy=self._lease_per_proxy(),
+        config = self._config_for(job)
+        leased = lease.claim(int(acc["id"]), self._lease_pool(acc, config),
+                             per_proxy=self._lease_per_proxy(config),
                              prefer=acc.get("proxy_id"))
         if leased is not None and leased.get("dsn"):
             acc["proxy_dsn"] = leased["dsn"]
@@ -1595,7 +1622,8 @@ class Runner:
             if leased is not None:
                 lease.release(int(acc["id"]))
 
-    def _lease_pool(self, acc: dict) -> list[dict]:
+    def _lease_pool(self, acc: dict,
+                    config: dict | None = None) -> list[dict]:
         """
         Пул, из которого выдаётся прокси аккаунту.
 
@@ -1603,22 +1631,24 @@ class Runner:
         включённые адреса. Пустой список означает «прокси не выдаём»
         (например, источник 9proxy: там адрес уже привязан к аккаунту).
         """
-        cfg = getattr(self, "active_config", None) or {}
+        cfg = config or {}
         plist_id = int(cfg.get("proxy_list_id") or 0)
         try:
             pool = self.store.proxies(only_enabled=True)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("не удалось загрузить пул прокси: %s", exc)
             return []
         if plist_id:
             pool = [p for p in pool if int(p.get("list_id") or 0) == plist_id]
         return pool
 
-    def _lease_per_proxy(self) -> int:
+    def _lease_per_proxy(self, config: dict | None = None) -> int:
         """Сколько аккаунтов разрешено на один адрес в этой конфигурации."""
-        cfg = getattr(self, "active_config", None) or {}
+        cfg = config or {}
         try:
             return max(1, int(cfg.get("accs_per_proxy") or 1))
-        except Exception:  # noqa: BLE001
+        except (TypeError, ValueError) as exc:
+            log.debug("accs_per_proxy некорректен, использую 1: %s", exc)
             return 1
 
     def _process_job_locked(self, job: dict, acc: dict) -> None:
@@ -1636,7 +1666,7 @@ class Runner:
         self._batch_jobs = list(jobs)
         self._batch_aborted = False
 
-        ok, reason = self.can_post(acc)
+        ok, reason = self.can_post(acc, job=job)
         if not ok:
             # ═══ П.5: ОТЛОЖЕННЫЙ СТАРТ НЕ СДВИГАЕТСЯ ═══
             # Раньше здесь безусловно писалось time.time() + 600, то есть
@@ -1694,8 +1724,9 @@ class Runner:
         titles = {"sniper": "Снайпер", "farm": "Автономный фарм",
                   "follow": "Массфолловинг"}
         try:
-            settings = self._warmup_settings(int(preset.get("id") or 0),
-                                             self.store.settings())
+            settings = self._warmup_settings(
+                int(preset.get("id") or 0), self.store.settings(),
+                config=self._config_for(job), preset=preset)
             engine = make_engine(kind, acc, self.sessions_dir,
                                  acc.get("proxy_dsn"), settings)
             self._engines[aid] = engine
@@ -1759,8 +1790,9 @@ class Runner:
             if engine is not None:
                 try:
                     engine.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("[%s] закрытие движка завершилось ошибкой: %s",
+                              aid, exc)
             self._engines.pop(aid, None)
             with self._lock:
                 self._busy.discard(aid)
@@ -1809,11 +1841,10 @@ class Runner:
                     if not interruptible_wait(random.uniform(3, 8), lambda: not self.store.sbool("running")):
                         raise EngineError("операция остановлена пользователем", ErrorKind.UNKNOWN, retryable=False)
 
-            _pid = next((j.get("preset_id") for j in jobs
-                         if j.get("preset_id")), None)
-            if not _pid and self.active_preset:
-                _pid = self.active_preset.get("id")
-            settings = self._warmup_settings(_pid, self.store.settings())
+            _pid = int((preset0 or {}).get("id") or 0) or None
+            config0 = self._config_for(jobs[0] if jobs else None)
+            settings = self._warmup_settings(
+                _pid, self.store.settings(), config=config0, preset=preset0)
             engine = make_engine(kind, acc, self.sessions_dir,
                                  acc.get("proxy_dsn"), settings)
             engine.should_stop = self._engine_stop_callback(jobs[0] if jobs else None)
@@ -1859,7 +1890,8 @@ class Runner:
                 # ВАЖНО: не зовём _handle_error — он через bump_job вернёт
                 # задание в 'pending', и программа зайдёт в аккаунт ещё раз.
                 # Именно из-за этого в логе было по два входа подряд.
-                self._report_login_failure(acc, exc, kind)
+                self._report_login_failure(acc, exc, kind,
+                                           job=jobs[0] if jobs else job)
                 return
 
             self.store.update_account(aid, last_login=time.time())
@@ -1921,11 +1953,12 @@ class Runner:
 
             # ---- упаковка и очистка профиля (до залива) ----
             if preset0:
-                if (preset0.get("clean_on") or preset0.get("avatar_on")
-                        or preset0.get("profile_name_on")
-                        or preset0.get("bio_mode") == "csv"
-                        or preset0.get("bio_template")
-                        or preset0.get("bio_link_on")):
+                if (_int_flag(preset0.get("clean_on"))
+                        or _int_flag(preset0.get("avatar_on"))
+                        or _int_flag(preset0.get("profile_name_on"))
+                        or _int_flag(preset0.get("bio_on"))
+                        or _int_flag(preset0.get("bio_link_on"))
+                        or self._profile_csv_needed(preset0)):
                     self._profile_prepare(engine, acc, preset0,
                                           jobs[0]["id"] if jobs else 0)
                     # перечитаем аккаунт: _profile_prepare мог обновить
@@ -1935,7 +1968,7 @@ class Runner:
                         acc = fresh
 
                 # ---- сторис «до Reels» ----
-                if preset0.get("stories_on") and \
+                if _int_flag(preset0.get("stories_on")) and \
                         (preset0.get("story_order") or "after") == "before":
                     self._publish_stories(engine, acc, preset0,
                                           jobs[0]["id"] if jobs else 0,
@@ -2001,7 +2034,7 @@ class Runner:
                 self.store.set_status(aid, "working",
                                       f"залив · {kind} · {idx}/{total}")
                 if idx < total:
-                    _pr = self.store.preset(int(_pid)) if _pid else None
+                    _pr = self._preset_for(item)
                     p_min = max(0, int((_pr or {}).get("pause_min") or 0))
                     p_max = max(p_min, int((_pr or {}).get("pause_max") or 0))
                     if _pr and p_max > 0:
@@ -2128,11 +2161,11 @@ class Runner:
         self._batch_jobs = list(batch)
         self._batch_aborted = False
         try:
-            _pid = next((j.get("preset_id") for j in batch
-                         if j.get("preset_id")), None)
-            if not _pid and self.active_preset:
-                _pid = self.active_preset.get("id")
-            settings = self._warmup_settings(_pid, self.store.settings())
+            _preset = self._preset_for(batch[0] if batch else job)
+            _config = self._config_for(batch[0] if batch else job)
+            _pid = int((_preset or {}).get("id") or 0) or None
+            settings = self._warmup_settings(
+                _pid, self.store.settings(), config=_config, preset=_preset)
             engine = make_engine(kind, acc, self.sessions_dir,
                                  acc.get("proxy_dsn"), settings)
             engine.should_stop = self._engine_stop_callback(job)
@@ -2164,22 +2197,36 @@ class Runner:
             with self._lock:
                 self._busy.discard(aid)
 
+    def _log_media_selection_issue(self, aid: int, jid: int,
+                                   message: str, level: str = "warn",
+                                   stage: str = "media") -> None:
+        """Write a source diagnostic to the task log and account timeline."""
+        task_id = int(self._ctx_get("_job_task_id") or 0)
+        if task_id:
+            self.store.task_log(task_id, level, message, is_detail=0)
+        else:
+            self.store.log(aid, level, message)
+        # Explicit task_id=0 avoids duplicating the task_log row above; the
+        # account timeline still gets the same actionable warning.
+        self.store.step(aid, message, stage=stage, job_id=jid,
+                        level=level, task_id=0)
+
     def _post_one(self, engine, acc: dict, creative: dict, jid: int,
                   idx: int, total: int, kind: str,
                   job: dict | None = None,
                   finalize_job: bool = True) -> bool:
-        """Подготовить файл, собрать подпись и залить один ролик."""
+        """Подготовить файл, собрать подпись и опубликовать один элемент."""
         aid = acc["id"]
+        preset = self._preset_for(job)
+        fmt = presets.publication_format(preset)
 
-        # Режим «Только сторис (без Reels)»: ролик не публикуем — на его
-        # месте выходит сторис. Так задание не простаивает, а контент
-        # уходит в сторис, как выбрано в пресете.
-        _p = self._preset_for(job)
-        if (_p and _p.get("stories_on")
-                and (_p.get("story_order") or "after") == "only"):
-            self.store.step(aid, f"[{idx}/{total}] режим «только сторис» — "
-                                 f"Reels пропущен", stage="story", job_id=jid)
-            self._publish_stories(engine, acc, _p, jid, idx, total)
+        # Публикация сторис — отдельный формат: источник всегда story_folder,
+        # а видео-креатив не прогоняется через Reels-подготовку.
+        if fmt == "stories":
+            self.store.step(aid, f"[{idx}/{total}] формат stories — "
+                                 "Reels/photo публикация пропущена",
+                            stage="story", job_id=jid)
+            self._publish_stories(engine, acc, preset or {}, jid, idx, total)
             # В account-level batch отмечаем одну завершённую публикацию,
             # но сам job закрываем только после всех N элементов.
             if finalize_job:
@@ -2191,24 +2238,37 @@ class Runner:
             self.store.set_status(aid, "ok", "сторис опубликованы")
             return True
 
+        is_photo_post = fmt in ("photo", "carousel")
+        video = None
+        thumb = None
         try:
-            self.store.step(aid, f"[{idx}/{total}] {creative['filename']} · "
-                                 f"готовлю файл", stage="prepare", job_id=jid)
-            self._active_account_id = acc["id"]
-            video, thumb = self._prepare(creative, acc, job_id=jid,
-                                         idx=idx,
-                                         preset=self._preset_for(job))
-            self._temp_path = video
-            self._temp_thumb = thumb
-            self.store.step(aid, f"[{idx}/{total}] файл готов: {video.name}",
-                            stage="prepare", job_id=jid)
+            self._active_account_id = aid
+            if is_photo_post:
+                # Фото/карусель готовятся из своей папки ниже. Не передаём
+                # JPEG в _prepare(), который намеренно принимает только видео.
+                video = None
+                self._temp_path = None
+                self._temp_thumb = None
+                self._ready_hash = ""
+                self._ready_phash = ""
+                self._photo_ready = []
+                self.store.step(aid, f"[{idx}/{total}] {creative['filename']} · "
+                                     "готовлю фото", stage="prepare", job_id=jid)
+            else:
+                self.store.step(aid, f"[{idx}/{total}] {creative['filename']} · "
+                                     "готовлю файл", stage="prepare", job_id=jid)
+                video, thumb = self._prepare(creative, acc, job_id=jid,
+                                             idx=idx, preset=preset)
+                self._temp_path = video
+                self._temp_thumb = thumb
+                self.store.step(aid, f"[{idx}/{total}] файл готов: {video.name}",
+                                stage="prepare", job_id=jid)
 
             # Пресет главнее: у него своя подпись со спинтаксом и макросами.
             # Берём пресет ИЗ ЗАДАНИЯ — так при параллельном заливе двумя
             # пресетами каждый ролик получает свой, без гонки.
-            preset = self._preset_for(job)
             text = (preset.get("caption") or "") if preset else (creative["caption"] or "")
-            if preset and not preset.get("caption_on"):
+            if preset and not _int_flag(preset.get("caption_on")):
                 text = ""
             caption = captions.render(
                 text,
@@ -2229,8 +2289,7 @@ class Runner:
                             stage="upload", job_id=jid)
 
             # ---- формат публикации: Reels / фото / карусель ----
-            fmt = (preset or {}).get("post_format") or "reels"
-            if fmt in ("photo", "carousel"):
+            if is_photo_post:
                 result = self._upload_photo_post(engine, preset, caption,
                                                  loc, aid, jid, idx, total)
             else:
@@ -2262,8 +2321,8 @@ class Runner:
                     if rp:
                         self.store.remember_ready_phash(
                             login, rp, result.media_code or "")
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] хеш готового медиа не сохранён: %s", aid, exc)
             self.store.set_status(aid, "ok", result.url)
             self.store.step(aid, f"[{idx}/{total}] залито · {result.url}",
                             stage="upload", job_id=jid)
@@ -2271,7 +2330,7 @@ class Runner:
             # ---- первый комментарий (CTA-мостик в сторис) ----
             # Публикуем сразу после успешной верификации Reels, пока пост
             # свежий. Ошибка комментария не роняет залив.
-            if (preset and preset.get("cta_on") and preset.get("cta_text")
+            if (preset and _int_flag(preset.get("cta_on")) and preset.get("cta_text")
                     and result.media_pk):
                 try:
                     cta = captions.render(
@@ -2287,13 +2346,15 @@ class Runner:
                                  f"{len(cta)} симв.",
                             stage="comment", job_id=jid)
                 except Exception as exc:  # noqa: BLE001
+                    self._reraise_fatal(exc)
                     self.store.step(
                         aid, f"комментарий не оставлен: {str(exc)[:100]}",
                         stage="comment", level="warn", job_id=jid)
 
             # ---- сторис со стикером ссылки (только «после Reels») ----
             story_order = (preset or {}).get("story_order") or "after"
-            if preset and preset.get("stories_on") and story_order == "after":
+            if preset and _int_flag(preset.get("stories_on")) \
+                    and story_order == "after":
                 self._publish_stories(engine, acc, preset, jid, idx, total)
 
             # История публикаций: по ней проверка «уже заливался» в
@@ -2312,10 +2373,12 @@ class Runner:
             except Exception as exc:  # noqa: BLE001
                 log.debug("история публикаций: %s", exc)
 
-            # Файл удаляем ТОЛЬКО здесь — после finish_job("published").
-            # Если залив упал, код сюда не дойдёт и ролик останется в папке.
-            self._cleanup_after_upload(video, creative, acc, jid, idx, total,
-                                       preset=preset)
+            # Reels-файл удаляем ТОЛЬКО после успешной публикации.
+            # Фото и сторис имеют собственные переключатели удаления исходников
+            # (_upload_photo_post / _publish_stories), поэтому сюда не попадают.
+            if not is_photo_post:
+                self._cleanup_after_upload(video, creative, acc, jid, idx, total,
+                                           preset=preset)
 
             if self.notifier:
                 flag = "✓" if result.verified else "?"
@@ -2353,7 +2416,8 @@ class Runner:
         """
         try:
             p = Path(path) if path else None
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.debug("путь временного файла не разобран: %s", exc)
             return
         if not p or not p.exists():
             return
@@ -2371,8 +2435,11 @@ class Runner:
                 except ValueError:
                     continue
             else:
+                log.debug("временный файл %s расположен вне разрешённых каталогов",
+                          p)
                 return
-        except (ValueError, OSError):
+        except (ValueError, OSError) as exc:
+            log.debug("путь временного файла %s не проверен: %s", p, exc)
             return
         if real.suffix.lower() not in (VIDEO_EXT | IMAGE_EXT):
             return
@@ -2396,13 +2463,13 @@ class Runner:
         # Тумблер пресета «Удалять использованные файлы» главнее глобального.
         delete_it = self.store.sbool("delete_after_upload")
         if preset is not None:
-            delete_it = bool(preset.get("delete_used"))
+            delete_it = bool(_int_flag(preset.get("delete_used")))
         if not delete_it:
             return
         pick_mode = self.store.setting("creative_pick", "same")
         uniq_on = self.store.sbool("uniqueizer_enabled")
         if preset is not None:
-            uniq_on = bool(preset.get("uniq_on"))
+            uniq_on = bool(_int_flag(preset.get("uniq_on")))
 
         try:
             if uniq_on or video != src:
@@ -2451,7 +2518,7 @@ class Runner:
         поиск в Instagram (один раз, потом в кэш). Так поиск локаций
         не дёргается на каждый пост.
         """
-        if not preset or not preset.get("geo_on"):
+        if not preset or not _int_flag(preset.get("geo_on")):
             return None
         locs = photos.parse_locations(preset.get("geo_locations") or "")
         if not locs:
@@ -2510,7 +2577,8 @@ class Runner:
                     continue
                 try:
                     sha = hashlib.sha256(Path(one).read_bytes()).hexdigest()
-                except OSError:
+                except OSError as exc:
+                    log.debug("SHA-проверка фото %s не выполнена: %s", one, exc)
                     sha = ""
 
                 # --- точный повтор: тот же файл уже уходил на аккаунт ---
@@ -2518,7 +2586,9 @@ class Runner:
                 if sha:
                     try:
                         dup_sha = bool(self.store.ready_sha_exists(login, sha))
-                    except AttributeError:
+                    except AttributeError as exc:
+                        log.debug("проверка SHA недоступна в этом хранилище: %s",
+                                  exc)
                         dup_sha = False
 
                 # --- почти тот же файл по картинке ---
@@ -2535,7 +2605,9 @@ class Runner:
                     try:
                         dup_sig, ncc = self.store.ready_sig_duplicate(
                             login, sig, min_ncc=0.95)
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("проверка фото-дубля для %s не выполнена: %s",
+                                    login, exc)
                         dup_sig = False
 
                 if not dup_sha and not dup_sig:
@@ -2554,8 +2626,9 @@ class Runner:
                 if last:
                     try:
                         Path(last[0]).unlink()
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        log.debug("[%s] временная копия %s не удалена: %s",
+                                  aid, last[0], exc)
                 last = (one, sha, sig)
                 how = (f"похожесть {int(round(ncc * 100))}%"
                        if sig else "та же картинка")
@@ -2583,25 +2656,59 @@ class Runner:
                            idx: int, total: int):
         """Опубликовать фото или карусель. Возвращает UploadResult."""
         from .engines.base import UploadResult
-        folder = preset.get("photo_folder") or ""
-        if not folder:
-            raise RuntimeError("папка с фото не выбрана в пресете")
+        preset = preset or {}
+        fmt = presets.publication_format(preset)
+        is_carousel = fmt == "carousel"
+        selection = presets.preset_media_selection(
+            self.store, preset, "carousel" if is_carousel else "photo")
+        folder = str(selection.get("folder") or "")
+        source_warning = presets.media_selection_warning(selection)
+        if source_warning and selection.get("fallback_used"):
+            self._log_media_selection_issue(aid, jid, source_warning,
+                                            level="warn", stage="upload")
+        if not selection["files"]:
+            message = source_warning or (
+                f"формат {fmt}: подходящие изображения не найдены "
+                f"(путь: {folder or '—'})")
+            self._log_media_selection_issue(aid, jid, message,
+                                            level="error", stage="upload")
+            raise RuntimeError(message)
+
         login = (preset.get("_acc_login") or preset.get("account_login")
                  or str(aid))
-        uniq = bool(preset.get("photo_uniq"))
+        uniq = bool(_int_flag(preset.get("photo_uniq")))
         order = preset.get("carousel_order") or "random"
-        is_carousel = (preset.get("post_format") == "carousel")
-
         if is_carousel:
-            lo, hi = photos.clamp_slides(preset.get("carousel_min") or 2,
-                                         preset.get("carousel_max") or 5)
+            lo, hi = presets.carousel_slide_range(preset)
             count = random.randint(lo, hi)
+            if len(selection["files"]) < lo:
+                self._log_media_selection_issue(
+                    aid, jid,
+                    f"формат carousel: настроено {lo}..{hi} слайдов, "
+                    f"но по пути {folder or '—'} найдено только "
+                    f"{len(selection['files'])} изображений",
+                    level="warn", stage="upload")
+            if len(selection["files"]) < 2:
+                message = (f"формат carousel: требуется минимум 2 изображения, "
+                           f"найдено {len(selection['files'])} "
+                           f"(путь: {folder or '—'})")
+                self._log_media_selection_issue(aid, jid, message,
+                                                level="error", stage="upload")
+                raise RuntimeError(message)
         else:
             count = 1
 
-        picked = photos.pick_slides(folder, count, order)
+        picked_items = presets.pick_media_files(
+            selection["files"], count, order=order)
+        picked = [str(item.get("path") or item.get("filename") or "")
+                  for item in picked_items]
+        picked = [path for path in picked if path]
         if not picked:
-            raise RuntimeError(f"в папке нет фото: {folder}")
+            message = f"формат {fmt}: не удалось выбрать изображения " \
+                       f"из папки {folder or '—'}"
+            self._log_media_selection_issue(aid, jid, message,
+                                            level="error", stage="upload")
+            raise RuntimeError(message)
         self.store.step(aid, f"[{idx}/{total}] фото: выбрано {len(picked)} "
                              f"из папки", stage="upload", job_id=jid)
 
@@ -2656,20 +2763,25 @@ class Runner:
                     if fph:
                         self.store.remember_ready_sig(login, fph, row_code)
                 self._photo_ready = []
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] хеши слайдов не сохранены: %s", aid, exc)
 
             # оригиналы удаляем ТОЛЬКО после подтверждённой публикации
-            if preset.get("photo_delete_used"):
+            if _int_flag(preset.get("photo_delete_used")):
                 from pathlib import Path as _P
+                deleted_sources = 0
                 for src in picked:
                     try:
                         _P(src).unlink()
-                    except OSError:
-                        pass
-                self.store.step(aid, f"[{idx}/{total}] исходники удалены: "
-                                     f"{len(picked)}", stage="upload",
-                                job_id=jid)
+                        deleted_sources += 1
+                    except OSError as exc:
+                        log.warning("[%s] исходник %s не удалён после публикации: %s",
+                                    aid, src, exc)
+                self.store.step(
+                    aid, f"[{idx}/{total}] исходники удалены: "
+                         f"{deleted_sources}/{len(picked)}", stage="upload",
+                    level="info" if deleted_sources == len(picked) else "warn",
+                    job_id=jid)
 
             return UploadResult(ok=True, media_pk=pk, media_code="",
                                 url=f"https://instagram.com/p/{pk}" if pk else "",
@@ -2744,7 +2856,7 @@ class Runner:
             return {"comments": 0, "blocked": False}
 
         # --- антидубль ---
-        farm_wide = bool(preset.get("sn_nodup_farm"))
+        farm_wide = bool(_int_flag(preset.get("sn_nodup_farm")))
         fresh = []
         for t in targets:
             if self.store.sniper_seen(t["code"], login, farm_wide=farm_wide):
@@ -2771,7 +2883,7 @@ class Runner:
         want = min(scenarios.plan_counts(lo, hi), len(targets))
         pmin = int(preset.get("sn_pause_min") or 45)
         pmax = max(pmin, int(preset.get("sn_pause_max") or 120))
-        like_on = bool(preset.get("sn_like_on"))
+        like_on = bool(_int_flag(preset.get("sn_like_on")))
         like_chance = int(preset.get("sn_like_chance") or 60)
 
         self.store.step(aid, f"снайпер: план {want} комментариев, "
@@ -2822,9 +2934,9 @@ class Runner:
         """Прогрев аккаунта без публикации."""
         aid = acc["id"]
         login = acc.get("username") or acc.get("name") or ""
-        feed = bool(preset.get("farm_feed"))
-        reels = bool(preset.get("farm_reels"))
-        tags_on = bool(preset.get("farm_tags_on"))
+        feed = bool(_int_flag(preset.get("farm_feed")))
+        reels = bool(_int_flag(preset.get("farm_reels")))
+        tags_on = bool(_int_flag(preset.get("farm_tags_on")))
         tags = [t.strip().lstrip("#") for t in
                 (preset.get("farm_tags") or "").split(",") if t.strip()] \
             if tags_on else None
@@ -2983,7 +3095,7 @@ class Runner:
             return {"done": 0, "blocked": False}
 
         want = min(want, len(targets))
-        prewarm = bool(preset.get("fl_prewarm_on"))
+        prewarm = bool(_int_flag(preset.get("fl_prewarm_on")))
         prewarm_chance = int(preset.get("fl_prewarm_chance") or 50)
         self.store.step(aid, f"массфолловинг: {action} · план {want} · "
                              f"сегодня уже {done_today}/{daily}",
@@ -3058,7 +3170,7 @@ class Runner:
         Приоритет ссылки: своя у аккаунта (из CSV) -> список в пресете
         -> пусто (тогда стикер просто не ставим).
         """
-        if not preset or not preset.get("story_link_on"):
+        if not preset or not _int_flag(preset.get("story_link_on")):
             return []
         url = stories.normalize_url(
             stories.pick_link(preset.get("story_links") or "",
@@ -3073,25 +3185,23 @@ class Runner:
     def _publish_stories(self, engine, acc: dict, preset: dict,
                          jid: int, idx: int, total: int) -> list[str]:
         """Залить сторис из папки пресета. Возвращает pk залитых сторис."""
-        folder = (preset or {}).get("story_folder") or ""
         if not preset:
             return []
-        if not folder:
-            # Молчать здесь нельзя: в пресете включены сторис, а папки нет —
-            # пользователь ищет «почему сторис не выходят» и не находит
-            # ни строчки в логе.
-            self.store.step(
-                acc["id"],
-                "сторис включены, но не выбрана папка со сторис в пресете — "
-                "пропускаю", stage="story", level="warn", job_id=jid)
-            self.store.log(acc["id"], "warn",
-                           "сторис: не задана папка сторис в пресете")
-            return []
         aid = acc["id"]
+        selection = presets.preset_media_selection(self.store, preset, "stories")
+        folder = str(selection.get("folder") or "")
+        files = list(selection.get("files") or [])
+        source_warning = presets.media_selection_warning(selection)
+        if source_warning:
+            self._log_media_selection_issue(
+                aid, jid, source_warning,
+                level="warn" if files else "error", stage="story")
+        if not files:
+            return []
         used: set[str] = set()
         count = max(1, int(preset.get("stories_per_acc") or 1))
-        uniq_on = bool(preset.get("story_uniq"))
-        delete_used = bool(preset.get("story_delete_used"))
+        uniq_on = bool(_int_flag(preset.get("story_uniq")))
+        delete_used = bool(_int_flag(preset.get("story_delete_used")))
         order = preset.get("story_order") or "after"
         pid = int(preset.get("id") or 0)
 
@@ -3111,10 +3221,15 @@ class Runner:
 
         pks: list[str] = []
         for n in range(count):
-            path = stories.pick_media(folder, avoid=used)
+            choice = presets.pick_media_files(
+                files, 1, order="random", avoid=used)
+            path = str((choice[0].get("path") or choice[0].get("filename") or "")
+                       if choice else "")
             if not path:
-                self.store.step(aid, f"сторис: в папке нет файлов ({folder})",
-                                stage="story", level="warn", job_id=jid)
+                message = (f"формат stories: не найдено подходящих медиа "
+                           f"(путь: {folder or '—'})")
+                self._log_media_selection_issue(
+                    aid, jid, message, level="warn", stage="story")
                 break
             used.add(path)
 
@@ -3153,15 +3268,17 @@ class Runner:
                 if work != path and Path(work).exists():
                     try:
                         Path(work).unlink()
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        log.debug("[%s] временный файл сторис %s не удалён: %s",
+                                  aid, work, exc)
                 if work_dir is not None:
                     # убираем опустевший kr_story_* (только свой: если в
                     # каталоге что-то осталось, rmdir его не тронет)
                     try:
                         work_dir.rmdir()
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        log.debug("[%s] временная папка сторис %s не удалена: %s",
+                                  aid, work_dir, exc)
 
             if delete_used:
                 try:
@@ -3174,7 +3291,7 @@ class Runner:
                                     level="warn", job_id=jid)
 
         # закрепление в «Актуальное»
-        if pks and preset.get("story_highlight_on") and pid:
+        if pks and _int_flag(preset.get("story_highlight_on")) and pid:
             try:
                 title = captions.render(
                     preset.get("story_highlight_name") or "Info",
@@ -3193,6 +3310,28 @@ class Runner:
                                 level="warn", job_id=jid)
         return pks
 
+    def _profile_csv_needed(self, preset: dict | None) -> bool:
+        """Whether this job needs to claim one row from preset profile CSV.
+
+        Bio rows are consumed only for an enabled CSV bio, an enabled profile
+        link sourced from CSV, or an enabled story sticker that can use the
+        row's story_link. Merely selecting CSV mode must not consume data or
+        change profile bio when the explicit bio toggle is off.
+        """
+        if not preset or not int(preset.get("id") or 0):
+            return False
+        mode = str(preset.get("bio_mode") or "template").strip().lower()
+        bio_csv = _int_flag(preset.get("bio_on")) and mode == "csv"
+        link_csv = (
+            _int_flag(preset.get("bio_link_on"))
+            and str(preset.get("bio_link_source") or "csv").strip().lower()
+            == "csv")
+        story_csv = (
+            _int_flag(preset.get("stories_on"))
+            and _int_flag(preset.get("story_link_on"))
+            and mode == "csv")
+        return bool(bio_csv or link_csv or story_csv)
+
     def _profile_prepare(self, engine, acc: dict, preset: dict,
                          jid: int) -> None:
         """Упаковка профиля: очистка, аватар, био из CSV или шаблона.
@@ -3205,7 +3344,8 @@ class Runner:
         aid = acc["id"]
 
         # ---- 1. очистка старых постов ----
-        if preset.get("clean_on") and preset.get("clean_posts"):
+        if (_int_flag(preset.get("clean_on"))
+                and _int_flag(preset.get("clean_posts"))):
             limit = max(0, int(preset.get("clean_posts_limit") or 30))
             try:
                 pks = engine.my_media_ids(limit=limit)
@@ -3229,7 +3369,8 @@ class Runner:
                                 stage="clean", level="warn", job_id=jid)
 
         # ---- 2. очистка сторис и Highlights ----
-        if preset.get("clean_on") and preset.get("clean_stories"):
+        if (_int_flag(preset.get("clean_on"))
+                and _int_flag(preset.get("clean_stories"))):
             try:
                 hls = engine.my_highlight_ids()
                 for pk in hls:
@@ -3256,7 +3397,7 @@ class Runner:
                                 stage="clean", level="warn", job_id=jid)
 
         # ---- 3. аватар ----
-        if preset.get("avatar_on"):
+        if _int_flag(preset.get("avatar_on")):
             folder = preset.get("avatar_folder") or ""
             path = stories.pick_media(folder) if folder else None
             # аватарки — это фото; pick_media вернёт и видео, отфильтруем
@@ -3290,7 +3431,7 @@ class Runner:
                             aid, f"аватар обновлён: {Path(path).name}",
                             stage="profile", job_id=jid)
                         # удаляем ТОЛЬКО при подтверждённом успехе
-                        if preset.get("avatar_delete_used"):
+                        if _int_flag(preset.get("avatar_delete_used")):
                             try:
                                 Path(path).unlink()
                                 self.store.step(
@@ -3307,7 +3448,7 @@ class Runner:
                                     stage="profile", level="warn", job_id=jid)
 
         # ---- 4. имя профиля ----
-        if preset.get("profile_name_on"):
+        if _int_flag(preset.get("profile_name_on")):
             name_template = (preset.get("profile_name_template") or "").strip()
             if name_template:
                 display_name = captions.render(
@@ -3335,16 +3476,19 @@ class Runner:
                                     stage="profile", level="warn", job_id=jid)
 
         # ---- 5. био ----
-        mode = preset.get("bio_mode") or "template"
+        mode = str(preset.get("bio_mode") or "template").strip().lower()
+        bio_on = _int_flag(preset.get("bio_on"))
         bio = ""
         row = None
         pid = int(preset.get("id") or 0)
-        if mode == "csv" and pid:
-            # Атомарная выдача строки: два потока не возьмут одну и ту же
+        if self._profile_csv_needed(preset):
+            # Атомарная выдача строки: два потока не возьмут одну и ту же.
+            # Не получаем строку только из-за выбранного CSV-режима: для био
+            # он действует лишь при bio_on=1; ссылка/сторис могут потребовать
+            # ту же строку независимо от изменения описания.
             row = self.store.claim_profile_row(pid, aid,
                                                acc.get("username") or "")
             if row:
-                bio = row.get("bio") or ""
                 if row.get("story_link") and not acc.get("story_link"):
                     acc["story_link"] = row["story_link"]
                 self.store.update_account(aid, profile_row=int(row["id"]),
@@ -3353,10 +3497,14 @@ class Runner:
                                      f"из CSV", stage="profile", job_id=jid)
             else:
                 self.store.step(aid, "профиль: свободных строк CSV нет — "
-                                     "био не меняю", stage="profile",
+                                     "значения из CSV пропущены", stage="profile",
                                 level="warn", job_id=jid)
-        else:
-            bio = preset.get("bio_template") or ""
+
+        if bio_on:
+            if mode == "csv" and pid:
+                bio = (row or {}).get("bio") or ""
+            else:
+                bio = preset.get("bio_template") or ""
 
         if bio:
             text = captions.render(
@@ -3381,17 +3529,17 @@ class Runner:
         # ---- 5. ссылка в шапке профиля (Волна 6) ----
         # Отдельный тумблер: на iOS ссылка ставится и на личный профиль,
         # поэтому это не часть «био», а самостоятельное действие.
-        if preset.get("bio_link_on"):
+        if _int_flag(preset.get("bio_link_on")):
             url = ""
             if (preset.get("bio_link_source") or "csv") == "csv":
                 url = (row or {}).get("story_link") or acc.get("story_link") or ""
                 if not url:
                     # запасная ссылка из пресета
-                    url = scenes.pick_link(preset.get("bio_link_urls") or "", "", 0)
+                    url = stories.pick_link(preset.get("bio_link_urls") or "", "", 0)
             else:
-                url = scenes.pick_link(preset.get("bio_link_urls") or "", "",
-                                       random.randint(0, 5))
-            url = scenes.normalize_url(url)
+                url = stories.pick_link(preset.get("bio_link_urls") or "", "",
+                                        random.randint(0, 5))
+            url = stories.normalize_url(url)
             if url:
                 title = captions.render(
                     preset.get("bio_link_title") or "",
@@ -3415,7 +3563,7 @@ class Runner:
                                 job_id=jid)
 
         # ---- 6. перевод в Creator/Business (только при явном тумблере) ----
-        if preset.get("pro_on"):
+        if _int_flag(preset.get("pro_on")):
             kind = preset.get("pro_type") or "creator"
             cat = scenes.pro_category(kind, preset.get("pro_category") or "")
             try:
@@ -3465,10 +3613,11 @@ class Runner:
             log.debug("отметка «отработан»: %s", exc)
 
     def _report_login_failure(self, acc: dict, exc: Exception,
-                              kind: str) -> None:
+                              kind: str, job: dict | None = None) -> None:
         """Вход не удался. Аккаунт выключаем, задания НЕ возвращаем в очередь."""
-        text = str(exc)[:400] or "без описания"
-        ekind = getattr(exc, "kind", ErrorKind.UNKNOWN)
+        classified = classify_exception(exc)
+        text = str(classified)[:400] or "без описания"
+        ekind = classified.kind
 
         # ── ПРОКСИ 407: вход не состоялся, но аккаунт не виноват ──
         # Раньше этот случай шёл общим путём: статус «error», кулдаун на
@@ -3484,7 +3633,7 @@ class Runner:
                 level="warn")
             self.store.set_status(acc["id"], "ok",
                                   f"прокси 407: {text[:180]}")
-            self._switch_proxy(acc, "HTTP 407")
+            self._switch_proxy(acc, "HTTP 407", job=job)
             return
 
         # ── СЕССИЯ ИСТЕКЛА (login_required) ──
@@ -3494,11 +3643,25 @@ class Runner:
         # файл сессии не трогаем.
         if ekind == ErrorKind.SESSION:
             self._protect_account_cooldown(acc["id"], text)
+            token_only = False
+            if not str(acc.get("password") or "").strip():
+                session_blob = str(acc.get("ios_token") or acc.get("cookies") or "")
+                try:
+                    from . import ios_session as iossess
+                    token_only = bool(iossess.extract_token(session_blob))
+                except Exception:  # noqa: BLE001
+                    token_only = bool(acc.get("ios_token"))
+            recovery = (
+                "только iOS-токен, пароля нет — автоматический вход остановлен; "
+                "импортируй новую сессию"
+                if token_only else
+                "нужна новая iOS-сессия; парольный fallback не выполняется")
             self.store.log(acc["id"], "error",
-                           f"[{kind}] вход: сессия истекла (login_required)")
-            self.store.step(acc["id"],
-                            "❌ сессия истекла (login_required) — нужна "
-                            "новая iOS-сессия", stage="session", level="error")
+                           f"[{kind}] вход: сессия отклонена, причина: {text}")
+            self.store.step(
+                acc["id"], f"❌ сессия отклонена: {text[:300]} · {recovery}",
+                stage="session", level="error",
+                job_id=(job or {}).get("id"))
             self.store.set_status(acc["id"], "login_required",
                                   f"Сессия истекла (login_required): "
                                   f"{text[:200]}")
@@ -3570,7 +3733,8 @@ class Runner:
 
     # ---------- 9proxy: замена сгоревшего порта ----------
 
-    def _switch_proxy(self, acc: dict, reason: str = "") -> dict | None:
+    def _switch_proxy(self, acc: dict, reason: str = "",
+                      job: dict | None = None) -> dict | None:
         """
         Переключает аккаунт на СЛЕДУЮЩИЙ рабочий прокси из пула.
 
@@ -3581,7 +3745,7 @@ class Runner:
         заход упрётся в ту же стену.
 
         Что делает:
-          • берёт пул активной конфигурации;
+          • берёт пул конфигурации job (если ID сохранён в строке задания);
           • исключает текущий прокси аккаунта;
           • пробует адреса по кругу, пропуская занятые другими потоками;
           • привязывает найденный к аккаунту и отпускает прежний лизинг.
@@ -3591,7 +3755,8 @@ class Runner:
         Причину пишет в лог задачи — молча не возвращаем.
         """
         try:
-            pool = [p for p in self._lease_pool(acc)
+            pool = [p for p in self._lease_pool(
+                        acc, self._config_for(job) if job else None)
                     if (p.get("dsn") or "").strip()]
         except Exception as exc:  # noqa: BLE001
             log.warning("[%s] пул прокси недоступен: %s",
@@ -3626,7 +3791,9 @@ class Runner:
         # адресе в одну секунду — заметный признак фермы
         try:
             busy = proxies.LEASES.busy_proxy_ids()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("не удалось проверить занятые прокси при переключении: %s",
+                        exc)
             busy = set()
         free = [p for p in others if int(p.get("id") or 0) not in busy]
         cand = free or others
@@ -3738,7 +3905,9 @@ class Runner:
             # ожидающее по аккаунту: это и есть его невыполненная пачка.
             try:
                 jobs = self.store.pending_jobs(acc["id"])
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                log.error("[%s] не загружена пачка для отмены: %s",
+                          acc.get("id"), exc)
                 jobs = []
         cancelled = 0
         for item in jobs:
@@ -3747,7 +3916,9 @@ class Runner:
                 continue
             try:
                 current = self.store.job(jid)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                log.error("[%s] статус job #%s не прочитан для отмены: %s",
+                          acc.get("id"), jid, exc)
                 continue
             if not current or current.get("status") in (
                     "cancelled", "stopped", "published", "failed"):
@@ -3755,7 +3926,9 @@ class Runner:
             try:
                 self.store.finish_job(jid, "failed", error=reason[:1000])
                 cancelled += 1
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                log.error("[%s] job #%s не отменена после ошибки аккаунта: %s",
+                          acc.get("id"), jid, exc)
                 continue
         if cancelled:
             try:
@@ -3765,8 +3938,9 @@ class Runner:
                 self.store.step(acc["id"],
                                 f"⛔ остаток пачки отменён: {cancelled} заданий "
                                 f"— {reason[:160]}", stage="stop", level="warn")
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] отменённые задания записаны без лога: %s",
+                          acc.get("id"), exc)
         return cancelled
 
     # Профильная фаза глотала ЛЮБУЮ ошибку: 403 login_required от
@@ -3782,7 +3956,9 @@ class Runner:
             try:
                 from .engines.base import classify_exception
                 kind = classify_exception(exc).kind
-            except Exception:  # noqa: BLE001
+            except Exception as classify_exc:  # noqa: BLE001
+                log.debug("классификация критической ошибки не удалась: %s",
+                          classify_exc)
                 kind = None
         if kind in self._FATAL_KINDS:
             raise
@@ -3803,9 +3979,10 @@ class Runner:
 
     def _handle_error(self, job: dict, acc: dict, exc: Exception,
                       kind: str) -> None:
-        ekind = getattr(exc, "kind", ErrorKind.UNKNOWN)
-        retryable = getattr(exc, "retryable", True)
-        text = str(exc)[:500]
+        classified = classify_exception(exc)
+        ekind = classified.kind
+        retryable = classified.retryable
+        text = str(classified)[:500]
         self.store.log(acc["id"], "error", f"[{kind}] {text}")
         self.store.step(acc["id"], f"{text[:400]}", stage="error",
                         job_id=job.get("id"), level="error")
@@ -3982,7 +4159,7 @@ class Runner:
                     log.warning("[%s] замена порта 9proxy: %s",
                                 acc.get("name"), exc)
             if not switched:
-                switched = self._switch_proxy(acc, "HTTP 407")
+                switched = self._switch_proxy(acc, "HTTP 407", job=job)
             # задание возвращаем в очередь сразу: со свежим адресом
             # следующий заход имеет смысл
             self.store._exec(
@@ -4126,8 +4303,9 @@ class Runner:
                     f"⚡ Задача #{tid}: запуск без ожидания · старт снят у "
                     f"{moved} заданий · пауз снято {len(res['cleared'])}"
                     + (f" · оставлено {len(res['kept'])}" if res["kept"] else ""))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.debug("уведомление о принудительном запуске #%s не отправлено: %s",
+                          tid, exc)
 
         # разбудить цикл: без этого следующий заход будет только через
         # time.sleep(5) — а пользователь ждёт «сейчас»
@@ -4170,7 +4348,8 @@ class Runner:
             self._explain_at = now
         try:
             pend = int((self.store.counts().get("pending") or 0))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.debug("счётчик очереди недоступен для статуса ожидания: %s", exc)
             return
         if not pend:
             return
@@ -4245,8 +4424,10 @@ class Runner:
                 ok, why = self.can_post(a)
                 if not ok:
                     break
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.warning("проверка доступности публикации в очереди не удалась: %s",
+                        exc)
+            ok, why = False, "не удалось проверить условия публикации"
         if not ok and why:
             reasons.append(f"рабочее окно: {why}")
 
@@ -4314,8 +4495,8 @@ class Runner:
         """
         try:
             self.store.log(None, "info", text)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("строка статуса очереди не записана в события: %s", exc)
 
     def _loop_step(self, last_stats: float) -> float:
         """Одна итерация цикла — вынесена, чтобы ловить её целиком."""
@@ -4449,11 +4630,6 @@ class Runner:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         self.store.set_setting("running", "1")
-
-    # active_preset / active_config объявлены в __init__: раньше они
-    # создавались ЗДЕСЬ, в конце start(). Если конфигурацию запускали
-    # до первого start() (или после stop), атрибута ещё не было, и
-    # _daily_limit падал на дефолт base=3 — вместо 20 постов создавалось 3.
 
     def stop(self) -> None:
         self._stop.set()
@@ -4594,7 +4770,8 @@ def _photo_sig(path) -> str:
         arr = arr - arr.mean()
         arr = arr / (arr.std() or 1.0)
         return base64.b64encode(arr.tobytes()).decode("ascii")
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.debug("NCC-подпись фото %s не создана: %s", path, exc)
         return ""
 
 
@@ -4663,7 +4840,8 @@ def _sha256_file(path) -> str:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest()
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.debug("SHA-256 файла %s не посчитан: %s", path, exc)
         return ""
 
 
@@ -4747,7 +4925,9 @@ def _fmt_hm(ts: float, store) -> str:
     try:
         tz = get_timezone(store.setting("timezone", DEFAULT_TZ))
         return datetime.fromtimestamp(float(ts), tz).strftime("%H:%M")
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.debug("форматирование времени %r с часовым поясом не удалось: %s",
+                  ts, exc)
         return datetime.fromtimestamp(float(ts)).strftime("%H:%M")
 
 

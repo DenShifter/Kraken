@@ -32,8 +32,6 @@ import random
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlencode
-
 from . import ios_session as ios
 from . import ios_upload, tls
 
@@ -351,10 +349,8 @@ def set_profile_picture(client, path: Path, *, token: str = "",
                 headers["Authorization"] = (bearer if bearer.lower().startswith("bearer ")
                                              else "Bearer " + bearer)
             headers.update({"X-IG-App-ID": app_id,
-                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
-            signed_body = "SIGNATURE." + json.dumps(
-                body, ensure_ascii=False, separators=(",", ":"))
-            form = urlencode({"signed_body": signed_body})
+                            "Content-Type": tls.FORM_CONTENT_TYPE})
+            form = tls.encode_signed_form(body)
             resp = session.post(
                 "https://i.instagram.com/api/v1/accounts/change_profile_picture/",
                 data=form, headers=headers, timeout=60)

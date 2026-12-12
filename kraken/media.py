@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import random
@@ -10,6 +11,8 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+from .media_types import IMAGE_EXT
 
 log = logging.getLogger("kraken.media")
 
@@ -27,6 +30,7 @@ class Probe:
     acodec: str
     fps: float
     size_mb: float
+    pix_fmt: str = ""
 
     @property
     def aspect(self) -> float:
@@ -127,8 +131,120 @@ def file_hash(path: Path, quick: bool = True) -> str:
 _DUR_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _VIDEO_RE = re.compile(
     r"Stream #\d+:\d+.*?: Video: (\w+).*?(\d{2,5})x(\d{2,5})")
+_PIX_FMT_RE = re.compile(
+    r"\bVideo:\s+[^,\n]+,\s*([A-Za-z0-9_]+)"
+    r"(?:\([^)]*\))?,\s*\d{2,5}x\d{2,5}")
 _FPS_RE = re.compile(r"([\d.]+) fps")
 _AUDIO_RE = re.compile(r"Stream #\d+:\d+.*?: Audio: (\w+)")
+
+
+def _ffprobe_path() -> str:
+    """Find a standalone ffprobe binary, including beside a bundled ffmpeg."""
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    ffmpeg = ffmpeg_path()
+    if not ffmpeg:
+        return ""
+    names = ("ffprobe.exe", "ffprobe") if os.name == "nt" else ("ffprobe",)
+    for name in names:
+        candidate = Path(ffmpeg).resolve().parent / name
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return ""
+
+
+def _ffprobe_metadata(path: Path) -> dict | None:
+    """Read video/container metadata through ffprobe when ffmpeg probing fails."""
+    exe = _ffprobe_path()
+    if not exe:
+        return None
+    try:
+        result = subprocess.run(
+            [exe, "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type,codec_name,width,height,"
+             "avg_frame_rate,duration,pix_fmt", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=30)
+        if result.returncode != 0:
+            log.debug("ffprobe не прочитал %s: %s", path,
+                      (result.stderr or "")[:200])
+            return None
+        payload = json.loads(result.stdout or "{}")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+        log.debug("ffprobe metadata для %s недоступна: %s", path, exc)
+        return None
+
+    streams = payload.get("streams") or []
+    video = next((row for row in streams
+                  if row.get("codec_type") == "video"), {})
+    audio = next((row for row in streams
+                  if row.get("codec_type") == "audio"), {})
+    fmt = payload.get("format") or {}
+    try:
+        duration = float(video.get("duration") or fmt.get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    try:
+        fps_text = str(video.get("avg_frame_rate") or "0/1")
+        num, den = fps_text.split("/", 1)
+        fps = float(num) / float(den) if float(den) else 0.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        fps = 0.0
+    if not video:
+        return None
+    return {"width": int(video.get("width") or 0),
+            "height": int(video.get("height") or 0),
+            "duration": duration,
+            "vcodec": str(video.get("codec_name") or ""),
+            "acodec": str(audio.get("codec_name") or ""),
+            "fps": fps,
+            "pix_fmt": str(video.get("pix_fmt") or "")}
+
+
+def fallback_probe(path: Path) -> Probe:
+    """Return best-effort metadata when ffmpeg/Pillow probing is unavailable.
+
+    File size is always taken from the filesystem. Pillow gives actual image
+    dimensions without FFmpeg; a standalone ffprobe is tried for videos. If
+    both video tools are absent, unknown duration/dimensions remain zero but
+    the file can still be registered with its real size.
+    """
+    path = Path(path)
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise MediaError(f"файл не удалось прочитать: {path}: {exc}") from exc
+    if not path.is_file():
+        raise MediaError(f"это не файл: {path}")
+
+    width = height = 0
+    duration = fps = 0.0
+    vcodec = acodec = pix_fmt = ""
+    if path.suffix.lower() in IMAGE_EXT:
+        try:
+            from PIL import Image
+            with Image.open(path) as image:
+                width, height = image.size
+                vcodec = str(image.format or "image").lower()
+        except (ImportError, OSError, ValueError) as exc:
+            log.debug("размер изображения %s не прочитан: %s", path, exc)
+    else:
+        details = _ffprobe_metadata(path)
+        if details:
+            width = details["width"]
+            height = details["height"]
+            duration = details["duration"]
+            vcodec = details["vcodec"]
+            acodec = details["acodec"]
+            fps = details["fps"]
+            pix_fmt = details.get("pix_fmt", "")
+
+    return Probe(width=width, height=height, duration=duration,
+                 vcodec=vcodec, acodec=acodec, fps=fps,
+                 size_mb=stat.st_size / (1024 * 1024), pix_fmt=pix_fmt)
 
 
 def probe(path: Path) -> Probe:
@@ -142,12 +258,20 @@ def probe(path: Path) -> Probe:
     stderr и есть всегда.
     """
     path = Path(path)          # принимаем и строку: вызовы идут из разных мест
+    if not path.is_file():
+        raise MediaError(f"файл не найден или это не файл: {path}")
+    # Для картинок ffmpeg не нужен: Pillow сообщает их реальные размеры и
+    # файловый размер, что позволяет одинаково регистрировать фото, слайды
+    # и обложки даже в окружении без внешних бинарников.
+    if path.suffix.lower() in IMAGE_EXT:
+        info = fallback_probe(path)
+        if not info.width or not info.height:
+            raise MediaError(f"не удалось прочитать размеры изображения: {path}")
+        return info
     if not have_ffmpeg():
         raise MediaError(
             "ffmpeg не найден — установи FFmpeg или положи ffmpeg.exe "
             "рядом с программой")
-    if not path.exists():
-        raise MediaError(f"файл не найден: {path}")
     exe = ffmpeg_path()
     try:
         out = subprocess.run([exe, "-hide_banner", "-i", str(path)],
@@ -164,6 +288,8 @@ def probe(path: Path) -> Probe:
         # это чужой формат, а не сбой чтения
         raise MediaError("В файле нет видеодорожки")
     vcodec, w, h = video.group(1), int(video.group(2)), int(video.group(3))
+    pix_match = _PIX_FMT_RE.search(text)
+    pix_fmt = pix_match.group(1) if pix_match else ""
 
     audio = _AUDIO_RE.search(text)
     dur = 0.0
@@ -187,7 +313,7 @@ def probe(path: Path) -> Probe:
 
     return Probe(width=w, height=h, duration=dur, vcodec=vcodec,
                  acodec=audio.group(1) if audio else "", fps=fps,
-                 size_mb=size_mb)
+                 size_mb=size_mb, pix_fmt=pix_fmt)
 
 
 def validate(path: Path, max_duration: int = 90) -> Probe:
@@ -231,12 +357,20 @@ def normalize(src: Path, dst: Path, cfg: dict) -> Path:
         )
 
     dst.parent.mkdir(parents=True, exist_ok=True)
+    add_silent_audio = bool(cfg.get("reels_add_silent_audio"))
     # Путь берём из ffmpeg_path(), а не хардкодом: на Windows и в
     # портативной сборке бинарника в PATH нет, и раньше уникализация
     # молча падала с FileNotFoundError — ролик уходил в ленту
     # неуникализированным (или задание падало целиком).
-    cmd = [
-        ffmpeg_path() or "ffmpeg", "-y", "-i", str(src),
+    cmd = [ffmpeg_path() or "ffmpeg", "-y", "-i", str(src)]
+    if add_silent_audio:
+        # A video without an audio stream cannot be made AAC by specifying
+        # ``-c:a aac`` alone. Reels normalization inserts silent stereo AAC.
+        cmd.extend([
+            "-f", "lavfi", "-i",
+            "anullsrc=channel_layout=stereo:sample_rate=44100",
+        ])
+    cmd.extend([
         "-filter_complex" if pad == "blur" else "-vf", vf,
         "-r", str(fps),
         "-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
@@ -247,7 +381,7 @@ def normalize(src: Path, dst: Path, cfg: dict) -> Path:
         "-movflags", "+faststart",
         "-shortest",
         str(dst),
-    ]
+    ])
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
     except subprocess.TimeoutExpired:
@@ -259,6 +393,102 @@ def normalize(src: Path, dst: Path, cfg: dict) -> Path:
     if not dst.exists() or dst.stat().st_size == 0:
         raise MediaError("ffmpeg отработал без ошибки, но файл не создан")
     return dst
+
+
+def reels_compatibility(info) -> dict:
+    """Check the required Reels codecs without depending on ffmpeg output.
+
+    Missing probe fields are reported separately from known incompatibilities:
+    this lets a caller use a best-effort fallback when neither ffmpeg nor
+    ffprobe is installed, while never mislabelling unknown media as compatible.
+    """
+    def field(name):
+        if isinstance(info, dict):
+            return str(info.get(name) or "").strip()
+        return str(getattr(info, name, "") or "").strip()
+
+    problems: list[str] = []
+    unknown: list[str] = []
+    requirements = (
+        ("vcodec", "H.264", {"h264", "avc", "avc1", "libx264"}),
+        ("pix_fmt", "yuv420p", {"yuv420p"}),
+        ("acodec", "AAC", {"aac", "mp4a"}),
+    )
+    for attr, label, allowed in requirements:
+        value = field(attr).lower()
+        if not value:
+            unknown.append(label)
+            continue
+        normalized = re.sub(r"[^a-z0-9]", "", value)
+        if normalized not in {re.sub(r"[^a-z0-9]", "", item)
+                              for item in allowed}:
+            problems.append(f"{label}: найдено {value}")
+    return {"ok": not problems and not unknown,
+            "problems": problems, "unknown": unknown}
+
+
+def prepare_reels_video(src: Path, dst: Path, cfg: dict | None = None
+                        ) -> tuple[Path, Probe, bool]:
+    """Return a Reels-compatible source, transcoding incompatible media.
+
+    If no ffmpeg is available, ffprobe-only metadata can still validate an
+    already compatible file. Known incompatibilities fail with an actionable
+    error; wholly unavailable codec metadata falls back to the original file
+    with a warning so offline/mock environments do not need an ffmpeg binary.
+    The returned boolean indicates whether ``dst`` contains a transcode.
+    """
+    src = Path(src)
+    if not src.is_file():
+        raise MediaError(f"файл не найден или это не файл: {src}")
+
+    ffmpeg_ready = have_ffmpeg()
+    try:
+        # Prefer the normal probe so tests/integrations can supply a mock
+        # metadata provider even when the host has no external ffmpeg binary.
+        info = probe(src)
+    except MediaError:
+        if ffmpeg_ready:
+            raise
+        info = fallback_probe(src)
+
+    check = reels_compatibility(info)
+    if check["ok"]:
+        return src, info, False
+
+    if not ffmpeg_ready:
+        if check["problems"]:
+            detail = "; ".join(check["problems"])
+            raise MediaError(
+                "видео несовместимо с Reels (нужны H.264, yuv420p и AAC), "
+                f"а ffmpeg недоступен: {detail}")
+        log.warning("Reels codec check incomplete (ffmpeg unavailable); "
+                    "uploading the original video; unknown=%s",
+                    ", ".join(check["unknown"]))
+        return src, info, False
+
+    target = Path(dst)
+    config = dict(cfg or {})
+    config.setdefault("width", 1080)
+    config.setdefault("height", 1920)
+    config.setdefault("fps", 30)
+    config.setdefault("video_bitrate", "6M")
+    config.setdefault("audio_bitrate", "128k")
+    config.setdefault("crf", 21)
+    config.setdefault("pad_color", "black")
+    source_audio = (info.get("acodec") if isinstance(info, dict)
+                    else getattr(info, "acodec", ""))
+    config.setdefault("reels_add_silent_audio", not bool(source_audio))
+    normalized = normalize(src, target, config)
+    result = probe(normalized)
+    result_check = reels_compatibility(result)
+    if not result_check["ok"]:
+        detail = "; ".join(result_check["problems"] +
+                            [f"нет данных: {value}"
+                             for value in result_check["unknown"]])
+        raise MediaError(
+            "ffmpeg завершился, но выходной файл не подтверждён как "
+            f"Reels-compatible: {detail or 'unknown'}")
+    return normalized, result, True
 
 
 def thumbnail(video: Path, dst: Path, offset: float = 1.0) -> Path:

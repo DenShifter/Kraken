@@ -32,9 +32,50 @@ import uuid as _uuid
 
 log = logging.getLogger("kraken.device")
 
-# ключи, которые обязаны быть стабильными между запусками
-UUID_KEYS = ("device_id", "phone_id", "uuid", "family_device_id",
-             "advertising_id", "waterfall_id", "machine_id")
+# Все session/device IDs, которые нельзя терять между импортом и запросом.
+UUID_KEYS = (
+    "device_id", "phone_id", "uuid", "guid", "family_device_id",
+    "advertising_id", "pigeon_session", "fb_anon_id", "waterfall_id",
+    "reg_flow_id", "aac_jid", "machine_id", "cloud_trust",
+)
+
+_UUID_ALIASES = {
+    "pigeon_session_id": "pigeon_session",
+    "family_device": "family_device_id",
+    "user_uuid": "uuid",
+    "android_device_id": "device_id",
+    "device": "device_id",
+    "idfa": "advertising_id",
+    "adid": "advertising_id",
+    "ad_id": "advertising_id",
+}
+
+
+def _complete_device_ids(values: dict[str, str], ios: bool = True
+                         ) -> dict[str, str]:
+    """Normalize legacy aliases and fill guid/device_id/uuid only if absent."""
+    out = {
+        str(key).strip().lower(): str(value).strip()
+        for key, value in (values or {}).items()
+        if value is not None and not isinstance(value, (bool, dict, list, tuple, set))
+        and str(value).strip()
+    }
+    for alias, canonical in _UUID_ALIASES.items():
+        if out.get(alias) and not out.get(canonical):
+            out[canonical] = str(out[alias])
+    if ios:
+        for key in ("device_id", "guid", "uuid", "android_device_id"):
+            if str(out.get(key) or "").lower().startswith("android-"):
+                out.pop(key, None)
+    if out.get("guid"):
+        out.setdefault("device_id", out["guid"])
+        out.setdefault("uuid", out["guid"])
+    if out.get("device_id"):
+        out.setdefault("guid", out["device_id"])
+        out.setdefault("uuid", out["device_id"])
+    if out.get("uuid"):
+        out.setdefault("guid", out["uuid"])
+    return out
 
 
 def _new_uuid(ios: bool = True) -> str:
@@ -61,6 +102,9 @@ def generate(ios: bool = True) -> dict[str, str]:
     # отдаёт, они молча перегенерируются при каждом запуске — а для
     # Instagram это скачок девайса на живом аккаунте.
     out = {key: _new_uuid(ios) for key in UUID_KEYS}
+    # Instagram's guid/device_id/uuid are aliases for the same handset ID.
+    out["guid"] = out["device_id"]
+    out["uuid"] = out["device_id"]
     # waterfall_id у Instagram числовой, стабильный на устройство
     out["waterfall_id"] = str(_uuid.uuid4().int % (10 ** 18))
     return out
@@ -78,7 +122,9 @@ def load(raw: str) -> dict[str, str]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {k: str(v) for k, v in data.items() if v}
+    return {str(k): str(v) for k, v in data.items()
+            if v is not None and not isinstance(v, (dict, list, tuple, set))
+            and str(v).strip()}
 
 
 def dump(uuids: dict[str, str]) -> str:
@@ -99,9 +145,11 @@ def ensure(raw: str, ios: bool = True) -> tuple[dict[str, str], bool]:
     if not current:
         return generate(ios), True
 
-    changed = False
+    normalized = _complete_device_ids(current, ios=ios)
+    changed = normalized != current
+    current = normalized
     for key in UUID_KEYS:
-        if key not in current:
+        if not current.get(key):
             current[key] = (str(_uuid.uuid4().int % (10 ** 18))
                             if key == "waterfall_id" else _new_uuid(ios))
             changed = True
@@ -131,6 +179,8 @@ def derive(ds_user_id, ios: bool = True) -> dict[str, str]:
         else:
             text = str(value)
             out[key] = text.upper() if ios else text
+    out["guid"] = out["device_id"]
+    out["uuid"] = out["device_id"]
     return out
 
 
@@ -143,12 +193,15 @@ def ensure_deterministic(raw: str, ds_user_id, ios: bool = True
     идентификатора — это «переезд на новое устройство».
     """
     current = load(raw)
+    normalized = _complete_device_ids(current, ios=ios)
+    changed = normalized != current
+    current = normalized
     derived = derive(ds_user_id, ios)
     if not derived:
-        return ensure(raw, ios)
+        ensured, did_change = ensure(raw, ios)
+        return ensured, changed or did_change
     if not current:
         return dict(derived), True
-    changed = False
     for key in UUID_KEYS:
         if not current.get(key) and derived.get(key):
             current[key] = derived[key]
@@ -157,7 +210,7 @@ def ensure_deterministic(raw: str, ds_user_id, ios: bool = True
             # «РОДНОЙ» не меняем, но тип приводим: в сессии поле может
             # прийти числом, а UUID_KEYS — только строки.
             current[key] = str(current[key])
-    return current, changed
+    return _complete_device_ids(current, ios=ios), changed
 
 
 def is_android_id(value: str) -> bool:

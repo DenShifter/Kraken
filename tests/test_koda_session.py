@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from kraken import ios_session as ios  # noqa: E402
+from kraken import ios_upload  # noqa: E402
 from kraken import parser as accparser  # noqa: E402
 from kraken.engines.api_engine import ApiEngine  # noqa: E402
 
@@ -152,7 +153,6 @@ if built:
 # отдельно проверяем prepare_ios_client на этом же объекте как helper.
 if built:
     try:
-        from kraken import ios_upload
         token = ios.extract_token(str(acc.get("ios_token") or "")) or ""
         if token:
             ios_upload.prepare_ios_client(cl, token, account=dict(acc))
@@ -197,16 +197,19 @@ if built:
 # Печатает её iOS-протокол загрузки (install → prepare_ios_client):
 # в проверке аккаунта она встаёт позже — после входа.
 install_steps = []
-try:
-    ios_upload.install(cl, token=ios.extract_token(
-        str(acc.get("ios_token") or "")) or "", account=dict(acc),
-        on_step=lambda text, level="info": install_steps.append(text))
-except Exception as exc:  # noqa: BLE001
-    print(f"     iOS-протокол: {type(exc).__name__}: {exc}")
-log_lines = [m for _, m in steps] + list(install_steps)
-want = "устройство из сессии: iPhone11,6 · iOS 16.4.1 · IG 456.0.0.36.62"
-check(any(want in ln for ln in log_lines),
-      "лог: «устройство из сессии: iPhone11,6 · iOS 16.4.1 · IG 456.0.0.36.62»")
+if built:
+    try:
+        ios_upload.install(cl, token=ios.extract_token(
+            str(acc.get("ios_token") or "")) or "", account=dict(acc),
+            on_step=lambda text, level="info": install_steps.append(text))
+    except Exception as exc:  # noqa: BLE001
+        print(f"     iOS-протокол: {type(exc).__name__}: {exc}")
+    log_lines = [m for _, m in steps] + list(install_steps)
+    want = "устройство из сессии: iPhone11,6 · iOS 16.4.1 · IG 456.0.0.36.62"
+    check(any(want in ln for ln in log_lines),
+          "лог: «устройство из сессии: iPhone11,6 · iOS 16.4.1 · IG 456.0.0.36.62»")
+else:
+    print("     iOS-протокол пропущен: нативный клиент не собран")
 
 # статическая проверка: имя ios определено во всех .py
 import ast

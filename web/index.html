@@ -2515,7 +2515,7 @@ const PR_DEFAULTS = {
   bg_on: 0, overlay_on: 0, deep_uniq: 0, uniq_on: 0, photo_uniq: 0,
   story_uniq: 0, shuffle_files: 0, show_in_grid: 0, post_save: 0,
   post_share: 0, cta_on: 0, clean_on: 0, clean_posts: 0, clean_stories: 0,
-  profile_name_on: 0,
+  profile_name_on: 0, bio_on: 0,
   warmup_on: 1, warmup_like: 50, farm_feed: 1, farm_reels: 1, farm_like: 0,
   farm_comment: 0, farm_save: 0, farm_view_min_unused: 0, farm_tags_on: 0,
   sn_like_on: 0, sn_nodup_farm: 0, stories_on: 0, story_link_on: 0,
@@ -3490,7 +3490,17 @@ function renderPresetPanel(p){
 
         <hr class="sep">
 
-        <!-- био -->
+        <!-- био: явный тумблер; заполненный шаблон сам по себе не меняет профиль -->
+        <div class="tgl-line" style="margin-bottom:12px">
+          <div><div class="tt">Изменить описание профиля</div>
+            <div class="td">Меняет био только при включённом тумблере и непустом шаблоне или CSV-значении.</div></div>
+          <label class="tgl">
+            <input type="checkbox" ${p.bio_on?'checked':''}
+                   onchange="prSaveField(${p.id},'bio_on',this.checked?1:0)">
+            <span class="track"></span>
+          </label>
+        </div>
+
         <div class="field-block">
           <label>Режим заполнения описания</label>
           <select id="pr-bio-mode" onchange="prBioMode(this.value,${p.id})">
@@ -3994,7 +4004,8 @@ function prPayloadFrom(p){
     avatar_delete_used: p.avatar_delete_used,
     profile_name_on: p.profile_name_on || 0,
     profile_name_template: p.profile_name_template || '',
-    bio_mode: p.bio_mode || 'template', bio_template: p.bio_template || '',
+    bio_mode: p.bio_mode || 'template', bio_on: p.bio_on || 0,
+    bio_template: p.bio_template || '',
     // первый комментарий
     cta_on: p.cta_on, cta_text: p.cta_text || '',
     // ================= Волна 6 =================
@@ -4748,7 +4759,8 @@ async function chStart(){
       text,
       threads: +document.getElementById('ch-threads').value || 5,
       use_proxy_pool: true,
-      proxy_source: pool === 'proxy9' ? 'proxy9' : 'list',
+      proxy_source: pool === 'proxy9' ? 'proxy9'
+        : (pool === 'all' ? 'all' : 'list'),
       proxy_list_id: pool.startsWith('list:') ? +pool.split(':')[1] : 0,
     });
     document.getElementById('ch-progress-card').style.display = 'block';
