@@ -1387,17 +1387,18 @@ class NativeIosClient:
         # hydrated so Authorization always carries the complete native token.
         try:
             from . import ios_session as _ios_session
-            account_dump = _ios_session.dump_from_account(self.account)
-            raw_token = (_ios_session.extract_token(
-                self.account.get("ios_token") or "")
-                or _ios_session.extract_token(account_dump.get("token") or ""))
-            normalized = _ios_session.enrich_token_sessionid(
-                raw_token, account_dump, self.account)
-            if normalized and normalized != str(self.account.get("ios_token") or ""):
+            stored_token = str(self.account.get("ios_token") or "")
+            normalized, account_claim = (
+                _ios_session.account_auth_from_record(self.account))
+            if normalized and normalized != stored_token:
                 self.account["ios_token"] = normalized
                 self._authorization_needs_persist = True
-        except Exception:  # noqa: BLE001
-            pass
+            if account_claim:
+                # Keep the resolved DB/dump/token claim available to header
+                # builders even when this legacy row has no claim column.
+                self.account["www_claim"] = account_claim
+        except Exception as exc:  # noqa: BLE001
+            log.debug("iOS account auth hydration skipped: %s", exc)
         # Explicit «session» selection must never be completed from a different
         # fallback handset/app profile. Non-session/emulation callers retain
         # the established default profile behavior.
@@ -1409,7 +1410,13 @@ class NativeIosClient:
         # если он про ТОТ ЖЕ ds_user_id; иначе устаревшие ig-u-*/claim
         # сбрасываются, чтобы не подставить чужую сессию.
         self._hydrate_from_account()
-        self.state["www_claim"] = str(self.state.get("www_claim") or "0").strip() or "0"
+        try:
+            from . import ios_session as _ios_session
+            claim = _ios_session.www_claim_from_sources(
+                self.state, self.account)
+        except Exception:  # noqa: BLE001
+            claim = ""
+        self.state["www_claim"] = claim or "0"
         try:
             from . import ios_session as _ios_session
             raw_auth = (self.state.get("authorization")
@@ -1939,6 +1946,12 @@ class NativeIosClient:
         if (not app_id.isdigit()
                 or app_id in ("567067343352427", "936619743392459")):
             app_id = self.APP_ID
+        try:
+            from . import ios_session as _ios_claim
+            www_claim = _ios_claim.www_claim_from_sources(
+                s, _dump_state0, self.account, token)
+        except Exception:  # noqa: BLE001
+            www_claim = ""
         updates = {
             "Accept": "*/*",
             "Accept-Language": loc_headers["Accept-Language"],
@@ -1960,8 +1973,7 @@ class NativeIosClient:
             # У заголовков состояния два источника: дамп сессии и свежий
             # ответ `ig-set-*` на current_user (см. _capture_state_headers).
             # Именно пустой `www_claim` в дампе ронял следующий POST.
-            "X-IG-WWW-Claim": (s.get("www_claim") or s.get("ig_www_claim")
-                                or s.get("x-ig-www-claim") or "0"),
+            "X-IG-WWW-Claim": www_claim or "0",
             "X-MID": s.get("mid") or s.get("x-mid") or "",
             "X-Bloks-Is-Layout-RTL": "false", "X-Bloks-Is-Panorama-Enabled": "true",
             "X-FB-Client-IP": "True", "X-FB-Server-Cluster": "True",
@@ -2010,7 +2022,7 @@ class NativeIosClient:
             # Same-ds_user_id session_file state is freshest; account dump
             # fills missing values, never overwrites that live state.
             mid = s.get("mid") or dump_state.get("mid")
-            claim = s.get("www_claim") or dump_state.get("www_claim")
+            claim = www_claim
             ds_user_id = s.get("ds_user_id") or dump_state.get("ds_user_id")
             rur = s.get("rur") or dump_state.get("rur")
             if mid:
@@ -2096,6 +2108,18 @@ class NativeIosClient:
         for name, value in kept.items():
             if not value:
                 continue
+            if str(name).strip().lower() == "x-ig-www-claim":
+                try:
+                    from . import ios_session as _ios_keep_claim
+                    value = _ios_keep_claim.www_claim_from_sources(
+                        {name: value})
+                except Exception:  # noqa: BLE001
+                    value = ""
+                # A saved wire fallback must not clobber a real claim resolved
+                # from the account/token above. If none exists, the rebuilt
+                # header already contains the appropriate "0" fallback.
+                if not value:
+                    continue
             source = device_values.get(name)
             if source and str(source) != str(value):
                 continue
@@ -2545,27 +2569,16 @@ class NativeIosClient:
         native_host = (urlparse(url).hostname or "").lower().rstrip(".") \
             == "i.instagram.com"
         if native_host:
-            def available_claim(value):
-                text = str(value or "").strip()
-                return "" if text == "0" else text
-
-            claim = available_claim(headers.get("x-ig-www-claim"))
-            if not claim:
-                claim = next((available_claim(state.get(key))
-                              for key in ("www_claim", "ig_www_claim",
-                                          "x-ig-www-claim")
-                              if available_claim(state.get(key))), "")
-            if not claim:
-                try:
-                    from . import ios_session as _ios_session
-                    claim = available_claim(
-                        _ios_session.state_headers_from_dump(
-                            account).get("www_claim"))
-                except Exception:  # noqa: BLE001
-                    claim = ""
+            try:
+                from . import ios_session as _ios_session
+                claim = _ios_session.www_claim_from_sources(
+                    headers, state, account, auth)
+            except Exception:  # noqa: BLE001
+                claim = ""
             claim = claim or "0"
             headers["x-ig-www-claim"] = claim
             self.headers["X-IG-WWW-Claim"] = claim
+            self.state["www_claim"] = claim
             try:
                 self.private.headers["X-IG-WWW-Claim"] = claim
             except Exception:  # noqa: BLE001
@@ -2732,6 +2745,12 @@ class NativeIosClient:
         # login_required. Bearer/cookie не раскрываем, WWW-Claim маскируем.
         is_rupload = "rupload_" in str(path).lower()
         cookie_sessionid = False
+        has_igt2_sessionid = False
+        try:
+            from . import ios_session as _ios_session
+            has_igt2_sessionid = _ios_session.has_igt2_sessionid(auth)
+        except Exception:  # noqa: BLE001
+            pass
         rur_value = ""
         claim_value = str(headers.get("X-IG-WWW-Claim") or "").strip()
         claim_present = bool(claim_value)
@@ -2765,6 +2784,7 @@ class NativeIosClient:
         } if is_rupload else {}
         diagnostic_context = ({
             "has_cookie_sessionid": cookie_sessionid,
+            "has_igt2_sessionid": has_igt2_sessionid,
             "has_www_claim": claim_present,
             "www_claim_masked": claim_masked,
             "ig-u-rur": rur_value,
@@ -2781,6 +2801,7 @@ class NativeIosClient:
         ) if is_rupload else ""
         rupload_debug_line = (
             f"rupload_body_bytes={body_size if body_size is not None else 'unknown'} · "
+            f"has_igt2_sessionid={has_igt2_sessionid} · "
             f"x-instagram-rupload-params={rupload_params or '—'} · "
             f"x-ig-www-claim={claim_masked}"
         ) if is_rupload else ""
@@ -3038,19 +3059,13 @@ class NativeIosClient:
                     value = "Bearer " + value
                 headers[dest] = value
         headers.update(extra or {})
-        claim = str(state.get("www_claim") or state.get("ig_www_claim")
-                    or state.get("x-ig-www-claim")
-                    or self.headers.get("X-IG-WWW-Claim") or "").strip()
-        if not claim:
-            try:
-                from . import ios_session as _ios_session
-                claim = str(_ios_session.state_headers_from_dump(
-                    account).get("www_claim") or "").strip()
-            except Exception:  # noqa: BLE001
-                claim = ""
-        claim = claim or str(next((value for key, value in headers.items()
-                                   if str(key).lower() == "x-ig-www-claim"
-                                   and str(value or "").strip()), "0"))
+        try:
+            from . import ios_session as _ios_session
+            claim = _ios_session.www_claim_from_sources(
+                extra or {}, state, account, self.headers, headers)
+        except Exception:  # noqa: BLE001
+            claim = ""
+        claim = claim or "0"
         for key in tuple(headers):
             if str(key).strip().lower() == "x-ig-www-claim":
                 headers.pop(key, None)

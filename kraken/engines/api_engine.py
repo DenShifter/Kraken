@@ -497,6 +497,10 @@ class ApiEngine(BaseEngine):
 
     def __init__(self, account, sessions_dir, proxy_dsn=None, settings=None):
         super().__init__(account, sessions_dir, proxy_dsn, settings)
+        self._ios_token_needs_persist = False
+        # Database rows can predate the import-time token enrichment. Repair
+        # their IGT:2 payload as soon as the account enters the runtime engine.
+        self._hydrate_ios_account_auth()
         self.should_stop = None
         if not str(proxy_dsn or "").strip():
             raise EngineError(
@@ -546,6 +550,38 @@ class ApiEngine(BaseEngine):
         # какой TLS реально применён: normal | ios | android (в _build)
         self.tls_applied = "normal"
 
+    def _hydrate_ios_account_auth(self) -> tuple[str, str]:
+        """Normalize legacy DB auth state before any API/rupload setup."""
+        if not self.ios_strict:
+            return "", ""
+        try:
+            from .. import ios_session
+            account = self.account if isinstance(self.account, dict) else {}
+            stored_token = str(account.get("ios_token") or "")
+            token, claim = ios_session.account_auth_from_record(account)
+            if token:
+                account["ios_token"] = token
+                if token != stored_token:
+                    self._ios_token_needs_persist = True
+            if claim:
+                account["www_claim"] = claim
+            if token and getattr(self, "_ios_token_needs_persist", False):
+                try:
+                    from ..store import Store
+                    store = getattr(Store, "_ACTIVE", None)
+                    aid = int(account.get("id") or 0)
+                    if store is not None and aid:
+                        store.update_account(aid, ios_token=token)
+                        self._ios_token_needs_persist = False
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("[%s] обновлённый IGT:2 не записан в БД: %s",
+                              self.account_name, exc)
+            return token, claim
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] iOS auth hydration failed: %s",
+                      getattr(self, "account_name", "?"), exc)
+            return "", ""
+
     @property
     def device_label(self) -> str:
         """Человеческое имя устройства для логов: «Apple iPhone 16 Pro»."""
@@ -588,10 +624,14 @@ class ApiEngine(BaseEngine):
 
     @property
     def ios_token(self) -> str:
-        """Токен `Bearer IGT:2:...` аккаунта (из базы или из cookies)."""
+        """Hydrated `Bearer IGT:2:...` token from the persisted account row."""
+        token, _claim = self._hydrate_ios_account_auth()
+        if token:
+            return token
         from .. import ios_session as ios
         raw = str((self.account or {}).get("ios_token") or
-                  (self.account or {}).get("cookies") or "")
+                  (self.account or {}).get("cookies") or
+                  (self.account or {}).get("cookies_json") or "")
         return ios.extract_token(raw)
 
     # ---------------- устройство ----------------
@@ -839,6 +879,9 @@ class ApiEngine(BaseEngine):
     # ---------------- клиент ----------------
 
     def _build(self, for_login: bool = False):
+        # Re-check at each client construction: a DB row may have been updated
+        # or may have been imported before the runtime repair existed.
+        self._hydrate_ios_account_auth()
         from ..tls import NativeIosClient
         try:
             explicit_session = (self.platform == "ios" and any(
