@@ -226,6 +226,112 @@ def encode_token(payload: dict) -> str:
     return TOKEN_PREFIX + base64.b64encode(raw).decode("ascii")
 
 
+def has_igt2_sessionid(token: object) -> bool:
+    """Whether the decoded IGT:2 payload itself contains a non-empty SID."""
+    normalized = extract_token(str(token or ""))
+    payload = decode_token(normalized) if normalized else {}
+    return bool(_scalar_text(payload.get("sessionid")))
+
+
+def www_claim_from_sources(*sources) -> str:
+    """Find a real WWW-Claim in account metadata, dumps, headers, or IGT:2.
+
+    ``0`` is a wire fallback, not a claim issued by Instagram, so it never
+    wins over another source. Search is case/underscore insensitive and
+    supports both response-header spellings as well as nested JSON strings.
+    """
+    claim_keys = frozenset({
+        "www-claim", "ig-www-claim", "x-ig-www-claim",
+        "ig-set-www-claim", "x-ig-set-www-claim",
+        "response-ig-set-www-claim", "response-x-ig-set-www-claim",
+    })
+
+    def normalized(value) -> str:
+        text = _scalar_text(value).strip().strip('"').strip("'")
+        return "" if not text or text == "0" else text
+
+    def find(node, depth=0):
+        if depth > 10 or node is None:
+            return ""
+        if isinstance(node, dict):
+            # Prefer direct fields at this level before traversing nested
+            # session/meta containers. A zero placeholder is deliberately
+            # skipped so a real claim in the token or another block can win.
+            for key, value in node.items():
+                name = str(key).strip().lower().replace("_", "-")
+                if name in claim_keys:
+                    claim = normalized(value)
+                    if claim:
+                        return claim
+            for value in node.values():
+                claim = find(value, depth + 1)
+                if claim:
+                    return claim
+            return ""
+        if isinstance(node, (list, tuple)):
+            for value in node:
+                claim = find(value, depth + 1)
+                if claim:
+                    return claim
+            return ""
+        if isinstance(node, str):
+            text = node.strip()
+            if not text:
+                return ""
+            if text[:1] in ("{", "["):
+                try:
+                    claim = find(json.loads(text), depth + 1)
+                    if claim:
+                        return claim
+                except (TypeError, ValueError):
+                    pass
+            token = extract_token(text)
+            if token:
+                payload = decode_token(token)
+                return find(payload, depth + 1) if payload else ""
+        return ""
+
+    for source in sources:
+        claim = find(source)
+        if claim:
+            return claim
+    return ""
+
+
+def account_auth_from_record(account: dict) -> tuple[str, str]:
+    """Return the normalized IGT:2 token and best claim from a persisted row.
+
+    This is intentionally called at runtime as well as during import: older
+    DB rows may have been saved before their cookie SID/claim was copied into
+    the token. ``cookies_json`` is accepted for rows produced by older schema
+    variants even though the current accounts table uses ``cookies``.
+    """
+    row = account if isinstance(account, dict) else {}
+    dump = dump_from_account(row)
+
+    def token_from(value) -> str:
+        if isinstance(value, str):
+            return extract_token(value)
+        if isinstance(value, (dict, list, tuple)):
+            return _find_token_in_obj(value)
+        return ""
+
+    token = (token_from(row.get("ios_token"))
+             or token_from(dump.get("token"))
+             or token_from(row.get("session"))
+             or token_from(row.get("cookies"))
+             or token_from(row.get("cookies_json")))
+    if token:
+        token = enrich_token_sessionid(
+            token, dump, row, row.get("session"), row.get("ios_meta_json"),
+            row.get("cookies"), row.get("cookies_json"),
+            row.get("sessionid"))
+    claim = www_claim_from_sources(
+        row.get("session"), row.get("ios_meta_json"), row,
+        dump.get("session"), token)
+    return token, claim
+
+
 def sessionid_from_sources(*sources) -> str:
     """Find a sessionid in cookie strings, cookie maps, or nested session data.
 
@@ -241,8 +347,8 @@ def sessionid_from_sources(*sources) -> str:
         "cookie", "cookies", "jar", "session", "session_data",
         "session_meta", "session_metadata", "session_state", "auth",
         "auth_state", "authorization", "authorization_data", "headers",
-        "state", "meta", "metadata", "ios_meta_json", "_dump_blocks",
-        "_dump_cookies", "_dump_root", "_root", "data", "payload",
+        "state", "meta", "metadata", "ios_meta_json", "cookies_json",
+        "_dump_blocks", "_dump_cookies", "_dump_root", "_root", "data", "payload",
         "misc", "extra",
     })
 
@@ -1181,6 +1287,8 @@ SESSION_ALIASES = {
     "x_mid": "mid",
     "ig_www_claim": "www_claim",
     "x-ig-www-claim": "www_claim",
+    "ig-set-www-claim": "www_claim",
+    "x-ig-set-www-claim": "www_claim",
     "csrftoken": "csrf",
     "auth": "authorization",
     "authorization_data": "authorization",
@@ -1510,16 +1618,20 @@ def dump_from_account(account: dict) -> dict:
         token = enrich_token_sessionid(
             token, dump.get("session"), dump.get("cookies"),
             account.get("ios_meta_json"), account.get("sessionid"),
-            account.get("cookies"))
+            account.get("cookies"), account.get("cookies_json"))
         dump["token"] = token
         token_data = decode_token(token)
         token_sessionid = _scalar_text(token_data.get("sessionid"))
-        if token_sessionid:
+        token_claim = www_claim_from_sources(token_data)
+        if token_sessionid or token_claim:
             sess = dict(dump.get("session") or {})
-            if not _scalar_text(sess.get("sessionid")):
+            if token_sessionid and not _scalar_text(sess.get("sessionid")):
                 sess["sessionid"] = token_sessionid
+            if token_claim and not www_claim_from_sources(sess):
+                sess["www_claim"] = token_claim
             if token != extract_token(account.get("ios_token") or ""):
-                sess["should_use_header_over_cookies"] = True
+                if token_sessionid:
+                    sess["should_use_header_over_cookies"] = True
             sess["authorization"] = token
             dump["session"] = sess
 
@@ -1570,7 +1682,11 @@ def state_headers_from_dump(account: dict) -> dict:
                 return
 
     put("mid", sess.get("mid"), token_data.get("mid"), dev.get("mid"))
-    put("www_claim", sess.get("www_claim"), token_data.get("www_claim"))
+    claim = www_claim_from_sources(
+        account.get("session"), account.get("ios_meta_json"), account,
+        sess, token_data)
+    if claim:
+        out["www_claim"] = claim
     put("ds_user_id", sess.get("ds_user_id"), token_data.get("ds_user_id"),
         dev.get("ds_user_id"))
     put("rur", sess.get("rur"), clean_rur_value(token_data.get("rur")))

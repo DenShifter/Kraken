@@ -240,6 +240,71 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(client.headers["X-IG-WWW-Claim"], "constructor-claim")
         persist.assert_called_once_with({"Authorization": client.account["ios_token"]})
 
+    def test_legacy_database_account_hydrates_igt2_sid_and_token_www_claim(self):
+        from kraken.store import Store
+
+        old_active = Store._ACTIVE
+        with tempfile.TemporaryDirectory(prefix="kr-ios-legacy-db-") as tmp:
+            store = Store(Path(tmp) / "state.db")
+            try:
+                claim = "hmac.AR1-legacy-account-claim"
+                old_token = igt2_token({"ds_user_id": "123456"})
+                account_id = store.add_account(
+                    name="legacy-ios", username="legacy-ios",
+                    platform="ios", ios_token=old_token,
+                    cookies="sessionid=123456%3Adatabase-session",
+                    ios_meta_json=json.dumps({"x-ig-set-www-claim": claim}))
+                account = store.account(account_id)
+                engine = ApiEngine(
+                    account, Path(tmp) / "sessions",
+                    proxy_dsn="http://127.0.0.1:8000", settings={})
+                fake_private = FakeHttpSession(responder=lambda method, url, kwargs:
+                    FakeResponse(headers={
+                        "x-ig-set-www-claim": "hmac.AR1-response-refresh",
+                    }))
+
+                with patch.object(tls, "IosSession", return_value=fake_private), \
+                        patch("kraken.engines.api_engine.tls.ensure_transport",
+                              return_value=True):
+                    client = engine._build()
+                    persisted = store.account(account_id)
+                    persisted_token = persisted["ios_token"]
+                    payload = ios_session.decode_token(persisted_token)
+                    self.assertEqual(payload["sessionid"],
+                                     "123456:database-session")
+                    self.assertIs(payload["should_use_header_over_cookies"], True)
+                    self.assertTrue(ios_session.has_igt2_sessionid(persisted_token))
+                    self.assertEqual(
+                        client.headers["X-IG-WWW-Claim"], claim)
+                    self.assertGreater(len(client.headers["X-IG-WWW-Claim"]), 10)
+                    self.assertNotEqual(client.headers["X-IG-WWW-Claim"], "0")
+
+                    client.request(
+                        "POST", "/rupload_igvideo/fb_uploader_legacy",
+                        data=b"video")
+                    sent = fake_private.calls[-1]
+                    sent_auth = header(sent, "Authorization")
+                    self.assertTrue(ios_session.has_igt2_sessionid(sent_auth))
+                    self.assertEqual(header(sent, "X-IG-WWW-Claim"), claim)
+                    diag_response = FakeResponse(status=412, text="offline 412")
+                    with patch.object(http_log, "record") as record:
+                        line = client._diag_line(
+                            "POST", "/rupload_igvideo/fb_uploader_legacy",
+                            sent["kwargs"]["headers"], diag_response,
+                            body_size=len(b"video"))
+                    self.assertIn("has_igt2_sessionid=True", line)
+                    context = record.call_args.kwargs["context"]
+                    self.assertIs(context["has_igt2_sessionid"], True)
+
+                    refreshed_meta = json.loads(
+                        store.account(account_id)["ios_meta_json"])
+                    self.assertEqual(
+                        refreshed_meta["www_claim"],
+                        "hmac.AR1-response-refresh")
+            finally:
+                store.close()
+                Store._ACTIVE = old_active
+
     def test_saved_zero_www_claim_is_replaced_by_account_claim(self):
         token = igt2_token({"ds_user_id": "123456"})
         account = {
@@ -263,6 +328,72 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(
             header(client.private.calls[0], "X-IG-WWW-Claim"),
             "claim-from-account")
+
+    def test_native_header_rebuild_preserves_live_www_claim(self):
+        token = igt2_token({"ds_user_id": "123456"})
+        fake_private = FakeHttpSession()
+        with tempfile.TemporaryDirectory(prefix="kr-ios-claim-rebuild-") as tmp:
+            with patch.object(tls, "IosSession", return_value=fake_private):
+                client = tls.NativeIosClient(
+                    Path(tmp) / "session.json", account={"ios_token": token},
+                    proxy="http://127.0.0.1:8000")
+
+        fresh_claim = "hmac.AR1-live-response-claim"
+        client.headers["X-IG-WWW-Claim"] = fresh_claim
+        client.private.headers["X-IG-WWW-Claim"] = fresh_claim
+        client._build_headers()
+        self.assertEqual(client.headers["X-IG-WWW-Claim"], fresh_claim)
+
+    def test_ios_upload_claim_resolver_uses_token_when_state_is_zero(self):
+        claim = "hmac.AR1-upload-claim"
+        client = SimpleNamespace(
+            state={"www_claim": "0"},
+            account={"ios_token": igt2_token({"www_claim": claim})},
+            headers=tls.CaseInsensitiveDict({"X-IG-WWW-Claim": "0"}),
+            private=SimpleNamespace(headers=tls.CaseInsensitiveDict({
+                "X-IG-WWW-Claim": "0"})),
+        )
+        ios_upload._apply_live_www_claim(client)
+        self.assertEqual(client.state["www_claim"], claim)
+        self.assertEqual(client.headers["X-IG-WWW-Claim"], claim)
+        self.assertEqual(client.private.headers["X-IG-WWW-Claim"], claim)
+
+    def test_www_claim_hydration_accepts_session_meta_aliases_and_token_payload(self):
+        sources = (
+            ({"ios_meta_json": json.dumps({"www_claim": "hmac.meta"})},
+             "hmac.meta"),
+            ({"ios_meta_json": json.dumps({"x-ig-www-claim": "hmac.header"})},
+             "hmac.header"),
+            ({"ios_meta_json": json.dumps({"x-ig-set-www-claim": "hmac.set"})},
+             "hmac.set"),
+            ({"ios_meta_json": json.dumps({
+                "session": {"www_claim": "hmac.session"}})},
+             "hmac.session"),
+            ({"ios_token": igt2_token({"ds_user_id": "123456",
+                                       "www_claim": "hmac.token"})},
+             "hmac.token"),
+            ({"www_claim": "hmac.direct"}, "hmac.direct"),
+            ({"www_claim": "hmac.direct-priority",
+              "ios_token": igt2_token({"www_claim": "hmac.old-token"})},
+             "hmac.direct-priority"),
+            ({"X-IG-WWW-Claim": "hmac.direct-header"},
+             "hmac.direct-header"),
+            ({"x-ig-set-www-claim": "hmac.direct-response-header"},
+             "hmac.direct-response-header"),
+            ({"ios_token": igt2_token({
+                "ds_user_id": "123456",
+                "x-ig-set-www-claim": "hmac.token-response-header"})},
+             "hmac.token-response-header"),
+        )
+        for source, expected in sources:
+            with self.subTest(expected=expected):
+                account = {"ios_token": igt2_token({"ds_user_id": "123456"}),
+                           **source}
+                self.assertEqual(
+                    ios_session.state_headers_from_dump(account)["www_claim"],
+                    expected)
+                _token, claim = ios_session.account_auth_from_record(account)
+                self.assertEqual(claim, expected)
 
     def test_igt2_token_enrichment_uses_cookie_and_session_metadata_sources(self):
         token = igt2_token({"ds_user_id": "123456"})
@@ -290,6 +421,16 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         metadata_payload = ios_session.decode_token(from_metadata)
         self.assertEqual(metadata_payload["sessionid"], "123456:meta-session")
         self.assertIs(metadata_payload["should_use_header_over_cookies"], True)
+
+        from_cookies_json, _claim = ios_session.account_auth_from_record({
+            "ios_token": token,
+            "cookies_json": json.dumps({
+                "sessionid": "123456%3Acookies-json-session"}),
+        })
+        self.assertEqual(
+            ios_session.decode_token(from_cookies_json)["sessionid"],
+            "123456:cookies-json-session")
+        self.assertTrue(ios_session.has_igt2_sessionid(from_cookies_json))
 
         account = {
             "ios_token": token,
@@ -597,6 +738,14 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertIn("/rupload_igvideo/", client.private.calls[0]["url"])
         self.assertIn("configure_to_clips", client.private.calls[1]["url"])
         self.assertNotIn("rupload_igphoto", client.private.calls[1]["url"])
+
+    def test_detailed_http_log_includes_igt2_payload_sid_presence(self):
+        line = http_log.record(
+            "POST", "https://i.instagram.com/rupload_igvideo/test",
+            headers={"Authorization": igt2_token({
+                "ds_user_id": "123456", "sessionid": "123456:session"})},
+            force=True, context={"has_igt2_sessionid": True})
+        self.assertIn("has_igt2_sessionid=True", line)
 
     def test_igt2_cookie_pruning_and_http_412_diagnostics(self):
         raw_body = '{"message":"precondition_failed","detail":"raw-body-412"}'

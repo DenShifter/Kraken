@@ -1181,7 +1181,37 @@ def install(cl, *, token: str, transcode_wait=TRANSCODE_WAIT,
     Правки только на экземпляре: Android-аккаунты в том же процессе
     продолжают работать как раньше. Возвращает True, если протокол встал.
     """
-    token = ios.extract_token(token) or str(token or "")
+    account = (account if isinstance(account, dict) and account
+               else getattr(cl, "account", {}))
+    account = account if isinstance(account, dict) else {}
+    stored_account_token = str(account.get("ios_token") or "")
+    raw_token = ios.extract_token(str(token or ""))
+    if not raw_token:
+        raw_token, _claim = ios.account_auth_from_record(account)
+    token = ios.enrich_token_sessionid(
+        raw_token, ios.dump_from_account(account), account,
+        account.get("cookies"), account.get("cookies_json")) if raw_token else ""
+    if token and token != stored_account_token:
+        account["ios_token"] = token
+        client_account = getattr(cl, "account", None)
+        if isinstance(client_account, dict):
+            client_account["ios_token"] = token
+        state = getattr(cl, "state", None)
+        if isinstance(state, dict):
+            state["authorization"] = token
+        for owner in (cl, getattr(cl, "private", None)):
+            headers = getattr(owner, "headers", None)
+            if headers is not None:
+                try:
+                    headers["Authorization"] = token
+                except Exception:  # noqa: BLE001
+                    pass
+        callback = getattr(cl, "_on_state_update", None)
+        if callable(callback):
+            try:
+                callback({"Authorization": token})
+            except Exception as exc:  # noqa: BLE001
+                log.debug("iOS token hydration was not persisted: %s", exc)
     try:
         mask = prepare_ios_client(cl, token, account=account, app_id=app_id)
     except Exception as exc:  # noqa: BLE001
@@ -1284,10 +1314,19 @@ def _apply_live_www_claim(cl) -> None:
     """
     state = getattr(cl, "state", None)
     state = state if isinstance(state, dict) else {}
-    claim = next((str(state.get(key) or "").strip()
-                  for key in ("www_claim", "ig_www_claim",
-                              "x-ig-www-claim", "X-IG-WWW-Claim")
-                  if str(state.get(key) or "").strip()), "0")
+    account = getattr(cl, "account", None)
+    account = account if isinstance(account, dict) else {}
+    try:
+        claim = ios.www_claim_from_sources(
+            state, account.get("session"), account.get("ios_meta_json"),
+            account, getattr(cl, "_kraken_ios_token", ""),
+            getattr(cl, "headers", None),
+            getattr(getattr(cl, "private", None), "headers", None))
+    except Exception:  # noqa: BLE001
+        claim = ""
+    claim = claim or "0"
+    if claim != "0":
+        state["www_claim"] = claim
     for owner in (cl, getattr(cl, "private", None)):
         headers = getattr(owner, "headers", None)
         if headers is None:
