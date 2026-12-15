@@ -549,6 +549,14 @@ class Runner:
             or _int_flag(pr.get("cover_on"))))
         out["cover_enabled"] = int(cover_enabled)
         out["cover_on"] = int(cover_enabled)
+        ptype = str((pr or {}).get("preset_type") or "content").strip().lower()
+        if pr and ptype != "farm":
+            out["_warmup"] = {
+                "enabled": False,
+                "skip_reason": f"прогрев пропущен: тип пресета {ptype}",
+            }
+            log.info("прогрев пропущен для пресета типа %s", ptype)
+            return out
         if not self.store.sbool("warmup_enabled"):
             out["_warmup"] = {
                 "enabled": False,
@@ -1891,7 +1899,7 @@ class Runner:
                 # задание в 'pending', и программа зайдёт в аккаунт ещё раз.
                 # Именно из-за этого в логе было по два входа подряд.
                 self._report_login_failure(acc, exc, kind,
-                                           job=jobs[0] if jobs else job)
+                                           job=jobs[0] if jobs else None)
                 return
 
             self.store.update_account(aid, last_login=time.time())

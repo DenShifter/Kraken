@@ -1246,8 +1246,8 @@ def assert_payload(payload: dict, token: str = "") -> dict:
     Проверяет тело configure перед отправкой.
 
     Возвращает `{"ok", "problems", "uuids_match"}`: ok — тела без
-    Android-полей и с родными uuids; uuids_match — `_uuid`/`device_id`
-    совпали с Base64-сессией 1-в-1.
+    Android-полей и с родными UUID-значениями; `_uuid` берётся из device_id,
+    а configure `device_id` — из phone_id (если он есть), с fallback на guid.
     """
     problems: list[str] = []
     blob = json.dumps(payload, ensure_ascii=False).lower()
@@ -1258,8 +1258,13 @@ def assert_payload(payload: dict, token: str = "") -> dict:
     tok = ios.extract_token(token) or str(token or "")
     native = ios.uuids_from_token(tok) if tok else {}
     uuids_match = True
-    for body_key, token_key in (("_uuid", "uuid"), ("device_id", "device_id")):
-        want = native.get(token_key)
+    expected_fields = (
+        ("_uuid", ("device_id", "guid", "uuid")),
+        ("device_id", ("phone_id", "device_id", "guid", "uuid")),
+    )
+    for body_key, token_keys in expected_fields:
+        want = next((native.get(key) for key in token_keys
+                     if native.get(key)), None)
         got = payload.get(body_key)
         if not got:
             problems.append(f"в теле нет {body_key}")
@@ -1473,9 +1478,12 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
     Порядок:
       1. `upload_id` = строка миллисекунд, `waterfall_id` = uuid4;
       2. полный бинарный POST видео с Offset=0;
-      3. бинарный POST обложки с тем же `upload_id`, только если cover toggle on;
-      4. GET возможен только как resume fallback после сетевого обрыва;
-      5. пауза транскодинга 3–6 с, затем configure с ограниченными ретраями.
+      3. при живом current_user NativeIosClient может один раз переключить
+         первый HTTP 403 login_required с чистого IGT:2 на полный cookie-auth;
+      4. обложка и configure продолжают ту же цепочку в выбранном NativeIosClient
+         режиме; cover rupload отправляется только если cover toggle on;
+      5. GET возможен только как resume fallback после сетевого обрыва;
+      6. пауза транскодинга 3–6 с, затем configure с ограниченными ретраями.
 
     JSON-ручка `/upload_settings/` не вызывается; новая загрузка не делает
     preflight GET и сразу отправляет бинарные данные. Если `cover_enabled`

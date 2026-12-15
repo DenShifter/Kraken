@@ -39,6 +39,7 @@ ClientHello не совпадает с iOS-приложением. Отсюда 
 
 from __future__ import annotations
 
+import copy
 import logging
 import json
 import os
@@ -46,6 +47,7 @@ import re
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 
@@ -1382,6 +1384,12 @@ class NativeIosClient:
         self.session_file = Path(session_file)
         self.account = dict(account or {})
         self._authorization_needs_persist = False
+        self._ios_cookie_upload_mode = False
+        self._ios_cookie_upload_cookies = {}
+        self._ios_cookie_fallback_attempted = False
+        self._kraken_current_user_live = False
+        self._kraken_current_user_id = ""
+        self._kraken_current_user_checked_at = 0.0
         # An iOS row can keep its sessionid in cookies/metadata while the IGT
         # payload contains only ds_user_id. Normalize before headers/state are
         # hydrated so Authorization always carries the complete native token.
@@ -1755,6 +1763,8 @@ class NativeIosClient:
             (_dump_data0, _dump_state0, _dump_app0, _dump_ua0,
              _dump_device0, _device_profile0) = {}, {}, {}, {}, {}, {}
         dump_ua = str(_dump_ua0.get("ua") or _dump_ua0.get("user_agent") or "").strip()
+        state_ua = str(s.get("user_agent") or s.get("ua") or "").strip()
+        state_locale_source = str(s.get("locale_source") or "").strip().lower()
         dump_version = str(_dump_app0.get("app_version")
                            or _dump_app0.get("ua_version")
                            or _dump_device0.get("app_version") or "").strip()
@@ -1763,7 +1773,7 @@ class NativeIosClient:
         state_version = str(s.get("ua_version") or s.get("app_version")
                             or _device_profile0.get("app_version")
                             or _device_profile0.get("ua_version") or "").strip()
-        ua = str(dump_ua or s.get("user_agent") or s.get("ua") or "").strip()
+        ua = str(dump_ua or state_ua or "").strip()
         if self.strict_fingerprint and ua:
             parts = _ios_user_agent_parts(ua)
             expected = {
@@ -1884,9 +1894,13 @@ class NativeIosClient:
         if use_default_pair:
             s["ua_version"] = DEFAULT_IOS_APP_VERSION
         country = _proxy_country(self.account)
+        explicit_state_ua = bool(
+            state_ua and state_locale_source not in ("proxy", "default"))
+        ua_locale = (_ios_user_agent_parts(ua).get("locale")
+                     if dump_ua or explicit_state_ua else "")
         profile_locale = str(
             _device_profile0.get("locale") or _dump_ua0.get("locale")
-            or _ios_user_agent_parts(ua).get("locale") or "").strip()
+            or ua_locale or "").strip()
         cached_locale = str(s.get("locale") or "").strip()
         if (not profile_locale and cached_locale
                 and s.get("locale_source") not in ("proxy", "default")):
@@ -2307,6 +2321,184 @@ class NativeIosClient:
     _NATIVE_COOKIE_ALLOWLIST = frozenset({
         "mid", "csrftoken", "rur", "ds_user_id"})
 
+    @staticmethod
+    def _cookie_values_from_source(source) -> dict[str, str]:
+        """Parse one account cookie representation without logging its values."""
+        if source is None or source == "":
+            return {}
+        try:
+            from .cookies import parse as parse_cookies
+            if isinstance(source, str):
+                parsed = parse_cookies(source)
+            else:
+                parsed = parse_cookies(json.dumps(source, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            if isinstance(source, dict):
+                parsed = source
+            elif isinstance(source, list):
+                parsed = {
+                    str(item.get("name") or item.get("Name") or ""):
+                    item.get("value", item.get("Value"))
+                    for item in source if isinstance(item, dict)}
+            else:
+                try:
+                    decoded = json.loads(str(source))
+                except Exception:  # noqa: BLE001
+                    return {}
+                return NativeIosClient._cookie_values_from_source(decoded)
+        if not isinstance(parsed, dict):
+            return {}
+        out: dict[str, str] = {}
+        for raw_name, raw_value in parsed.items():
+            name = str(raw_name or "").strip()
+            value = str(raw_value or "").strip()
+            if (not name or not value or any(char in name for char in "=; \t\r\n")
+                    or any(char in value for char in ";\r\n")):
+                continue
+            out[name.lower()] = value
+        return out
+
+    def _account_cookie_values(self) -> dict[str, str]:
+        """Collect the complete same-account cookie set for cookie-only rupload."""
+        account = getattr(self, "account", {}) or {}
+        values: dict[str, str] = {}
+
+        # The live iOS jar is a low-priority source; the account's full cookie
+        # fields below win so the fallback is not reduced to the IGT allowlist.
+        try:
+            jar = getattr(getattr(self, "private", None), "cookies", None)
+            getter = getattr(jar, "get_dict", None)
+            if callable(getter):
+                values.update(self._cookie_values_from_source(getter()))
+        except Exception:  # noqa: BLE001
+            pass
+
+        for key in ("cookies_json", "cookies"):
+            values.update(self._cookie_values_from_source(account.get(key)))
+
+        meta = account.get("ios_meta_json") or ""
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except Exception:  # noqa: BLE001
+                meta = {}
+        if isinstance(meta, dict):
+            for key in ("_dump_cookies", "cookies"):
+                values.update(self._cookie_values_from_source(meta.get(key)))
+            session = meta.get("session")
+            if isinstance(session, dict):
+                values.update(self._cookie_values_from_source(
+                    session.get("cookies")))
+
+        try:
+            from . import ios_session as _ios_session
+            dump = _ios_session.dump_from_account(account)
+            values.update(self._cookie_values_from_source(dump.get("cookies")))
+            session = dump.get("session")
+            if isinstance(session, dict):
+                values.update(self._cookie_values_from_source(
+                    session.get("cookies")))
+            token_text = (getattr(self, "headers", {}).get("Authorization")
+                          or getattr(self, "state", {}).get("authorization")
+                          or account.get("ios_token") or "")
+            token = _ios_session.extract_token(str(token_text or ""))
+            payload = _ios_session.decode_token(token) if token else {}
+            # IGT payload cookie fields supplement a partial persisted jar,
+            # but never overwrite an explicitly stored account cookie.
+            token_cookie_names = {
+                "sessionid", "ds_user_id", "csrftoken", "mid", "ig_did",
+                "rur", "datr", "shbid", "shbts", "ig_nrcb", "wd",
+                "ps_l", "ps_n",
+            }
+            for name, value in (payload or {}).items():
+                if str(name).lower() not in token_cookie_names or not value:
+                    continue
+                values.setdefault(str(name).lower(), str(value).strip())
+        except Exception as exc:  # noqa: BLE001
+            log.debug("native cookie fallback sources skipped: %s", exc)
+        return values
+
+    @staticmethod
+    def _snapshot_cookie_jar(jar):
+        """Take a reversible snapshot of requests/curl/Fake cookie containers."""
+        if jar is None:
+            return ("values", {})
+        source = getattr(jar, "jar", None)
+        source = source if source is not None else jar
+        try:
+            cookies = [copy.copy(item) for item in list(source)
+                       if hasattr(item, "name")]
+        except Exception:  # noqa: BLE001
+            cookies = []
+        if cookies:
+            return ("objects", cookies)
+        try:
+            values = jar.get_dict()
+        except Exception:  # noqa: BLE001
+            values = jar if isinstance(jar, dict) else {}
+        return ("values", dict(values) if isinstance(values, dict) else {})
+
+    @staticmethod
+    def _clear_cookie_jar(jar) -> None:
+        """Empty a cookie container for one wire request, best effort."""
+        if jar is None:
+            return
+        source = getattr(jar, "jar", None)
+        source = source if source is not None else jar
+        clear = getattr(source, "clear", None)
+        if callable(clear):
+            try:
+                clear()
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            from . import ios_session as _ios_session
+            _ios_session.prune_cookie_jar(jar, frozenset())
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _restore_cookie_jar_snapshot(jar, snapshot) -> None:
+        """Restore a snapshot after a one-request cookie suppression window."""
+        if jar is None or not snapshot:
+            return
+        kind, content = snapshot
+        source = getattr(jar, "jar", None)
+        source = source if source is not None else jar
+        if kind == "objects":
+            setter = getattr(source, "set_cookie", None)
+            if callable(setter):
+                for cookie in content:
+                    try:
+                        setter(copy.copy(cookie))
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+        if not isinstance(content, dict):
+            return
+        updater = getattr(jar, "update", None)
+        if callable(updater):
+            try:
+                updater(content)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        setter = getattr(jar, "set", None)
+        for name, value in content.items():
+            try:
+                if callable(setter):
+                    setter(name, value, domain=".instagram.com", path="/")
+                elif isinstance(jar, dict):
+                    jar[name] = value
+            except TypeError:
+                try:
+                    setter(name, value)
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception:  # noqa: BLE001
+                pass
+
     def _has_active_igt2_authorization(self, authorization=None) -> bool:
         """Whether this request authenticates with an IGT:2 bearer."""
         if authorization is not None:
@@ -2453,6 +2645,8 @@ class NativeIosClient:
     def request(self, method, path, **kwargs):
         method = str(method or "GET").upper()
         url = self.build_url(path)
+        forced_cookie_auth = bool(kwargs.pop("_kraken_cookie_auth", False))
+        forced_cookie_values = kwargs.pop("_kraken_cookie_values", None)
         headers = CaseInsensitiveDict(self.headers)
         headers.update(kwargs.pop("headers", {}) or {})
         # Normalize at the NativeIosClient boundary as well as in IosSession:
@@ -2465,6 +2659,19 @@ class NativeIosClient:
         endpoint_path = urlparse(url).path.lower()
         is_rupload_post = (method == "POST" and endpoint_path.startswith(
             ("/rupload_igvideo/", "/rupload_igphoto/")))
+        is_native_configure_post = (method == "POST" and
+                                    "/api/v1/media/configure_to_clips/"
+                                    in endpoint_path)
+        cookie_auth = bool(forced_cookie_auth or (
+            getattr(self, "_ios_cookie_upload_mode", False)
+            and (endpoint_path.startswith("/rupload_igvideo/")
+                 or endpoint_path.startswith("/rupload_igphoto/")
+                 or is_native_configure_post)))
+        cookie_values = (forced_cookie_values if isinstance(
+            forced_cookie_values, dict) else
+            getattr(self, "_ios_cookie_upload_cookies", {}))
+        cookie_values = (cookie_values if isinstance(cookie_values, dict)
+                         else {})
         rupload_body = kwargs.get("data")
         if rupload_body is None:
             rupload_body = kwargs.get("content")
@@ -2507,8 +2714,9 @@ class NativeIosClient:
                       or state.get("authorization_data")),
             auth_text(account.get("ios_token")),
         )
-        auth = next((value for value in auth_candidates if value), "")
-        if is_rupload_post:
+        auth = "" if cookie_auth else next(
+            (value for value in auth_candidates if value), "")
+        if is_rupload_post and not cookie_auth:
             def is_igt2(value):
                 text = auth_text(value)
                 if text.lower().startswith("bearer "):
@@ -2557,7 +2765,15 @@ class NativeIosClient:
         except Exception as exc:  # noqa: BLE001
             log.debug("iOS token normalization before request failed: %s", exc)
 
-        if auth:
+        if cookie_auth:
+            # Cookie-only fallback is still the same native iOS transport and
+            # fingerprint, but must not mix IGT Authorization or routing claims
+            # (`ig-u-*`) with the full account Cookie.
+            for key in tuple(headers):
+                low = str(key).strip().lower()
+                if low == "authorization" or low.startswith("ig-u-"):
+                    headers.pop(key, None)
+        elif auth:
             # Дубликаты в разном регистре (`authorization` vs `Authorization`)
             # убираем: libcurl унёс бы оба значения, и Instagram увидел бы
             # конфликт заголовков.
@@ -2584,23 +2800,53 @@ class NativeIosClient:
             except Exception:  # noqa: BLE001
                 pass
 
-        # Cookie headers use the same conditional policy as the jar. Keep a
-        # sessionid only if neither the token nor its account/session sources
-        # can supply one; it must not be discarded before reaching Instagram.
-        allowed_cookies = (self._native_cookie_allowlist(auth)
-                           if native_host else self._NATIVE_COOKIE_ALLOWLIST)
-        for key in list(headers):
-            if str(key).lower() != "cookie":
-                continue
-            safe_parts = []
-            for part in str(headers.get(key) or "").split(";"):
-                name, sep, value = part.partition("=")
-                if (sep and name.strip().lower() in allowed_cookies):
-                    safe_parts.append(f"{name.strip()}={value.strip()}")
-            if safe_parts:
-                headers[key] = "; ".join(safe_parts)
-            else:
-                headers.pop(key, None)
+        # A Reels rupload authenticated by IGT:2 is cookie-free at the wire
+        # boundary. The full account cookie is used only by the explicit
+        # cookie-only fallback, never as a partial companion to Authorization.
+        suppress_cookie_jar = False
+        drop_private_headers = set()
+        igt2_rupload = bool(
+            is_rupload_post and not cookie_auth
+            and self._has_active_igt2_authorization(auth))
+        if cookie_auth:
+            for key in tuple(headers):
+                if str(key).strip().lower() == "cookie":
+                    headers.pop(key, None)
+            clean_cookie_values = self._cookie_values_from_source(
+                cookie_values)
+            cookie_parts = [f"{name}={value}"
+                            for name, value in clean_cookie_values.items()]
+            if not cookie_parts:
+                raise RuntimeError(
+                    "cookie-only native upload requires account cookies")
+            headers["Cookie"] = "; ".join(cookie_parts)
+            suppress_cookie_jar = True
+            drop_private_headers.update(("authorization", "cookie"))
+            drop_private_headers.add("ig-u-*")
+        elif igt2_rupload:
+            # Do not send even an empty or allowlisted subset of Cookie beside
+            # IGT:2. The jar is also suppressed for this single transport call.
+            for key in tuple(headers):
+                if str(key).strip().lower() == "cookie":
+                    headers.pop(key, None)
+            suppress_cookie_jar = True
+            drop_private_headers.add("cookie")
+        else:
+            # Non-rupload native requests retain the established allowlist.
+            allowed_cookies = (self._native_cookie_allowlist(auth)
+                               if native_host else self._NATIVE_COOKIE_ALLOWLIST)
+            for key in list(headers):
+                if str(key).lower() != "cookie":
+                    continue
+                safe_parts = []
+                for part in str(headers.get(key) or "").split(";"):
+                    name, sep, value = part.partition("=")
+                    if (sep and name.strip().lower() in allowed_cookies):
+                        safe_parts.append(f"{name.strip()}={value.strip()}")
+                if safe_parts:
+                    headers[key] = "; ".join(safe_parts)
+                else:
+                    headers.pop(key, None)
 
         # Пустые значения не отправляем: пустой `x-ig-device-id=` — это
         # «новое устройство», а не «нет заголовка». В частности, пустой
@@ -2613,9 +2859,82 @@ class NativeIosClient:
         # client state or a header value that will not actually be sent.
         self._prune_native_cookies(url, auth)
         kwargs.pop("allow_redirects", None)
+        cookie_header_present = bool(str(headers.get("Cookie") or "").strip())
+        request_cookie_present = cookie_header_present
+        if not suppress_cookie_jar and not request_cookie_present:
+            try:
+                from . import http_log as _http_log
+                request_cookie_present = _http_log.has_cookie(
+                    self.private.cookies, url)
+            except Exception:  # noqa: BLE001
+                request_cookie_present = False
+        if cookie_auth:
+            auth_mode = "cookie"
+        elif self._has_active_igt2_authorization(auth):
+            auth_mode = "igt2"
+        elif auth:
+            auth_mode = "bearer"
+        else:
+            auth_mode = "none"
+
+        # IosSession merges its persistent header/cookie jars with per-request
+        # headers. Temporarily remove only auth/cookie state forbidden for this
+        # mode, then restore it (plus any Set-Cookie updates) after the request.
+        transport_lock = getattr(self.private, "_lock", None)
+        if not (callable(getattr(transport_lock, "__enter__", None))
+                and callable(getattr(transport_lock, "__exit__", None))):
+            transport_lock = nullcontext()
+        private_headers = getattr(self.private, "headers", None)
+        removed_private_headers = []
+        cookie_jar = getattr(self.private, "cookies", None)
+        cookie_snapshot = (self._snapshot_cookie_jar(cookie_jar)
+                           if suppress_cookie_jar else None)
         try:
-            response = self.private.request(
-                method, url, headers=headers, allow_redirects=False, **kwargs)
+            with transport_lock:
+                if private_headers is not None and drop_private_headers:
+                    for key in tuple(private_headers):
+                        low = str(key).strip().lower()
+                        if (low in drop_private_headers
+                                or ("ig-u-*" in drop_private_headers
+                                    and low.startswith("ig-u-"))):
+                            try:
+                                removed_private_headers.append(
+                                    (key, private_headers.pop(key)))
+                            except Exception:  # noqa: BLE001
+                                pass
+                if suppress_cookie_jar:
+                    self._clear_cookie_jar(cookie_jar)
+                try:
+                    response = self.private.request(
+                        method, url, headers=headers,
+                        allow_redirects=False, **kwargs)
+                finally:
+                    fresh_cookie_snapshot = (
+                        self._snapshot_cookie_jar(cookie_jar)
+                        if suppress_cookie_jar else None)
+                    if suppress_cookie_jar:
+                        self._clear_cookie_jar(cookie_jar)
+                        self._restore_cookie_jar_snapshot(
+                            cookie_jar, cookie_snapshot)
+                        self._restore_cookie_jar_snapshot(
+                            cookie_jar, fresh_cookie_snapshot)
+                    if private_headers is not None:
+                        for old_key, old_value in removed_private_headers:
+                            exists = any(
+                                str(key).strip().lower()
+                                == str(old_key).strip().lower()
+                                for key in private_headers)
+                            if not exists:
+                                try:
+                                    private_headers[old_key] = old_value
+                                except Exception:  # noqa: BLE001
+                                    pass
+            try:
+                response._kraken_request_auth_mode = auth_mode
+                response._kraken_request_cookie_present = (
+                    request_cookie_present)
+            except Exception:  # noqa: BLE001
+                pass
         except RedirectResponseError as exc:
             # IosResponse кидает это САМ, до возврата наружу, поэтому
             # `_redirect_error()` ниже для редиректов недостижим. Разбираем
@@ -2758,17 +3077,59 @@ class NativeIosClient:
                         if claim_value else "absent")
         rupload_params = str(
             headers.get("X-Instagram-Rupload-Params") or "").strip()
+        cookie_header = str(headers.get("Cookie") or "")
+        igt2_cookie_free = bool(
+            is_rupload and not cookie_header.strip()
+            and auth.lower().startswith("bearer igt:2:"))
+        request_cookie_present = getattr(
+            response, "_kraken_request_cookie_present", None)
+        if request_cookie_present is None:
+            request_cookie_present = bool(cookie_header.strip())
+            if not igt2_cookie_free:
+                try:
+                    from . import http_log as _http_log
+                    request_cookie_present = request_cookie_present or (
+                        _http_log.has_cookie(self.private.cookies, url))
+                except Exception:  # noqa: BLE001
+                    pass
+        request_cookie_jar = self.private.cookies
+        if (igt2_cookie_free
+                or (is_rupload and hasattr(
+                    response, "_kraken_request_cookie_present"))):
+            # The NativeIosClient already recorded whether the request
+            # suppressed its cookie jar; do not mistake restored session state
+            # for cookies that were actually sent on this request.
+            request_cookie_jar = None
         try:
             from . import http_log as _http_log
             cookie_sessionid = _http_log.has_cookie(
-                self.private.cookies, url, "sessionid")
+                request_cookie_jar, url, "sessionid")
         except Exception:  # noqa: BLE001
-            pass
-        cookie_header = str(headers.get("Cookie") or "")
+            cookie_sessionid = False
         cookie_sessionid = cookie_sessionid or any(
             part.partition("=")[0].strip().lower() == "sessionid"
             and bool(part.partition("=")[2].strip())
             for part in cookie_header.split(";") if "=" in part)
+        auth_mode = str(getattr(response, "_kraken_request_auth_mode", "") or "")
+        if not auth_mode:
+            if auth.lower().startswith("bearer igt:2:"):
+                auth_mode = "igt2"
+            elif cookie_header.strip():
+                auth_mode = "cookie"
+            else:
+                auth_mode = "bearer" if auth else "none"
+
+        def response_header_value(name: str) -> str:
+            wanted = name.lower()
+            for key, value in dict(getattr(response, "headers", {}) or {}).items():
+                if str(key).strip().lower() == wanted:
+                    text = " ".join(str(value or "").split())
+                    return text[:240] + ("…" if len(text) > 240 else "")
+            return ""
+
+        response_debug = response_header_value("x-fb-debug") or "—"
+        response_authenticate = response_header_value("www-authenticate") or "—"
+        response_content_type = response_header_value("content-type") or "—"
         rur_value = str(headers.get("ig-u-rur") or "").strip()
         rupload_field_names = {
             "has_rupload_offset": "offset",
@@ -2783,6 +3144,11 @@ class NativeIosClient:
             for flag, name in rupload_field_names.items()
         } if is_rupload else {}
         diagnostic_context = ({
+            "auth_mode": auth_mode,
+            "has_cookie": bool(request_cookie_present),
+            "response_x_fb_debug": response_debug,
+            "response_www_authenticate": response_authenticate,
+            "response_content_type": response_content_type,
             "has_cookie_sessionid": cookie_sessionid,
             "has_igt2_sessionid": has_igt2_sessionid,
             "has_www_claim": claim_present,
@@ -2800,16 +3166,21 @@ class NativeIosClient:
             + "]"
         ) if is_rupload else ""
         rupload_debug_line = (
+            f"auth_mode={auth_mode} · "
+            f"Cookie={'present' if request_cookie_present else 'absent'} · "
             f"rupload_body_bytes={body_size if body_size is not None else 'unknown'} · "
             f"has_igt2_sessionid={has_igt2_sessionid} · "
             f"x-instagram-rupload-params={rupload_params or '—'} · "
-            f"x-ig-www-claim={claim_masked}"
+            f"x-ig-www-claim={claim_masked} · "
+            f"response_headers[x-fb-debug={response_debug}, "
+            f"www-authenticate={response_authenticate}, "
+            f"content-type={response_content_type}]"
         ) if is_rupload else ""
         try:
             from . import http_log
             outgoing = http_log.request_line(
                 method, url, headers, proxy=proxy,
-                status=int(response.status_code), cookie_jar=self.private.cookies)
+                status=int(response.status_code), cookie_jar=request_cookie_jar)
         except Exception:  # noqa: BLE001
             outgoing = ""
         line = (
@@ -2916,10 +3287,24 @@ class NativeIosClient:
         return saved
 
     def get_current_user(self):
+        # A rupload 403 may be a header-auth conflict rather than an expired
+        # account. Keep a short-lived proof of life from this exact iOS client;
+        # ApiEngine refreshes it immediately before uploading media.
+        self._kraken_current_user_live = False
+        self._kraken_current_user_id = ""
+        self._kraken_current_user_checked_at = 0.0
         response = self.request(
             "GET", "/api/v1/accounts/current_user/?edit=true")
         self._capture_state_headers(response)
-        return response.json()
+        payload = response.json()
+        user = payload.get("user") if isinstance(payload, dict) else None
+        live = bool(isinstance(user, dict)
+                    and (user.get("pk") or user.get("username")))
+        if live:
+            self._kraken_current_user_live = True
+            self._kraken_current_user_id = str(user.get("pk") or "").strip()
+            self._kraken_current_user_checked_at = time.time()
+        return payload
 
     def _form(self, path, payload, headers=None):
         # `signed_body` обязан быть ПОЛНОСТЬЮ URL-кодирован — так делает
@@ -3165,7 +3550,9 @@ class NativeIosClient:
         return payload
 
     def _rupload_post_with_resume(self, url: str, media_bytes: bytes,
-                                  headers: dict, *, segmented: bool = False):
+                                  headers: dict, *, segmented: bool = False,
+                                  cookie_auth: bool = False,
+                                  cookie_values: dict | None = None):
         """POST a validated bytes entity; GET only after transport break."""
         if isinstance(media_bytes, bytes):
             body = media_bytes
@@ -3206,10 +3593,16 @@ class NativeIosClient:
                 request_headers.pop(key, None)
         request_headers["Content-Length"] = str(body_size)
 
+        def send(method, request_url, **request_kwargs):
+            if cookie_auth:
+                request_kwargs["_kraken_cookie_auth"] = True
+                request_kwargs["_kraken_cookie_values"] = cookie_values or {}
+            return self.request(method, request_url, **request_kwargs)
+
         upload_error = None
         try:
-            response = self.request("POST", url, data=body,
-                                    headers=request_headers)
+            response = send("POST", url, data=body,
+                            headers=request_headers)
             return self._rupload_response_json(response, url)
         except Exception as exc:  # noqa: BLE001
             if not self._is_upload_network_interruption(exc):
@@ -3223,7 +3616,7 @@ class NativeIosClient:
         probe_headers.pop("Content-Length", None)
         probe_headers["Offset"] = "0"
         try:
-            probe = self.request("GET", url, headers=probe_headers)
+            probe = send("GET", url, headers=probe_headers)
         except Exception:  # noqa: BLE001
             raise upload_error
         offset = self._rupload_resume_offset(probe, len(body))
@@ -3251,10 +3644,132 @@ class NativeIosClient:
                 resume_headers["Segment-Type"] = "3"
             else:
                 resume_headers.pop("Segment-Type", None)
-        response = self.request("POST", url,
-                                data=body[offset:],
-                                headers=resume_headers)
+        response = send("POST", url,
+                        data=body[offset:],
+                        headers=resume_headers)
         return self._rupload_response_json(response, url)
+
+    @staticmethod
+    def _is_login_required_video_rupload(exc: BaseException) -> bool:
+        """Whether the first native video POST failed with HTTP 403 login_required."""
+        if not isinstance(exc, NativeHttpError):
+            return False
+        response = getattr(exc, "response", None)
+        try:
+            status = int(getattr(response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            status = 0
+        body = str(getattr(response, "text", "") or "")
+        text = f"{exc} {body}".lower()
+        return status == 403 and any(marker in text for marker in (
+            "login_required", "login required", "user_has_logged_out"))
+
+    def _current_user_live_for_cookie_fallback(self) -> str:
+        """Return the freshly confirmed current_user ID, or empty on failure."""
+        now = time.time()
+        try:
+            checked_at = float(getattr(
+                self, "_kraken_current_user_checked_at", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            checked_at = 0.0
+        if (getattr(self, "_kraken_current_user_live", False)
+                and checked_at > 0 and 0 <= now - checked_at <= 120):
+            return str(getattr(self, "_kraken_current_user_id", "") or "").strip()
+        try:
+            payload = self.get_current_user()
+        except Exception as exc:  # noqa: BLE001
+            log.info("Native iOS cookie fallback skipped: current_user check failed (%s)",
+                     type(exc).__name__)
+            return ""
+        user = payload.get("user") if isinstance(payload, dict) else None
+        if not isinstance(user, dict) or not (user.get("pk") or user.get("username")):
+            return ""
+        return str(user.get("pk") or "").strip()
+
+    def _cookie_fallback_video_upload(self, upload_id: str, video_bytes: bytes,
+                                      waterfall_id: str, video_meta: dict,
+                                      original_error: BaseException):
+        """Retry one clean IGT:2 video 403 using this iOS transport and account cookies."""
+        if (not self._is_login_required_video_rupload(original_error)
+                or getattr(self, "_ios_cookie_fallback_attempted", False)
+                or getattr(self, "_ios_cookie_upload_mode", False)
+                or not self._has_active_igt2_authorization()):
+            return False, None
+        cookies = self._account_cookie_values()
+        if not cookies.get("sessionid"):
+            return False, None
+
+        # Do not retry a stale/expired account with its web cookies. The same
+        # NativeIosClient confirms current_user, using the still-active iOS TLS
+        # profile and sticky proxy, before switching authentication modes.
+        self._ios_cookie_fallback_attempted = True
+        live_user_id = self._current_user_live_for_cookie_fallback()
+        if not live_user_id:
+            return False, None
+        cookie_user_id = str(cookies.get("ds_user_id") or "").strip()
+        if not cookie_user_id:
+            try:
+                from .cookies import user_id as _cookie_user_id
+                cookie_user_id = str(_cookie_user_id(cookies) or "").strip()
+            except Exception:  # noqa: BLE001
+                cookie_user_id = ""
+        state = getattr(self, "state", {}) or {}
+        account = getattr(self, "account", {}) or {}
+        client_user_id = str(
+            getattr(self, "user_id", "")
+            or state.get("ds_user_id")
+            or account.get("ds_user_id")
+            or account.get("user_id")
+            or "").strip()
+        if (not cookie_user_id or cookie_user_id != live_user_id
+                or (client_user_id and client_user_id != live_user_id)):
+            log.warning(
+                "Native iOS cookie fallback skipped: current_user, client, "
+                "and account cookie identities do not match")
+            return False, None
+
+        body = (video_bytes if isinstance(video_bytes, bytes)
+                else bytes(video_bytes))
+        entity_name = f"{upload_id}_0_{int(time.time() * 1000)}"
+        meta = dict(video_meta or {})
+        duration_ms = int(meta.get("duration_ms")
+                          or round(float(meta.get("duration_sec") or 0) * 1000))
+        params = {
+            "media_type": "2",
+            "upload_id": str(upload_id),
+            "upload_media_height": str(meta.get("height") or 0),
+            "upload_media_width": str(meta.get("width") or 0),
+            "upload_media_duration_ms": str(duration_ms),
+            "is_clips_video": "1",
+            "is_unified_video": "1",
+            "xsharing_user_ids": "[]",
+            "retry_context": self._retry_context_params(),
+            "extract_audio_chunk": "0",
+        }
+        # The private i.instagram.com rupload contract is not publicly
+        # confirmed to accept a SHA-256 checksum. Do not infer checksum fields
+        # or headers from the separate Meta Graph API upload protocol.
+        fallback_headers = self._rupload_headers({
+            "X-Entity-Type": "video/mp4",
+            "X-Entity-Name": entity_name,
+            "X-Entity-Length": str(len(body)),
+            "Offset": "0",
+            "Segment-Start-Offset": "0",
+            "X_FB_VIDEO_WATERFALL_ID": str(waterfall_id or upload_id),
+            "X-Instagram-Rupload-Params": json.dumps(
+                params, separators=(",", ":")),
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(body)),
+        })
+        fallback_url = f"/rupload_igvideo/{entity_name}"
+        log.info("Native iOS video rupload: live current_user after IGT:2 "
+                 "403; retrying once in cookie-only mode")
+        result = self._rupload_post_with_resume(
+            fallback_url, body, fallback_headers, segmented=True,
+            cookie_auth=True, cookie_values=cookies)
+        self._ios_cookie_upload_mode = True
+        self._ios_cookie_upload_cookies = dict(cookies)
+        return True, result
 
     def upload_photo(self, entity_name, image_bytes, upload_id, video_meta=None):
         """
@@ -3328,8 +3843,16 @@ class NativeIosClient:
             "Content-Type": "application/octet-stream",
             "Content-Length": str(len(video_bytes)),
         })
-        return self._rupload_post_with_resume(
-            url, video_bytes, post_headers, segmented=True)
+        try:
+            return self._rupload_post_with_resume(
+                url, video_bytes, post_headers, segmented=True)
+        except Exception as exc:  # noqa: BLE001
+            used_fallback, fallback_result = self._cookie_fallback_video_upload(
+                str(upload_id), video_bytes, str(waterfall_id or upload_id),
+                m, exc)
+            if used_fallback:
+                return fallback_result
+            raise
 
 
 

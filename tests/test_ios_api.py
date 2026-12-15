@@ -12,7 +12,7 @@
      X-IG-App-ID 124024574287414, Authorization: Bearer IGT:2:…,
      и НЕТ X-IG-Android-ID.
   5. В теле media/configure_to_clips/ нет android_version / dpi,
-     а _uuid / device_id / модель совпадают с Base64-сессией 1-в-1.
+     а UUID-поля и модель используют нативный mapping из Base64-сессии.
   6. Пауза транскодинга 3–6 секунд между выгрузкой и configure.
 
 Запуск: python3 tests/test_ios_api.py
@@ -577,11 +577,11 @@ def main() -> int:
                     if f in blob]
         check("в теле НЕТ android_version/dpi/resolution", not has_andr,
               f"найдено: {has_andr}" if has_andr else "чисто")
-        check("_uuid = uuid из Base64-сессии",
-              str(body.get("_uuid", "")) == inner["uuid"],
+        check("_uuid = device_id из Base64-сессии",
+              str(body.get("_uuid", "")) == inner["device_id"],
               str(body.get("_uuid", "")))
-        check("device_id из Base64-сессии",
-              str(body.get("device_id", "")) == inner["device_id"],
+        check("configure device_id = phone_id из Base64-сессии",
+              str(body.get("device_id", "")) == inner["phone_id"],
               str(body.get("device_id", "")))
         check("модель iPhone из сессии",
               str(dev.get("model", "")) == inner["device_settings"]["model"],
@@ -594,7 +594,7 @@ def main() -> int:
         res = ios_upload.assert_payload(body, tok_no)
         check("assert_payload: тело чистое", res["ok"],
               "; ".join(res["problems"][:2]) or "проблем нет")
-        check("assert_payload: uuids совпали 1-в-1", res["uuids_match"])
+        check("assert_payload: native UUID mapping matches", res["uuids_match"])
 
         # ── тайминги ──
         print("\n   ── ПОРЯДОК И ПАУЗА ──")

@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 OK, FAIL = [], []
 
 
-def chk(cond, name, detail=""):
+def chk(name, cond, detail=""):
     (OK if cond else FAIL).append(name)
     mark = "OK  " if cond else "ПРОВАЛ"
     print(f"  [{mark}] {name}" + (f" · {detail}" if detail else ""))
@@ -103,16 +103,17 @@ def main() -> int:
         def __init__(self):
             self.should_exit = False
 
+    import run as krun
     srv = _Srv()
     stop = threading.Event()
+    handle = kwin.WindowHandle("edge", _DeadProc())
     proc = threading.Thread(
-        target=lambda: __import__("run").watch_window(
-            kwin.WindowHandle("edge", _DeadProc()), srv, stop),
-        daemon=True)
+        target=krun.watch_window, args=(srv, handle, stop), daemon=True)
     proc.start()
     proc.join(timeout=5)
     chk("watch_window увидел закрытие и выставил should_exit",
-        srv.should_exit and stop.is_set(), f"should_exit={srv.should_exit}")
+        srv.should_exit and not proc.is_alive(),
+        f"should_exit={srv.should_exit}, watcher_alive={proc.is_alive()}")
 
     # ---------- 4. спека сборки ----------
     print("\n4. Сборка: webview упакован, консоль выключена")
@@ -121,7 +122,8 @@ def main() -> int:
     chk("спека упаковывает webview", 'collect_all("webview")' in spec)
     chk("спека включает kraken.window", '"kraken.window"' in spec)
     chk("консоль выключена по умолчанию",
-        'console=(os.environ.get("KRAKEN_CONSOLE") == "1")' in spec)
+        'CONSOLE = os.environ.get("KRAKEN_CONSOLE") == "1"' in spec
+        and "console=CONSOLE" in spec)
     chk("иконка окна указана", "build" in spec and "icon.ico" in spec)
     req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     chk("pywebview в requirements.txt", "pywebview" in req)
@@ -204,8 +206,12 @@ def main() -> int:
                         ("SetupIconFile=..\icon.ico",
                          "SetupIconFile — в build/")):
         chk(name, token in iss_txt)
+    iss_code = "\n".join(
+        line for line in iss_txt.splitlines()
+        if line.strip() and not line.lstrip().startswith(";")
+    )
     chk("в .iss нет блуждающих ..\\build\\installer",
-        "..\\build\\installer" not in iss_txt)
+        "..\\build\\installer" not in iss_code)
 
     # ---------- 6. API отдаёт версию ----------
     print("\n6. Версия и API")

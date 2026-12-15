@@ -35,6 +35,8 @@ def main() -> int:  # noqa: C901
 
     api_eng = (ROOT / "kraken" / "engines" / "api_engine.py").read_text(encoding="utf-8")
     ios_sess = (ROOT / "kraken" / "ios_session.py").read_text(encoding="utf-8")
+    ios_upload = (ROOT / "kraken" / "ios_upload.py").read_text(encoding="utf-8")
+    tls_source = (ROOT / "kraken" / "tls.py").read_text(encoding="utf-8")
     html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
 
     # ---------- 1. APP_ID_IOS ----------
@@ -79,7 +81,10 @@ def main() -> int:  # noqa: C901
 
     # в коде нет Android-заголовков при iOS
     check("X-IG-Android-ID удаляется для iOS",
-          "X-IG-Android-ID" in api_eng and "pop(" in api_eng)
+          "X-IG-Android-ID" in tls_source
+          and "def _drop_android_headers(cl)" in ios_upload
+          and "_IOS_DROP_HEADER_NAMES" in ios_upload
+          and "headers.pop(key, None)" in ios_upload)
 
     # ---------- 3. UUID из KODA Base64 ----------
     check("uuids_from_token существует", "def uuids_from_token" in ios_sess)

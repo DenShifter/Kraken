@@ -270,7 +270,8 @@ class FakeWorker:
     def __init__(self, pool, store):
         self._pool, self.store = pool, store
 
-    def _lease_pool(self, acc):
+    def _lease_pool(self, acc, config=None):
+        del acc, config
         return self._pool
 
 
