@@ -103,6 +103,9 @@ ua_out = geo_locale.apply_to_user_agent(ua_in, "en_US")
 chk("UA: id_ID заменён на en_US", "id_ID" not in ua_out and "en_US" in ua_out,
     ua_out[:90])
 chk("UA: формат не развалился", "iPhone11,8; iOS 16.4.1; en_US; en;" in ua_out)
+ua_de = geo_locale.apply_to_user_agent(ua_in, "de_DE")
+chk("UA: язык совпадает с locale de_DE",
+    "iPhone11,8; iOS 16.4.1; de_DE; de;" in ua_de, ua_de[:90])
 chk("UA: чужую строку не трогаем",
     geo_locale.apply_to_user_agent("curl/8.0", "en_US") == "curl/8.0")
 

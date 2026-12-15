@@ -135,24 +135,19 @@ def merge_token_and_cookies(text: str) -> dict[str, str]:
 
 def _cookie_part_to_dict(part) -> dict[str, str]:
     """Куки могут прийти строкой, JSON-объектом или JSON-массивом."""
-    if isinstance(part, dict):
-        return {str(k): str(v) for k, v in part.items()
-                if isinstance(v, (str, int))}
-    if isinstance(part, list):
-        out: dict[str, str] = {}
-        for item in part:
-            if isinstance(item, dict) and item.get("name"):
-                out[str(item["name"])] = str(item.get("value", ""))
-        return out
+    from .ios_session import normalize_cookie_jar
+
+    if isinstance(part, (dict, list)):
+        return normalize_cookie_jar(part)
     text = str(part or "").strip()
     if not text:
         return {}
     # Bearer IGT:2 — это не куки, сначала пробуем токен
     bearer = _from_bearer(text)
     if bearer:
-        return bearer
+        return normalize_cookie_jar(bearer)
     try:
-        return cookiemod.parse(text)
+        return normalize_cookie_jar(cookiemod.parse(text))
     except Exception:  # noqa: BLE001
         pass
     # вытаскиваем по кусочку регулярками — бывает полубитый текст
@@ -163,7 +158,7 @@ def _cookie_part_to_dict(part) -> dict[str, str]:
     m = DS_USER_RE.search(text)
     if m:
         out["ds_user_id"] = m.group("uid")
-    return out
+    return normalize_cookie_jar(out)
 
 
 def looks_like_totp(text: str) -> bool:
@@ -334,6 +329,201 @@ def decode_base64_session(text: str) -> dict:
     }
 
 
+_EMAIL_RE = re.compile(r"^[^@\s:]+@[^@\s:]+\.[^@\s:]+$")
+_TOTP_LABELS = {"2fa", "totp", "totp_seed", "totp_secret"}
+
+
+def _line_credentials(prefix: str) -> dict[str, str]:
+    """Read login/password plus optional email/TOTP fields before a dump."""
+    text = (prefix or "").strip().strip(":|,; ")
+    if not text:
+        return {"username": "", "password": "", "email": "", "totp_seed": ""}
+    if "|" in text:
+        first = text.split("|", 1)[0]
+        if ":" not in first:
+            text = text.replace("|", ":")
+
+    fields = [part.strip() for part in text.split(":") if part.strip()]
+    username = fields[0].lstrip("@") if fields else ""
+    password = fields[1] if len(fields) > 1 else ""
+    extras = fields[2:]
+    email = ""
+    totp = ""
+    index = 0
+    while index < len(extras):
+        value = extras[index].strip().strip('"').strip("'")
+        if not value:
+            index += 1
+            continue
+        key, sep, assigned = value.partition("=")
+        label = key.strip().lower()
+        if label == "email" and sep:
+            email = assigned.strip().strip('"').strip("'") or email
+        elif label in _TOTP_LABELS:
+            if sep and assigned.strip():
+                totp = assigned.strip().strip('"').strip("'")
+            elif index + 1 < len(extras):
+                index += 1
+                totp = extras[index].strip().strip('"').strip("'")
+        elif not email and _EMAIL_RE.fullmatch(value):
+            email = value
+        elif not totp and looks_like_totp(value):
+            totp = value.replace(" ", "").upper()
+        index += 1
+
+    return {"username": username, "password": password,
+            "email": email, "totp_seed": totp}
+
+
+def _first_json_field(obj: dict, *names: str) -> str:
+    wanted = {name.strip().lower() for name in names}
+
+    def walk(node, depth=0):
+        if depth > 6:
+            return ""
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if str(key).strip().lower() in wanted \
+                        and isinstance(value, (str, int)):
+                    text = str(value).strip()
+                    if text:
+                        return text
+            for value in node.values():
+                found = walk(value, depth + 1)
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for value in node:
+                found = walk(value, depth + 1)
+                if found:
+                    return found
+        return ""
+
+    return walk(obj)
+
+
+def _find_embedded_json(raw: str):
+    """Find a valid base64 JSON object inside colon-delimited import text."""
+    from . import ios_session
+
+    for candidate in ios_session._base64_candidates(raw):
+        obj = ios_session._decode_any_json(candidate)
+        if not isinstance(obj, dict):
+            continue
+        names = {str(key).strip().lower() for key in obj}
+        if not names.intersection({
+                "session", "device", "app", "ua_profile", "ua", "profile",
+                "cookies", "authorization", "authorization_data", "token",
+                "sessionid", "ds_user_id", "email", "totp_seed", "totp_secret"}):
+            continue
+        start = raw.find(candidate)
+        if start >= 0:
+            return candidate, obj, start
+    return None
+
+
+def _normalize_embedded_dump(raw: str, candidate: str, obj: dict,
+                             start: int) -> dict:
+    """Normalize a JSON session dump and credentials surrounding its Base64."""
+    from . import ios_session
+
+    prefix = raw[:start]
+    credentials = _line_credentials(prefix)
+    # A standalone Bearer token has no account-login prefix; do not mistake
+    # the token's own base64 JSON payload for an outer seller dump.
+    if (not credentials["username"]
+            and raw.lstrip().lower().startswith(("bearer igt:2:", "igt:2:"))):
+        return {}
+
+    dump = ios_session.decode_dump(raw)
+    session = ios_session.session_from_dump(dump)
+    token = (str(dump.get("token") or "").strip()
+             or str(session.get("authorization") or "").strip()
+             or ios_session.extract_token(raw))
+    token_data = ios_session.decode_token(token) if token else {}
+    # decode_dump has already normalized this cookie jar. Copy it rather than
+    # applying URL-decoding again: a literal ``%3A`` in a cookie can be data.
+    jar = dict(dump.get("cookies") or {})
+
+    # Fold canonical session/cookie fields into the import view without
+    # replacing the original cookie names or values in the stored dump.
+    for key, cookie_name in (("sessionid", "sessionid"),
+                             ("ds_user_id", "ds_user_id"),
+                             ("mid", "mid"), ("csrf", "csrftoken")):
+        value = (token_data.get(key) if key in ("sessionid", "ds_user_id")
+                 else None)
+        value = value or session.get(key)
+        if value and not jar.get(cookie_name):
+            jar[cookie_name] = str(value)
+    if jar.get("csrf") and not jar.get("csrftoken"):
+        jar["csrftoken"] = jar.pop("csrf")
+
+    # Make the returned identifiers strings even if JSON stores numeric IDs.
+    ds_user_id = str(session.get("ds_user_id")
+                     or token_data.get("ds_user_id")
+                     or jar.get("ds_user_id") or "").strip()
+    token_sessionid = str(token_data.get("sessionid") or "").strip()
+    session_sessionid = str(session.get("sessionid") or "").strip()
+    raw_sessionid = token_sessionid or session_sessionid
+    if raw_sessionid and raw_sessionid == str(jar.get("sessionid") or ""):
+        # decode_dump already URL-decoded a cookie-derived sessionid.
+        sessionid = raw_sessionid
+    elif raw_sessionid:
+        # Token/session payloads can still carry the percent-escaped form.
+        sessionid = ios_session.normalize_cookie_jar(
+            {"sessionid": raw_sessionid}).get("sessionid", raw_sessionid)
+    else:
+        sessionid = str(jar.get("sessionid") or "").strip()
+    if sessionid:
+        jar["sessionid"] = sessionid
+    if ds_user_id:
+        jar.setdefault("ds_user_id", ds_user_id)
+
+    username = (credentials["username"]
+                or _first_json_field(obj, "username", "login")
+                or ds_user_id)
+    password = (credentials["password"]
+                or _first_json_field(obj, "password"))
+    email = (credentials["email"] or session.get("email")
+             or _first_json_field(obj, "email", "email_address"))
+    totp_seed = (credentials["totp_seed"] or session.get("totp_seed")
+                 or _first_json_field(obj, "totp_seed", "totp_secret"))
+    totp_seed = str(totp_seed or "").strip()
+    email = str(email or "").strip()
+
+    cookieraw = "; ".join(f"{key}={value}" for key, value in jar.items()
+                          if value)
+    has_session = bool(token or sessionid or ds_user_id)
+    has_dump_blocks = any(isinstance(dump.get(key), dict)
+                          and dump.get(key) for key in
+                          ("session", "device", "app", "ua_profile"))
+    if not has_session and not has_dump_blocks and not email and not totp_seed:
+        return {}
+
+    return {
+        "username": username.lstrip("@"),
+        "password": password,
+        "totp_secret": totp_seed,
+        "totp_seed": totp_seed,
+        "email": email,
+        "cookies": cookieraw,
+        "sessionid": sessionid,
+        "ds_user_id": ds_user_id,
+        "authorization": (session.get("authorization") or token),
+        "mid": str(session.get("mid") or jar.get("mid") or ""),
+        "csrf": str(session.get("csrf") or jar.get("csrftoken") or ""),
+        "www_claim": str(session.get("www_claim") or ""),
+        "locale": str(session.get("locale") or ""),
+        "country": str(session.get("country") or ""),
+        "tz_name": str(session.get("tz_name") or ""),
+        "timezone_offset": str(session.get("timezone_offset") or ""),
+        "accept_language": str(session.get("accept_language") or ""),
+        "jar": jar,
+        "source": "base64-сессия (вложенная)" if has_dump_blocks
+                  else "base64-сессия",
+    }
+
+
 def normalize(line: str) -> dict:
     """
     Разбирает одну строку в поля аккаунта.
@@ -345,9 +535,17 @@ def normalize(line: str) -> dict:
       username, password, totp_secret, cookies, sessionid, ds_user_id,
       jar, source (как разобрали — для лога)
     """
-    raw = (line or "").strip()
+    raw = str(line or "").strip()
     if not raw:
         return {}
+
+    # Сначала ищем именно валидный JSON-сегмент: перед ним могут быть
+    # login/password/2FA/email и любое число пустых двоеточий.
+    embedded = _find_embedded_json(raw)
+    if embedded:
+        result = _normalize_embedded_dump(raw, *embedded)
+        if result:
+            return result
 
     # --- 0. чистая Base64-сессия без префикса login:pass: ---
     # Проверяем ДО всего остального: такая строка не содержит «:»,
@@ -418,19 +616,43 @@ def normalize(line: str) -> dict:
     rest = [x.strip() for x in parts[2:]] + [x.strip() for x in extra]
     rest = [x for x in rest if x]
 
-    totp, cookieraw = "", ""
-    for chunk in rest:
+    totp, email, cookieraw = "", "", ""
+    index = 0
+    while index < len(rest):
+        chunk = rest[index]
         if not chunk:
+            index += 1
+            continue
+        label, sep, assigned = chunk.partition("=")
+        label = label.strip().lower()
+        if label == "email" and sep:
+            email = assigned.strip().strip('"').strip("'") or email
+            index += 1
+            continue
+        if label in _TOTP_LABELS:
+            if sep and assigned.strip():
+                totp = assigned.strip().strip('"').strip("'")
+            elif index + 1 < len(rest):
+                index += 1
+                totp = rest[index].strip().strip('"').strip("'")
+            index += 1
+            continue
+        if not email and _EMAIL_RE.fullmatch(chunk):
+            email = chunk
+            index += 1
             continue
         if not totp and looks_like_totp(chunk):
-            totp = chunk.upper()
+            totp = chunk.replace(" ", "").upper()
+            index += 1
             continue
         if looks_like_cookies(chunk):
             cookieraw = (cookieraw + " " + chunk).strip()
+            index += 1
             continue
         # неизвестный хвост: если похоже на куки — берём как куки
         if ";" in chunk or "=" in chunk:
             cookieraw = (cookieraw + " " + chunk).strip()
+        index += 1
 
     # JSON-куки главнее текстовых
     if json_cookies:
@@ -469,6 +691,8 @@ def normalize(line: str) -> dict:
         "username": username,
         "password": password,
         "totp_secret": totp,
+        "totp_seed": totp,
+        "email": email,
         "cookies": cookieraw,
         "sessionid": jar.get("sessionid", ""),
         "ds_user_id": jar.get("ds_user_id", ""),

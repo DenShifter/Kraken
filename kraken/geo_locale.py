@@ -35,6 +35,7 @@ Instagram сверяет страну выхода (IP прокси) с тем, 
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 
 log = logging.getLogger("kraken.geo_locale")
@@ -438,38 +439,28 @@ def resolve_locale(*, country: str = "", dump=None,
 
 
 def apply_to_user_agent(ua: str, locale: str) -> str:
-    """
-    Привести локаль внутри User-Agent к той, что ушла в заголовках.
-
-    Строка iPhone выглядит так::
-
-        Instagram 457.0.0.34.70 (iPhone11,8; iOS 16.4.1; en_US; en; scale=...)
-
-    Меняем ТОЛЬКО сегмент локали между «; iOS …;» и «; en;». Если формат
-    не распознан (строка не наша), возвращаем UA как есть: лучше не
-    трогать чужую строку, чем получить двойной пробел и checkpoint.
-    """
+    """Keep the UA locale and language segment consistent with headers."""
     text = str(ua or "")
     loc = norm_locale(locale) or DEFAULT_LOCALE
     if not text or not loc:
         return text
-    marker = "; en; "
-    idx = text.find(marker)
-    if idx == -1:
+
+    # A native UA has ``; iOS <version>; <locale>; <language>;``. Replace
+    # only those two locale components; the OS/version/device remain intact.
+    match = re.search(
+        r"(?P<head>;\s*iOS\s+[^;]+;\s*)"
+        r"(?P<old_locale>[^;]+)(?P<locale_sep>;\s*)"
+        r"(?P<old_lang>[^;]+)(?P<tail>;)",
+        text, re.IGNORECASE)
+    if not match:
         return text
-    head = text[:idx]
-    tail = text[idx + len(marker):]
-    # в head последний «; <локаль>» — это то, что меняем
-    pos = head.rfind("; ")
-    if pos == -1:
+    lang = loc.replace("-", "_").split("_", 1)[0].lower()
+    if not lang:
         return text
-    candidate = head[pos + 2:]
-    # локаль выглядит как ll_CC / ll-CC / ll — не трогаем версию iOS
-    if not candidate or " " in candidate:
-        return text
-    if candidate.lower() == loc.lower():
-        return text
-    return f"{head[:pos]}; {loc}{marker}{tail}"
+    return (text[:match.start()]
+            + match.group("head") + loc
+            + match.group("locale_sep") + lang + match.group("tail")
+            + text[match.end():])
 
 
 def locale_headers(locale: str, country: str = "") -> dict:

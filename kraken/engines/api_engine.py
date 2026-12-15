@@ -188,7 +188,7 @@ IG_APP_VERSIONS = _build_ig_versions()
 # Шаблон User-Agent для iOS. Родной legacy client формирует только Android-строку,
 # поэтому при включённой iOS-эмуляции UA собираем сами — иначе получается
 # противоречивый отпечаток: «Android» с железом Apple и версией iOS.
-IOS_UA_TEMPLATE = ("Instagram {app_version} ({model}; iOS {ios}; {locale}; en; "
+IOS_UA_TEMPLATE = ("Instagram {app_version} ({model}; iOS {ios}; {locale}; {lang}; "
                    "scale={scale}; {resolution}; {version_code}) AppleWebKit/420+")
 
 
@@ -263,11 +263,13 @@ def ios_user_agent(device: dict, locale: str = "en_US", *,
         raise UserAgentError(
             "в устройстве нет версии Instagram (app_version) — "
             "UA собрать нельзя")
+    lang = re.split(r"[_-]", locale, maxsplit=1)[0].strip().lower() or "en"
     ua = IOS_UA_TEMPLATE.format(
         app_version=app_version,
         model=model,
         ios=ios_version,
         locale=locale,
+        lang=lang,
         scale=scale,
         resolution=resolution,
         version_code=version_code,
