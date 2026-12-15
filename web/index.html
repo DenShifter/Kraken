@@ -6333,7 +6333,7 @@ function renderAccounts(){
   const sub = $('acc-sub');
   if (sub){
     const live = rows.filter(a => a.status === 'ok').length;
-    const bad = rows.filter(a => ['error','challenge','checkpoint','ban'].includes(a.status)).length;
+    const bad = rows.filter(a => ['error','challenge','checkpoint','ban','banned','suspended'].includes(a.status)).length;
     const unch = rows.filter(a => !a.status || a.status === 'new' || a.status === 'unchecked').length;
     sub.textContent = `${live} живых · ${bad} с ошибками · ${unch} не проверено · ` +
                       `одновременно ${S.settings.concurrency}`;
@@ -6343,7 +6343,7 @@ function renderAccounts(){
 
   let view = rows;
   if (ACC_FILTER === 'live') view = rows.filter(a => a.status === 'ok');
-  else if (ACC_FILTER === 'bad') view = rows.filter(a => ['error','challenge','checkpoint','ban'].includes(a.status));
+  else if (ACC_FILTER === 'bad') view = rows.filter(a => ['error','challenge','checkpoint','ban','banned','suspended'].includes(a.status));
   else if (ACC_FILTER === 'unchecked') view = rows.filter(a => !a.status || a.status === 'new' || a.status === 'unchecked');
   // «Отработанные» — выполнившие план по пресету; их не запускаем повторно
   else if (ACC_FILTER === 'exhausted') view = rows.filter(a => a.exhausted);
@@ -6352,16 +6352,17 @@ function renderAccounts(){
 
   // checkpoint — отдельный статус: аккаунт ЖИВОЙ, Instagram просит
   // подтвердить вход с телефона. Это НЕ «сессия истекла» и не ошибка.
-  // ban — аккаунт забанен или разлогинен безвозвратно Instagram-ом
-  // («This user is inactive so they cannot upload»). Отделён от «Ошибка»:
-  // повторять залив бессмысленно, но и выключать аккаунт автоматически
-  // нельзя — решение за оператором.
+  // ban/banned — постоянная блокировка Instagram. Отделён от «Ошибка»:
+  // аккаунт не должен попадать в автозапуск и ретраи, пока оператор не
+  // заменит или не восстановит его.
   const stName = {ok:'Живой', working:'В работе', cooldown:'Пауза', error:'Ошибка',
                   challenge:'Чекпоинт', checkpoint:'Чекпоинт', ban:'Бан',
+                  banned:'Забанен', suspended:'Забанен',
                   login_required:'Сессия истекла',
                   new:'Не проверен', pause:'Пауза', unchecked:'Не проверен'};
   const stCls = {ok:'b-ok', working:'b-info', cooldown:'b-warn', error:'b-err',
                  challenge:'b-warn', checkpoint:'b-warn', ban:'b-err',
+                 banned:'b-err', suspended:'b-err',
                  login_required:'b-warn',
                  new:'b-mute', pause:'b-warn', unchecked:'b-mute'};
 

@@ -748,14 +748,17 @@ class IosResponse:
                 (str(value or "") for key, value in self.raw_headers.items()
                  if str(key).lower() == "location"), "")
             location_lower = location.lower()
-            if "login" in location_lower:
+            # A location can contain both a challenge endpoint and a
+            # suspension target. Permanent suspension must win over the
+            # recoverable checkpoint category.
+            if "suspended" in location_lower:
+                category = "suspended"
+            elif "login" in location_lower:
                 category = "login"
             elif "challenge" in location_lower:
                 category = "challenge"
             elif "checkpoint" in location_lower:
                 category = "checkpoint"
-            elif "suspended" in location_lower:
-                category = "suspended"
             elif "consent" in location_lower:
                 category = "consent"
             elif "unsupportedbrowser" in location_lower:
@@ -1314,7 +1317,7 @@ class NativeHttpError(RuntimeError):
 # его увидеть, — из-за этого сессия истекла молча, без причины. Теперь
 # `NativeIosClient.request()` перехватывает его и отдаёт наружу эту
 # ошибку с готовой категорией: login → SESSION, challenge/checkpoint/
-# consent → CHALLENGE, suspended → AUTH.
+# consent → CHALLENGE, suspended → BANNED.
 _REDIRECT_CATEGORY_MARKERS = {
     "login": "login_required",
     "challenge": "checkpoint_required",
@@ -1355,7 +1358,9 @@ def _redirect_error(response):
         return None
     if path == "/accounts/login/":
         return "сессия отклонена: Instagram перенаправил на /accounts/login/"
-    if path in ("/challenge/", "/accounts/suspended/"):
+    if "suspended" in path:
+        return "Аккаунт забанен Instagram (suspended)"
+    if path == "/challenge/":
         return f"чекпоинт Instagram: перенаправление на {path}"
     return None
 
@@ -3046,6 +3051,24 @@ class NativeIosClient:
         # technical-cookie allowlist; _sync prunes sessionid/browser cookies
         # before the next API or rupload request.
         self._sync(response)
+        # Instagram can encode a login challenge in an HTTP 200 JSON body.
+        # Catch it at the native transport boundary so every API consumer
+        # (current_user, warmup, rupload, configure, etc.) sees the same
+        # structured failure instead of treating it as an empty success.
+        try:
+            payload = response.json()
+        except Exception:  # noqa: BLE001
+            payload = None
+        if isinstance(payload, dict):
+            from .engines.base import _has_challenge_response
+            if _has_challenge_response(payload):
+                error = NativeHttpError(
+                    response, f"Instagram challenge response: {str(payload)[:300]}")
+                try:
+                    error._kraken_last_json = payload
+                except Exception:  # noqa: BLE001
+                    pass
+                raise error
         # 202 у configure_to_clips означает, что обработка медиа ещё не
         # завершена. Передаём его как response-bearing exception, чтобы
         # ios_upload.publish_reels мог применить bounded transcode retry;
@@ -3614,14 +3637,25 @@ class NativeIosClient:
             log.error("Native API HTTP %s POST %s · raw Instagram response=%s",
                       status, endpoint, raw_body)
             raise
-        if isinstance(payload, dict) and str(payload.get("status") or "").lower() \
-                in {"fail", "error"}:
-            log.error("Native API HTTP %s POST %s · raw Instagram response=%s",
-                      status, endpoint, raw_body or json.dumps(payload,
-                                                               ensure_ascii=False))
-            raise NativeHttpError(
-                response, f"rupload rejected at {full_endpoint}: "
-                f"{raw_body[:300] or payload}")
+        if isinstance(payload, dict):
+            from .engines.base import _has_challenge_response
+            result_status = str(payload.get("status") or "").lower()
+            if (result_status in {"fail", "error"}
+                    or _has_challenge_response(payload)):
+                log.error("Native API HTTP %s POST %s · raw Instagram response=%s",
+                          status, endpoint, raw_body or json.dumps(
+                              payload, ensure_ascii=False))
+                error = NativeHttpError(
+                    response, f"rupload rejected at {full_endpoint}: "
+                    f"{raw_body[:300] or payload}")
+                # Preserve the decoded payload as well as the response body.
+                # The classifier needs challenge.url even when a test or
+                # transport response has no textual JSON body.
+                try:
+                    error._kraken_last_json = payload
+                except Exception:  # noqa: BLE001
+                    pass
+                raise error
         return payload
 
     def _rupload_post_with_resume(self, url: str, media_bytes: bytes,
@@ -3726,9 +3760,16 @@ class NativeIosClient:
 
     @staticmethod
     def _is_login_required_video_rupload(exc: BaseException) -> bool:
-        """Whether the first native video POST failed with HTTP 403 login_required."""
+        """Whether first video rupload failed with a recoverable login 403."""
         if not isinstance(exc, NativeHttpError):
             return False
+        try:
+            from .engines.base import ErrorKind, classify_exception
+            if classify_exception(exc).kind in (
+                    ErrorKind.BANNED, ErrorKind.CHALLENGE):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
         response = getattr(exc, "response", None)
         try:
             status = int(getattr(response, "status_code", 0) or 0)

@@ -17,7 +17,8 @@ log = logging.getLogger("kraken.engine")
 class ErrorKind(str, Enum):
     """Классификация ошибок — воркер решает по ней, что делать."""
     AUTH = "auth"              # пароль/2FA — нужно вмешательство
-    CHALLENGE = "challenge"    # челлендж — руками в браузере
+    BANNED = "banned"          # постоянная блокировка / accounts/suspended
+    CHALLENGE = "challenge"    # recoverable challenge — подтвердить вход
     THROTTLE = "throttle"      # лимиты — cooldown
     LOGIN_DELAY = "login_delay"  # вход отложен: частые попытки, антибот
     NETWORK = "network"        # сеть/прокси — ретрай
@@ -165,6 +166,191 @@ class BaseEngine(abc.ABC):
         self.close()
 
 
+def _suspended_challenge_url(value: Any) -> str:
+    """Return ``challenge.url`` when it explicitly points at suspension.
+
+    Instagram has used the same ``challenge_required`` message for both a
+    recoverable checkpoint and a permanently suspended account.  The URL in
+    the structured ``challenge`` block is the distinguishing signal.  Accept
+    exception wrappers, response objects, JSON text, and Python-repr dicts so
+    native iOS, legacy API, and upload errors all share one classifier.
+    """
+    seen: set[int] = set()
+
+    def visit(node: Any, depth: int = 0) -> str:
+        if depth > 12 or node is None:
+            return ""
+        if isinstance(node, dict):
+            challenge = next((item for key, item in node.items()
+                              if str(key).lower() == "challenge"), None)
+            if isinstance(challenge, dict):
+                url = next((item for key, item in challenge.items()
+                            if str(key).lower() == "url"), "")
+                url = str(url or "").strip()
+                if "suspended" in url.lower():
+                    return url
+            for child in node.values():
+                found = visit(child, depth + 1)
+                if found:
+                    return found
+            return ""
+        if isinstance(node, (list, tuple)):
+            for child in node:
+                found = visit(child, depth + 1)
+                if found:
+                    return found
+            return ""
+        if isinstance(node, BaseException):
+            identity = id(node)
+            if identity in seen:
+                return ""
+            seen.add(identity)
+            for attr in ("_kraken_last_json", "raw", "data", "response"):
+                try:
+                    child = getattr(node, attr, None)
+                except Exception:  # noqa: BLE001
+                    child = None
+                found = visit(child, depth + 1)
+                if found:
+                    return found
+            for child in getattr(node, "args", ()) or ():
+                found = visit(child, depth + 1)
+                if found:
+                    return found
+            return ""
+        if isinstance(node, str):
+            text = node.strip()
+            if text.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(text)
+                except (TypeError, ValueError):
+                    try:
+                        import ast
+                        parsed = ast.literal_eval(text)
+                    except (SyntaxError, ValueError):
+                        return ""
+                return visit(parsed, depth + 1)
+            return ""
+
+        # NativeHttpError carries a response object rather than its decoded
+        # JSON.  Read only already-buffered response data; this never performs
+        # another request.
+        identity = id(node)
+        if identity in seen:
+            return ""
+        seen.add(identity)
+        try:
+            text = getattr(node, "text", "")
+        except Exception:  # noqa: BLE001
+            text = ""
+        found = visit(text, depth + 1)
+        if found:
+            return found
+        try:
+            json_method = getattr(node, "json", None)
+        except Exception:  # noqa: BLE001
+            json_method = None
+        if callable(json_method):
+            try:
+                return visit(json_method(), depth + 1)
+            except Exception:  # noqa: BLE001
+                pass
+        return ""
+
+    return visit(value)
+
+
+def _has_challenge_response(value: Any) -> bool:
+    """Whether a response explicitly carries a challenge marker/block."""
+    seen: set[int] = set()
+
+    def visit(node: Any, depth: int = 0) -> bool:
+        if depth > 12 or node is None:
+            return False
+        if isinstance(node, dict):
+            for key, child in node.items():
+                key_lower = str(key).strip().lower()
+                if (key_lower == "message"
+                        and str(child or "").strip().lower()
+                        == "challenge_required"):
+                    return True
+                if key_lower == "challenge" and child is not None:
+                    return True
+                if visit(child, depth + 1):
+                    return True
+            return False
+        if isinstance(node, (list, tuple)):
+            return any(visit(child, depth + 1) for child in node)
+        if isinstance(node, BaseException):
+            identity = id(node)
+            if identity in seen:
+                return False
+            seen.add(identity)
+            for attr in ("_kraken_last_json", "raw", "data", "response"):
+                try:
+                    child = getattr(node, attr, None)
+                except Exception:  # noqa: BLE001
+                    child = None
+                if visit(child, depth + 1):
+                    return True
+            return any(visit(child, depth + 1)
+                       for child in (getattr(node, "args", ()) or ()))
+        if isinstance(node, str):
+            text = node.strip()
+            if text.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(text)
+                except (TypeError, ValueError):
+                    try:
+                        import ast
+                        parsed = ast.literal_eval(text)
+                    except (SyntaxError, ValueError):
+                        return False
+                return visit(parsed, depth + 1)
+            return False
+
+        identity = id(node)
+        if identity in seen:
+            return False
+        seen.add(identity)
+        try:
+            text = getattr(node, "text", "")
+        except Exception:  # noqa: BLE001
+            text = ""
+        if visit(text, depth + 1):
+            return True
+        try:
+            json_method = getattr(node, "json", None)
+        except Exception:  # noqa: BLE001
+            json_method = None
+        if callable(json_method):
+            try:
+                return visit(json_method(), depth + 1)
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    return visit(value)
+
+
+def _banned_suspended_error(raw: Any = None) -> EngineError:
+    """Canonical, non-retryable error for Instagram's suspended endpoint."""
+    return EngineError(
+        "Аккаунт забанен Instagram (suspended)", ErrorKind.BANNED,
+        retryable=False, raw=raw,
+        short="Аккаунт забанен Instagram (suspended)")
+
+
+def _checkpoint_error(raw: Any, detail: str = "") -> EngineError:
+    """Canonical recoverable challenge error, distinct from suspension."""
+    detail = str(detail or "").strip()
+    suffix = f": {detail[:200]}" if detail else ""
+    message = f"Чекпоинт (checkpoint_required){suffix}"
+    return EngineError(
+        message, ErrorKind.CHALLENGE, retryable=False, raw=raw,
+        short="Чекпоинт (checkpoint_required): подтверди вход с телефона")
+
+
 def _instagram_real_reason(raw: Any) -> tuple[str, str]:
     """
     Достаёт из ответа Instagram настоящую причину отказа.
@@ -178,6 +364,9 @@ def _instagram_real_reason(raw: Any) -> tuple[str, str]:
 
     Возвращает (короткий статус, подробное объяснение). Пусто — не разобрали.
     """
+    if _suspended_challenge_url(raw):
+        return ("аккаунт забанен Instagram (suspended)",
+                "Аккаунт забанен Instagram (suspended)")
     try:
         blob = json.dumps(raw if raw is not None else {}, ensure_ascii=False)
     except Exception:  # noqa: BLE001
@@ -219,6 +408,8 @@ def _password_login_closed(raw: Any = None) -> EngineError:
     «попробуй ещё раз». Вход по паролю НЕ отключён (проверено: тот же
     ответ приходит и на выдуманный логин, и на верный пароль).
     """
+    if _suspended_challenge_url(raw):
+        return _banned_suspended_error(raw)
     short, full = _instagram_real_reason(raw)
     if full == "подожди":
         # НЕ неверный пароль: Instagram просто просит подождать.
@@ -277,6 +468,18 @@ def _logout_reason_2_error(exc: Exception) -> EngineError:
 def classify_exception(exc: Exception) -> EngineError:
     """Превращает исключение legacy client/сети в EngineError с типом."""
     if isinstance(exc, EngineError):
+        if exc.kind == ErrorKind.BANNED:
+            return exc
+        if _suspended_challenge_url(exc.raw) or \
+                _suspended_challenge_url(str(exc)):
+            return _banned_suspended_error(exc.raw or exc)
+        if _has_challenge_response(exc.raw):
+            return _checkpoint_error(exc.raw, str(exc))
+        if exc.kind == ErrorKind.CHALLENGE:
+            return exc
+        if any(marker in str(exc).lower() for marker in (
+                "challenge_required", "checkpoint_required")):
+            return _checkpoint_error(exc.raw or exc, str(exc))
         if is_logout_reason_2(str(exc)):
             # Keep the already-normalized session error stable when it passes
             # through worker/API classifiers more than once.
@@ -287,8 +490,20 @@ def classify_exception(exc: Exception) -> EngineError:
 
     name = type(exc).__name__
     text = str(exc).lower()
+    # A structured challenge URL is the most specific signal: if it points
+    # at suspension, that wins even when the payload also includes a logout
+    # reason or generic checkpoint markers.
+    if _suspended_challenge_url(exc):
+        return _banned_suspended_error(exc)
+
+    # A structured challenge message/block is more specific than a generic
+    # logout reason. Suspended URLs were handled just above; other challenges
+    # remain recoverable checkpoints.
+    if _has_challenge_response(exc):
+        return _checkpoint_error(exc, str(exc))
+
     # logout_reason is a concrete session rejection, not an account ban or a
-    # generic HTTP 400. Handle it before broader auth/ban markers below.
+    # generic HTTP 400. Handle it before broader text markers below.
     if is_logout_reason_2(text):
         return _logout_reason_2_error(exc)
 
@@ -354,12 +569,12 @@ def classify_exception(exc: Exception) -> EngineError:
             return EngineError(
                 "Сессия не действительна — нужен вход заново.",
                 ErrorKind.SESSION, retryable=True, raw=exc)
+        if isinstance(exc, getattr(ie, "AccountSuspended", type)):
+            return _banned_suspended_error(exc)
         if isinstance(exc, (getattr(ie, "ChallengeRequired", type),
                             getattr(ie, "ChallengeError", type),
-                            getattr(ie, "CaptchaChallengeRequired", type),
-                            getattr(ie, "AccountSuspended", type))):
-            return EngineError(str(exc), ErrorKind.CHALLENGE,
-                               retryable=False, raw=exc)
+                            getattr(ie, "CaptchaChallengeRequired", type))):
+            return _checkpoint_error(exc, str(exc))
         if isinstance(exc, (getattr(ie, "VideoTooLongException", type),
                             getattr(ie, "ClipNotUpload", type),
                             getattr(ie, "VideoConfigureError", type),
@@ -379,26 +594,27 @@ def classify_exception(exc: Exception) -> EngineError:
     # поэтому TLS-слой оборачивает и отдаёт с готовой категорией).
     if name in ("RedirectResponseError", "NativeRedirectError"):
         category = str(getattr(exc, "category", "redirect") or "redirect")
+        category_lower = category.lower()
         location = str(getattr(exc, "location", "") or "")
         status = getattr(exc, "status_code", "?")
         final_url = str(getattr(exc, "final_url", "") or "")
-        if category == "unsupportedbrowser":
+        if category_lower == "unsupportedbrowser":
             message = (f"Instagram вернул HTTP {status}: неподходящий клиент. "
                        "Забракованы браузерные заголовки или TLS-профиль "
                        f"iOS-клиента. Location: {location or '<пустой>'}; "
                        f"final_url: {final_url}")
             kind = ErrorKind.NETWORK
-        elif category == "suspended":
-            message = (f"Instagram вернул HTTP {status}: аккаунт приостановлен "
-                       f"(suspended). Location: {location or '<пустой>'}")
-            kind = ErrorKind.AUTH
+        elif (category_lower == "suspended"
+              or "accounts/suspended" in location.lower()):
+            return _banned_suspended_error(exc)
+        elif category_lower in ("challenge", "checkpoint", "consent"):
+            return _checkpoint_error(
+                exc, f"HTTP {status}: Location {location or '<пустой>'}")
         else:
             message = (f"Instagram вернул HTTP {status}: редирект {category}. "
                        f"Location: {location or '<пустой>'}; "
                        f"final_url: {final_url}")
-            kind = (ErrorKind.SESSION if category == "login"
-                    else ErrorKind.CHALLENGE if category in (
-                        "challenge", "checkpoint", "consent")
+            kind = (ErrorKind.SESSION if category_lower == "login"
                     else ErrorKind.UNKNOWN)
         return EngineError(message, kind, retryable=(kind == ErrorKind.UNKNOWN),
                            raw=exc, short=message)
@@ -425,12 +641,12 @@ def classify_exception(exc: Exception) -> EngineError:
                 f"Аккаунт и сессия целы — до Instagram запрос не дошёл.",
                 ErrorKind.PROXY, retryable=True, raw=exc,
                 short="прокси отказал — нужен другой адрес")
+        if "suspended" in low:
+            return _banned_suspended_error(exc)
         if any(m in low for m in ("challenge_required", "checkpoint_required",
-                                  "consent_required")):
-            return EngineError(
-                f"Instagram требует подтверждение входа (HTTP {status}): "
-                f"{str(exc)[:220]}", ErrorKind.CHALLENGE, retryable=False,
-                raw=exc, short="чекпоинт — нужен вход вручную")
+                                  "consent_required", "чекпоинт")):
+            return _checkpoint_error(
+                exc, f"HTTP {status}: {str(exc)[:180]}")
         if any(m in low for m in ("login_required", "login required",
                                   "/accounts/login/", "user_has_logged_out")):
             return EngineError(
@@ -587,6 +803,9 @@ def classify_exception(exc: Exception) -> EngineError:
             ErrorKind.LOGIN_DELAY, retryable=True, raw=exc,
             short="вход отложен — Instagram просит подождать")
 
+    if "suspended" in text or "accounts/suspended" in text:
+        return _banned_suspended_error(exc)
+
     if "sentry_block" in text:
         return EngineError(
             f"Instagram заблокировал запрос антибот-системой (sentry_block): "
@@ -614,11 +833,7 @@ def classify_exception(exc: Exception) -> EngineError:
         is_challenge = ("challenge" in text or "checkpoint" in text
                         or "consent" in text)
         if is_challenge:
-            return EngineError(
-                f"Instagram требует подтверждение входа (чекпоинт): "
-                f"{str(exc)[:200]}",
-                ErrorKind.CHALLENGE, retryable=False, raw=exc,
-                short="чекпоинт — нужен вход вручную")
+            return _checkpoint_error(exc, str(exc))
         return EngineError(
             f"Аккаунт забанен / разлогинен безвозвратно: {str(exc)[:200]}",
             ErrorKind.AUTH, retryable=False, raw=exc,
@@ -681,8 +896,7 @@ def classify_exception(exc: Exception) -> EngineError:
     )
     if any(marker in text for marker in auth_markers):
         if "challenge" in text or "checkpoint" in text:
-            return EngineError(str(exc), ErrorKind.CHALLENGE,
-                               retryable=False, raw=exc)
+            return _checkpoint_error(exc, str(exc))
         if "feedback_required" in text or "sentry_block" in text:
             return EngineError(str(exc), ErrorKind.THROTTLE,
                                retryable=True, raw=exc)
@@ -725,7 +939,7 @@ def classify_exception(exc: Exception) -> EngineError:
                                "connectionerror", "ssl")):
         return EngineError(str(exc), ErrorKind.NETWORK, retryable=True, raw=exc)
     if "challenge" in text or "checkpoint" in text:
-        return EngineError(str(exc), ErrorKind.CHALLENGE, retryable=False, raw=exc)
+        return _checkpoint_error(exc, str(exc))
     if "login_required" in text or "login required" in text:
         return EngineError(str(exc), ErrorKind.SESSION, retryable=True, raw=exc)
     # 401/403 от Instagram — это отказ авторизации, а не «неизвестная

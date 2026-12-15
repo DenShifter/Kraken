@@ -2301,7 +2301,9 @@ class Store:
             stats = self.conn.execute(
                 "SELECT COUNT(*) AS total,"
                 " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS live,"
-                " SUM(CASE WHEN status IN ('error','challenge') "
+                " SUM(CASE WHEN status IN ('error','challenge','checkpoint',"
+                "                           'ban','banned','suspended',"
+                "                           'login_required')"
                 "          THEN 1 ELSE 0 END) AS bad,"
                 " SUM(CASE WHEN status='new' THEN 1 ELSE 0 END) AS fresh "
                 "FROM accounts WHERE list_id = ?", (r["id"],)).fetchone()
@@ -3115,7 +3117,10 @@ class Store:
                " AND (COALESCE(j.task_id, 0) = 0"
                "      OR t.status IN ('running', 'scheduled'))"
                " AND (j.scheduled_at <= ? OR COALESCE(j.force_now, 0) = 1)"
-               " AND a.enabled = 1 AND a.cooldown_until <= ?")
+               " AND a.enabled = 1 AND a.cooldown_until <= ?"
+               " AND LOWER(COALESCE(a.status,'')) NOT IN"
+               " ('challenge','checkpoint','ban','banned','suspended',"
+               "  'login_required')")
         params: list = [time.time(), time.time()]
         if exclude_accounts:
             marks = ", ".join("?" for _ in exclude_accounts)

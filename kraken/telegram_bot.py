@@ -171,7 +171,9 @@ class TelegramPoller:
             lines = ["*Аккаунты:*"]
             for a in self.store.accounts():
                 icon = {"ok": "🟢", "cooldown": "🟡", "error": "🔴",
-                        "challenge": "🟠", "new": "⚪"}.get(a["status"], "⚪")
+                        "ban": "🔴", "banned": "🔴", "suspended": "🔴",
+                        "challenge": "🟠", "checkpoint": "🟠",
+                        "new": "⚪"}.get(a["status"], "⚪")
                 lines.append(
                     f"{icon} `{a['username']}` — {a['status']}\n"
                     f"   прокси: {a.get('proxy_ip') or '—'} | "

@@ -332,9 +332,8 @@ class CheckerJob:
     def _classify(self, row: Row, exc: Exception) -> None:
         """Раскладывает ошибку по статусам — без ложных банов."""
         from .engines.base import ErrorKind, classify_exception
-        from .engines.base import EngineError
 
-        err = exc if isinstance(exc, EngineError) else classify_exception(exc)
+        err = classify_exception(exc)
         kind = getattr(err, "kind", None)
         text = str(exc).lower()
 
@@ -362,7 +361,13 @@ class CheckerJob:
                           "другом прокси")
             return
 
-        # 3) чекпоинт / двухфакторка
+        # 3) явно приостановленный аккаунт — отдельный статус, не checkpoint
+        if kind == ErrorKind.BANNED:
+            row.status = "banned"
+            row.detail = "Instagram сообщил: аккаунт забанен (suspended)"
+            return
+
+        # 4) чекпоинт / двухфакторка
         if kind == ErrorKind.CHALLENGE:
             row.status = "checkpoint"
             row.detail = "Instagram требует подтверждение входа"
