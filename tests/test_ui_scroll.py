@@ -16,6 +16,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HTML = ROOT / "web" / "index.html"
+sys.path.insert(0, str(ROOT))
+
+from kraken.process import no_console_kwargs
 RESULT = []
 NODE = shutil.which("node")
 
@@ -156,8 +159,9 @@ def run_js() -> dict:
         f.write(HARNESS)
         path = f.name
     try:
-        r = subprocess.run([NODE, path, str(HTML)], capture_output=True,
-                           text=True, timeout=120)
+        r = subprocess.run(
+            [NODE, path, str(HTML)],
+            **no_console_kwargs(capture_output=True, text=True, timeout=120))
         raw = r.stdout
         if "__JSON__" not in raw:
             return {"ok": False, "checks": [{

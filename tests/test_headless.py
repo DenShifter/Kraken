@@ -27,6 +27,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from kraken.process import no_console_kwargs
+
 OK, FAIL = [], []
 
 
@@ -93,8 +95,10 @@ def _run_script(code: str, tmp: Path, marker: str) -> dict:
     env = {**os.environ, "MARKER": marker,
            "KRAKEN_DATA": str(tmp / "data"),
            "PYTHONPATH": str(ROOT)}
-    proc = subprocess.run([sys.executable, str(script)], env=env,
-                          capture_output=True, text=True, timeout=180)
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        **no_console_kwargs(env=env, capture_output=True, text=True,
+                            timeout=180))
     return proc
 
 

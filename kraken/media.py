@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .media_types import IMAGE_EXT
+from .process import no_console_kwargs
 
 log = logging.getLogger("kraken.media")
 
@@ -84,8 +85,9 @@ def have_ffmpeg() -> bool:
         _FF_OK = False
         return False
     try:
-        res = subprocess.run([exe, "-version"], capture_output=True,
-                             timeout=20)
+        res = subprocess.run(
+            [exe, "-version"],
+            **no_console_kwargs(capture_output=True, timeout=20))
         _FF_OK = res.returncode == 0
     except (OSError, subprocess.SubprocessError):
         _FF_OK = False
@@ -167,7 +169,7 @@ def _ffprobe_metadata(path: Path) -> dict | None:
             [exe, "-v", "error", "-show_entries",
              "format=duration:stream=codec_type,codec_name,width,height,"
              "avg_frame_rate,duration,pix_fmt", "-of", "json", str(path)],
-            capture_output=True, text=True, timeout=30)
+            **no_console_kwargs(capture_output=True, text=True, timeout=30))
         if result.returncode != 0:
             log.debug("ffprobe не прочитал %s: %s", path,
                       (result.stderr or "")[:200])
@@ -274,8 +276,9 @@ def probe(path: Path) -> Probe:
             "рядом с программой")
     exe = ffmpeg_path()
     try:
-        out = subprocess.run([exe, "-hide_banner", "-i", str(path)],
-                             capture_output=True, text=True, timeout=120)
+        out = subprocess.run(
+            [exe, "-hide_banner", "-i", str(path)],
+            **no_console_kwargs(capture_output=True, text=True, timeout=120))
     except subprocess.TimeoutExpired:
         raise MediaError("ffmpeg завис на этом файле (120 с) — пропускаю") from None
     except (OSError, subprocess.SubprocessError) as exc:
@@ -383,7 +386,9 @@ def normalize(src: Path, dst: Path, cfg: dict) -> Path:
         str(dst),
     ])
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        res = subprocess.run(
+            cmd, **no_console_kwargs(capture_output=True, text=True,
+                                     timeout=1800))
     except subprocess.TimeoutExpired:
         raise MediaError("уникализация не уложилась в 30 минут — пропускаю ролик") from None
     except (OSError, subprocess.SubprocessError) as exc:
@@ -499,8 +504,7 @@ def thumbnail(video: Path, dst: Path, offset: float = 1.0) -> Path:
         res = subprocess.run(
             [ffmpeg_path() or "ffmpeg", "-y", "-ss", str(offset), "-i", str(video),
              "-vframes", "1", "-q:v", "2", str(dst)],
-            capture_output=True, text=True, timeout=120,
-        )
+            **no_console_kwargs(capture_output=True, text=True, timeout=120))
     except subprocess.TimeoutExpired:
         raise MediaError("кадр не сделался за 120 с") from None
     except (OSError, subprocess.SubprocessError) as exc:
@@ -528,7 +532,8 @@ def _frame_ffmpeg(video: Path, dst: Path, at: float) -> bool:
                  "-i", str(video),
                  "-vframes", "1", "-vf", "scale=1080:-2", "-q:v", "2",
                  str(dst)],
-                capture_output=True, text=True, timeout=120)
+                **no_console_kwargs(capture_output=True, text=True,
+                                    timeout=120))
         except Exception:  # noqa: BLE001
             return False
         if res.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
@@ -580,8 +585,7 @@ def _frame_windows(video: Path, dst: Path, at: float) -> bool:
     try:
         subprocess.run(
             ["powershell", "-NoProfile", "-STA", "-Command", script],
-            capture_output=True, text=True, timeout=180,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            **no_console_kwargs(capture_output=True, text=True, timeout=180))
         return (dst.exists() and dst.stat().st_size > 1000)
     except Exception:  # noqa: BLE001
         return False

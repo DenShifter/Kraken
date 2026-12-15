@@ -50,6 +50,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from .process import no_console_kwargs
+
 log = logging.getLogger("kraken.deepuniq")
 
 
@@ -107,8 +109,9 @@ def ffmpeg_path() -> str:
 def _run(cmd: list[str], timeout: int) -> None:
     log.debug("ffmpeg: %s", " ".join(cmd))
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True,
-                             timeout=timeout)
+        res = subprocess.run(
+            cmd, **no_console_kwargs(capture_output=True, text=True,
+                                     timeout=timeout))
     except subprocess.TimeoutExpired as exc:
         raise DeepUniqError(f"ffmpeg висел дольше {timeout}s") from exc
     if res.returncode != 0:
@@ -136,8 +139,9 @@ def probe_streams(path: Path) -> dict:
     info = {"has_audio": False, "has_video": False,
             "width": 1080, "height": 1920, "duration": 0.0}
     try:
-        res = subprocess.run([ffmpeg_path() or "ffmpeg", "-hide_banner", "-i", str(path)],
-                             capture_output=True, text=True, timeout=60)
+        res = subprocess.run(
+            [ffmpeg_path() or "ffmpeg", "-hide_banner", "-i", str(path)],
+            **no_console_kwargs(capture_output=True, text=True, timeout=60))
     except Exception:  # noqa: BLE001
         return info
     text = (res.stderr or "") + (res.stdout or "")
@@ -655,10 +659,11 @@ def measure_ssim(src: Path, out: Path, at: float = 0.5,
         at_s = max(0.0, dur * at)
         with tempfile.TemporaryDirectory(prefix="kr_ssim_") as td:
             f = Path(td) / "f.png"
-            subprocess.run([ffmpeg_path() or "ffmpeg", "-v", "error",
-                            "-ss", f"{at_s:.2f}", "-i", str(pth),
-                            "-frames:v", "1", "-y", str(f)],
-                           capture_output=True, timeout=120)
+            subprocess.run(
+                [ffmpeg_path() or "ffmpeg", "-v", "error",
+                 "-ss", f"{at_s:.2f}", "-i", str(pth),
+                 "-frames:v", "1", "-y", str(f)],
+                **no_console_kwargs(capture_output=True, timeout=120))
             return Image.open(f).convert("RGB").copy()
 
     try:

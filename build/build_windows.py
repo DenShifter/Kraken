@@ -27,6 +27,9 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from kraken.process import no_console_kwargs  # noqa: E402
+
 BUILD = ROOT / "build"
 DIST = BUILD / "dist"
 APP = DIST / "KRAKEN"
@@ -40,7 +43,8 @@ def fail(message: str) -> None:
 
 def run(cmd: list[str], **kwargs) -> None:
     print("  $ " + " ".join(str(c) for c in cmd))
-    proc = subprocess.run(cmd, cwd=str(ROOT), **kwargs)
+    kwargs.setdefault("cwd", str(ROOT))
+    proc = subprocess.run(cmd, **no_console_kwargs(**kwargs))
     if proc.returncode != 0:
         fail(f"команда вернула {proc.returncode}: {' '.join(map(str, cmd))}")
 

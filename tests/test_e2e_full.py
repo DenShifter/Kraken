@@ -21,9 +21,11 @@ import time
 import traceback
 from pathlib import Path
 
-sys.path.insert(0, "/home/user/kraken")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import logging
 logging.basicConfig(level=logging.CRITICAL)
+
+from kraken.process import no_console_kwargs
 
 from kraken.store import Store
 from kraken.worker import Runner, _phash_file
@@ -78,7 +80,7 @@ def setup():
             ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", src_filt,
              "-t", "6", "-vf", vf, "-c:v", "libx264", "-crf", "23",
              "-pix_fmt", "yuv420p", "-r", "30", str(dst)],
-            check=True, capture_output=True)
+            **no_console_kwargs(check=True, capture_output=True))
         srcs.append(dst)
     # 3 фото и 3 фона
     from PIL import Image

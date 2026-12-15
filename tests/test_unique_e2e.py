@@ -15,9 +15,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, "/home/user/kraken")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import logging
 logging.basicConfig(level=logging.CRITICAL)
+
+from kraken.process import no_console_kwargs
 
 import subprocess
 import numpy as np
@@ -44,7 +46,8 @@ def make_video(path: Path, seed: int, seconds: int = 3):
         "-f", "lavfi", "-i", f"testsrc=size=1080x1920:rate=30:duration={seconds}",
         "-f", "lavfi", "-i", f"sine=frequency={300 + seed * 40}:duration={seconds}",
         "-c:v", "libx264", "-crf", "25", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-shortest", str(path)], check=True)
+        "-c:a", "aac", "-shortest", str(path)],
+        **no_console_kwargs(check=True))
 
 
 def frame_at(video: Path, at: float = 1.0) -> np.ndarray:
@@ -52,13 +55,13 @@ def frame_at(video: Path, at: float = 1.0) -> np.ndarray:
         f = Path(td) / "f.png"
         subprocess.run(["ffmpeg", "-v", "error", "-ss", str(at), "-i",
                         str(video), "-frames:v", "1", "-y", str(f)],
-                       check=True, capture_output=True)
+                       **no_console_kwargs(check=True, capture_output=True))
         return np.array(Image.open(f).convert("RGB"))
 
 
 def _phash_of(p: Path) -> str:
     """Тот же pHash, что в worker._phash_file: 3 кадра, 32x32, autocontrast."""
-    sys.path.insert(0, "/home/user/kraken")
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from kraken.worker import _phash_file
     return _phash_file(p)
 

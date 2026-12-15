@@ -18,9 +18,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, "/home/user/kraken")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import logging
 logging.basicConfig(level=logging.CRITICAL)
+
+from kraken.process import no_console_kwargs
 
 import subprocess
 
@@ -96,7 +98,7 @@ def main():
          "smptebars=size=1080x1920:rate=30:duration=6", "-vf",
          "drawbox=x=0:y=0:w=200:h=200:color=white@1:t=fill", "-c:v",
          "libx264", "-crf", "23", "-pix_fmt", "yuv420p", str(other)],
-        check=True, capture_output=True)
+        **no_console_kwargs(check=True, capture_output=True))
     d_other = min(ham(_phash_file(other), S[p.name]) for p in srcs)
     print(f"   качественно ДРУГОЙ сюжет ↔ clip1: {d_other} бит")
 
@@ -150,7 +152,7 @@ def main():
     rec = WORK / "reencoded.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(p0),
                     "-c:v", "libx264", "-crf", "23", "-an", str(rec)],
-                   check=True, capture_output=True)
+                   **no_console_kwargs(check=True, capture_output=True))
     d_rec = ham(_phash_file(rec), S[p0.name])
     print(f"   {p0.name} vs перекодированная копия (тот же кадр): "
           f"{d_rec} бит, SHA разный")

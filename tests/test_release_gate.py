@@ -24,6 +24,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from kraken.process import no_console_kwargs
+
 OK, FAIL = [], []
 
 
@@ -156,7 +158,7 @@ try:
     proc = subprocess.run(
         [sys.executable, "-m", "pyflakes"] +
         [str(p) for p in (ROOT / "kraken").rglob("*.py")],
-        capture_output=True, text=True, timeout=180)
+        **no_console_kwargs(capture_output=True, text=True, timeout=180))
     lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
     critical = [ln for ln in lines if "undefined name" in ln]
     chk("pyflakes: 0 неопределённых имён", not critical,
@@ -171,8 +173,9 @@ js = "\n;\n".join(scripts)
 tmp_js = Path(tempfile.gettempdir()) / "kraken_gate.js"
 tmp_js.write_text(js, encoding="utf-8")
 try:
-    proc = subprocess.run(["node", "--check", str(tmp_js)],
-                          capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(
+        ["node", "--check", str(tmp_js)],
+        **no_console_kwargs(capture_output=True, text=True, timeout=120))
     chk("JS: синтаксис OK (node --check)", proc.returncode == 0,
         proc.stderr[:80] if proc.returncode else f"{len(js)} символов")
 except FileNotFoundError:
@@ -432,15 +435,17 @@ print(f"  наборов к запуску: {len(tests)}")
 passed, failed = 0, []
 for t in tests:
     try:
-        proc = subprocess.run([sys.executable, str(t)], cwd=str(ROOT),
-                              capture_output=True, text=True, timeout=900,
-                              env={**os.environ,
-                                   "PATH": os.pathsep.join(p for p in (
-                                       str(Path(sys.executable).resolve().parent),
-                                       "/home/user/bin",
-                                       os.environ.get("PATH", "")) if p),
-                                   "PYTHONPATH": os.pathsep.join(p for p in (
-                                       str(ROOT), os.environ.get("PYTHONPATH", "")) if p)})
+        proc = subprocess.run(
+            [sys.executable, str(t)],
+            **no_console_kwargs(
+                cwd=str(ROOT), capture_output=True, text=True, timeout=900,
+                env={**os.environ,
+                     "PATH": os.pathsep.join(p for p in (
+                         str(Path(sys.executable).resolve().parent),
+                         "/home/user/bin",
+                         os.environ.get("PATH", "")) if p),
+                     "PYTHONPATH": os.pathsep.join(p for p in (
+                         str(ROOT), os.environ.get("PYTHONPATH", "")) if p)}))
         if proc.returncode == 0:
             passed += 1
             print(f"  ✓ {t.stem}")
