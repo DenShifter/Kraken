@@ -15,7 +15,7 @@ iPhone не отправляет Android-ключи. Плюс legacy client ст
     иначе APP_ID_IOS); 567067343352427 — это Android и больше не
     подставляется к iPhone-User-Agent;
   • проверяет, что `_uuid` / `device_id` в теле — РОДНЫЕ из Base64;
-  • держит паузу транскодинга 3–6 с между концом выгрузки в
+  • держит паузу транскодинга 4–6 с между концом выгрузки в
     `rupload_igvideo` и `media/configure_to_clips/`.
 
 Как встраивается. `install(cl, ...)` правит экземпляр клиента, а не
@@ -49,9 +49,12 @@ ANDROID_FIELDS = ("android_version", "android_release", "dpi", "resolution",
 _ANDROID_FIELD_NAMES = frozenset(field.lower() for field in ANDROID_FIELDS)
 
 # Сколько ждём транскодинг перед первым configure.
-# Нативное приложение приходит сюда через 3–6 секунд после окончания
-# выгрузки: видео нужно время на сборку манифеста.
-TRANSCODE_WAIT = (3.0, 6.0)
+# Между окончанием rupload последнего медиа (видео/обложка) и configure.
+TRANSCODE_WAIT = (4.0, 6.0)
+
+# Фиксированные интервалы bounded retry для configure. Медиа при этом
+# повторно не загружаются, а upload_id остаётся исходным.
+CONFIGURE_RETRY_DELAYS = (6.0, 10.0, 15.0)
 
 
 def _app_version_from_user_agent(value: object) -> str:
@@ -1396,13 +1399,16 @@ def upload_video_native(cl, upload_id: str, video_bytes: bytes,
 
 def publish_reel(cl, upload_id: str, caption: str, video_meta: dict,
                  session_uuids: dict | None = None, show_in_grid=None,
-                 tz_name: str = "") -> dict:
+                 tz_name: str = "", *, num_step_manual_retry: int = 0,
+                 force_igt2: bool = False) -> dict:
     """Шаг 3 — публикация: `POST /api/v1/media/configure_to_clips/?video=1`."""
     u = session_uuids
     if u is None:
         u = dict(getattr(cl, "uuids", {}) or {})
-    return cl.configure_clips(upload_id, caption, video_meta, u,
-                              show_in_grid=show_in_grid, tz_name=tz_name)
+    return cl.configure_clips(
+        upload_id, caption, video_meta, u,
+        show_in_grid=show_in_grid, tz_name=tz_name,
+        num_step_manual_retry=num_step_manual_retry, force_igt2=force_igt2)
 
 
 def make_upload_id() -> str:
@@ -1451,13 +1457,23 @@ _TRANSCODE_MARKERS = (
 )
 
 
+def _exception_response(exc: Exception):
+    """Return (HTTP status, full response body) when an exception has one."""
+    response = getattr(exc, "response", None)
+    try:
+        status = int(getattr(response, "status_code", 0) or 0)
+    except (TypeError, ValueError):
+        status = 0
+    body = str(getattr(response, "text", "") or "")
+    return status, body
+
+
 def _is_transcode_pending(exc: Exception) -> bool:
     text = f"{type(exc).__name__}: {exc}".lower()
     if any(marker in text for marker in _TRANSCODE_MARKERS):
         return True
-    response = getattr(exc, "response", None)
-    status = int(getattr(response, "status_code", 0) or 0)
-    body = str(getattr(response, "text", "") or "").lower()
+    status, body = _exception_response(exc)
+    body = body.lower()
     if status == 202:
         return True
     if status == 400 and any(marker in body for marker in _TRANSCODE_MARKERS):
@@ -1465,12 +1481,26 @@ def _is_transcode_pending(exc: Exception) -> bool:
     return False
 
 
+def _is_configure_publish_500(exc: Exception) -> bool:
+    status, body = _exception_response(exc)
+    if status != 500:
+        return False
+    marker = "something went wrong during media publish"
+    return marker in (body + " " + str(exc)).lower()
+
+
+def _is_configure_retryable(exc: Exception) -> bool:
+    """Retry only transcode-pending responses and the known publish HTTP 500."""
+    return (_is_transcode_pending(exc)
+            or _is_configure_publish_500(exc))
+
+
 def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
                   cover_bytes: bytes = b"", cover_enabled: bool | None = None,
                   upload_id: str = "", waterfall_id: str = "",
                   session_uuids: dict | None = None,
                   transcode_wait=TRANSCODE_WAIT,
-                  configure_attempts: int = 5,
+                  configure_attempts: int = len(CONFIGURE_RETRY_DELAYS) + 1,
                   show_in_grid=None, tz_name: str = "") -> dict:
     """
     Полный нативный конвейер Reels.
@@ -1483,7 +1513,8 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
       4. обложка и configure продолжают ту же цепочку в выбранном NativeIosClient
          режиме; cover rupload отправляется только если cover toggle on;
       5. GET возможен только как resume fallback после сетевого обрыва;
-      6. пауза транскодинга 3–6 с, затем configure с ограниченными ретраями.
+      6. пауза транскодинга 4–6 с, затем configure и до трёх ретраев
+         с интервалами 6, 10 и 15 с; загрузки видео/обложки не повторяются.
 
     JSON-ручка `/upload_settings/` не вызывается; новая загрузка не делает
     preflight GET и сразу отправляет бинарные данные. Если `cover_enabled`
@@ -1514,21 +1545,45 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
     if high > 0:
         time.sleep(random.uniform(low, high))
 
-    attempts = max(1, int(configure_attempts or 5))
+    try:
+        requested_attempts = int(configure_attempts or
+                                 (len(CONFIGURE_RETRY_DELAYS) + 1))
+    except (TypeError, ValueError):
+        requested_attempts = len(CONFIGURE_RETRY_DELAYS) + 1
+    # configure_attempts includes the initial call. Never exceed the protocol's
+    # three retries, even if an older caller still passes the previous default.
+    attempts = min(len(CONFIGURE_RETRY_DELAYS) + 1,
+                   max(1, requested_attempts))
     last: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
-            return publish_reel(cl, uid, caption, meta, session_uuids,
-                                show_in_grid=show_in_grid, tz_name=tz_name)
+            return publish_reel(
+                cl, uid, caption, meta, session_uuids,
+                show_in_grid=show_in_grid, tz_name=tz_name,
+                num_step_manual_retry=attempt - 1)
         except Exception as exc:  # noqa: BLE001
             last = exc
-            if not _is_transcode_pending(exc) or attempt >= attempts:
-                raise
-            delay = random.uniform(4.0, 8.0)
-            log.info("транскодинг не завершён — жду %.1fс (попытка %d/%d)",
-                     delay, attempt, attempts)
+            if not _is_configure_retryable(exc) or attempt >= attempts:
+                break
+            delay = CONFIGURE_RETRY_DELAYS[attempt - 1]
+            log.info("configure_to_clips ожидает обработки/повторной публикации "
+                     "— жду %.1fс (retry %d/%d, upload_id=%s)",
+                     delay, attempt, attempts - 1, uid)
             time.sleep(delay)
+
     if last is not None:
+        # Cookie-only uploads have already completed both rupload stages. If
+        # configure still returns the known publish HTTP 500, make exactly one
+        # cookie-free IGT:2 control POST with the same upload_id and no reupload.
+        if (getattr(cl, "_ios_cookie_upload_mode", False)
+                and _is_configure_publish_500(last)):
+            log.warning("cookie-mode configure still returned HTTP 500; "
+                        "trying one IGT:2 cookie-free configure (upload_id=%s)",
+                        uid)
+            return publish_reel(
+                cl, uid, caption, meta, session_uuids,
+                show_in_grid=show_in_grid, tz_name=tz_name,
+                num_step_manual_retry=attempts, force_igt2=True)
         raise last
     raise RuntimeError("configure_to_clips не выполнен")
 
@@ -1545,8 +1600,8 @@ def upload_reel(cl, *, upload_id: str, video_bytes: bytes,
     Полная нативная цепочка Reels (ролик → обложка → публикация).
 
     Возвращает тело ответа `configure_to_clips` (в нём `media_id`/`code`
-    опубликованного ролика). Между выгрузкой видео и публикацией — пауза
-    транскодинга, затем до 5 попыток configure с паузой 4–8 с.
+    опубликованного ролика). Между выгрузками видео/обложки и configure —
+    пауза 4–6 с; на обработку даётся до трёх повторов с интервалами 6/10/15 с.
     """
     return publish_reels(cl, video_bytes=video_bytes, caption=caption,
                          video_meta=video_meta, cover_bytes=cover_bytes,

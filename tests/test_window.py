@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -95,6 +96,31 @@ def main() -> int:
         "webview_profile" in wsrc)
     chk("title окна — KRAKEN", 'WINDOW_TITLE = "KRAKEN"' in wsrc)
     chk("иконка окна — icon.ico", "icon.ico" in wsrc)
+    chk("WebView2 включает нативное контекстное меню",
+        "AreDefaultContextMenusEnabled = True" in wsrc)
+    html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    chk("выделение разрешено в полях и contenteditable",
+        all(token in html for token in (
+            "input,textarea", '[contenteditable="true"]',
+            "user-select:text")))
+    chk("страница не перехватывает contextmenu",
+        not re.search(r"oncontextmenu\s*=|addEventListener\(\s*['\"]contextmenu",
+                      html, re.I))
+
+    class _ContextSettings:
+        AreDefaultContextMenusEnabled = False
+
+    class _ContextController:
+        Settings = _ContextSettings()
+
+    class _ContextWindow:
+        web_view_controller = _ContextController()
+
+    context_window = _ContextWindow()
+    with patch.object(kwin.sys, "platform", "win32"):
+        kwin._enable_webview2_context_menu(context_window)
+    chk("контекстное меню WebView2 реально включается",
+        context_window.web_view_controller.Settings.AreDefaultContextMenusEnabled)
 
     # ---------- 3. закрытие окна гасит сервер ----------
     print("\n3. Закрытие окна останавливает сервер")

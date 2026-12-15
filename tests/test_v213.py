@@ -428,8 +428,12 @@ print("6. GUI: выделение текста, кнопки логов, тум�
 print("=" * 70)
 
 html = src("web/index.html")
+selection_rule = html.split("user-select:text", 1)[0].rsplit("}", 1)[-1]
 chk("user-select: text для логов и таблиц",
-    "user-select:text" in html and ".logterm" in html.split("user-select:text")[0][-200:])
+    "user-select:text" in html and ".logterm" in selection_rule
+    and "table" in selection_rule)
+chk("выделение разрешено в textarea/contenteditable",
+    "textarea" in selection_rule and '[contenteditable="true"]' in selection_rule)
 chk("кнопка «Скопировать лог» в карточке задания", "tkCopyLog(" in html)
 chk("кнопка «Скопировать лог» на вкладке «Логи»", "copyStepsLog(" in html)
 chk("кнопка «Открыть папку логов»", "openLogsFolder(" in html)

@@ -955,10 +955,14 @@ def _check_reels_cover_and_202_retry(account: dict) -> None:
     configure = client.configure_clips
 
     def track_configure(upload_id, caption, video_meta, session_uuids=None,
-                        show_in_grid=None, tz_name=""):
+                        show_in_grid=None, tz_name="", *,
+                        num_step_manual_retry=0, force_igt2=False):
         configure_ids.append(str(upload_id))
-        return configure(upload_id, caption, video_meta, session_uuids,
-                         show_in_grid=show_in_grid, tz_name=tz_name)
+        return configure(
+            upload_id, caption, video_meta, session_uuids,
+            show_in_grid=show_in_grid, tz_name=tz_name,
+            num_step_manual_retry=num_step_manual_retry,
+            force_igt2=force_igt2)
 
     client.configure_clips = track_configure
     responses = ResponseSequence([
