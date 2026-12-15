@@ -1490,7 +1490,15 @@ def _is_configure_publish_500(exc: Exception) -> bool:
 
 
 def _is_configure_retryable(exc: Exception) -> bool:
-    """Retry only transcode-pending responses and the known publish HTTP 500."""
+    """Retry transcode/publish-pending, never terminal account responses."""
+    try:
+        from .engines.base import ErrorKind, classify_exception
+        if classify_exception(exc).kind in (
+                ErrorKind.BANNED, ErrorKind.CHALLENGE,
+                ErrorKind.SESSION, ErrorKind.AUTH):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
     return (_is_transcode_pending(exc)
             or _is_configure_publish_500(exc))
 
@@ -1557,10 +1565,32 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
     last: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
-            return publish_reel(
+            result = publish_reel(
                 cl, uid, caption, meta, session_uuids,
                 show_in_grid=show_in_grid, tz_name=tz_name,
                 num_step_manual_retry=attempt - 1)
+            if isinstance(result, dict):
+                from .engines.base import _has_challenge_response
+                result_status = str(result.get("status") or "").lower()
+                has_challenge = _has_challenge_response(result)
+            else:
+                result_status = ""
+                has_challenge = False
+            if (isinstance(result, dict)
+                    and (result_status in {"fail", "error"} or has_challenge)):
+                # The configure endpoint can return an application-level
+                # challenge with HTTP 200. Classify its complete JSON here so
+                # challenge.url=/accounts/suspended/ is never mistaken for a
+                # media error or an ordinary recoverable checkpoint.
+                from .engines.base import ErrorKind, classify_exception
+                raw_response = json.dumps(result, ensure_ascii=False)
+                classified = classify_exception(RuntimeError(raw_response))
+                if classified.kind in (
+                        ErrorKind.BANNED, ErrorKind.CHALLENGE,
+                        ErrorKind.SESSION, ErrorKind.AUTH,
+                        ErrorKind.THROTTLE, ErrorKind.LOGIN_DELAY):
+                    raise classified
+            return result
         except Exception as exc:  # noqa: BLE001
             last = exc
             if not _is_configure_retryable(exc) or attempt >= attempts:

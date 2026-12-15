@@ -25,7 +25,8 @@ from .. import tls
 from ..paths import TMP_DIR
 from .base import (
     AccountInfo, BaseEngine, EngineError, ErrorKind, HealthStatus, UploadResult,
-    classify_exception, is_logout_reason_2,
+    _has_challenge_response, _suspended_challenge_url, classify_exception,
+    is_logout_reason_2,
 )
 
 log = logging.getLogger("kraken.api")
@@ -387,17 +388,19 @@ def is_ios_emulation(ios_version: str, platform: str = "ios") -> bool:
     return v in IOS_DEVICES or v in ("auto", "session")
 
 
-# Признаки чекпоинта в тексте ответа Instagram. Это НЕ истёкшая сессия:
-# аккаунт жив, Instagram просто просит подтвердить вход с телефона.
+# Признаки recoverable-чекпоинта в тексте ответа Instagram. Suspended
+# намеренно не входит: тот же challenge_required с URL accounts/suspended
+# означает постоянную блокировку, а не просьбу подтвердить вход.
 CHECKPOINT_MARKERS = (
     "checkpoint_required", "checkpoint", "challenge_required",
-    "challenge", "suspended", "we need to verify",
-    "подтвердить вход",
+    "challenge", "we need to verify", "подтвердить вход",
 )
 
 
 def _is_checkpoint(text: str) -> bool:
-    """Похож ли ответ на чекпоинт (требование подтвердить вход)?"""
+    """Похож ли ответ на recoverable challenge, но не на suspended."""
+    if _suspended_challenge_url(text):
+        return False
     low = (text or "").lower()
     return any(m in low for m in CHECKPOINT_MARKERS)
 
@@ -1218,8 +1221,8 @@ class ApiEngine(BaseEngine):
             # возвращался False, вызывающий код видел «куки не подошли» и
             # помечал живые куки невалидными. Пробрасываем, чтобы наверху
             # сработала ветка ErrorKind.PARSE: аккаунт жив, задание повторяем.
-            if err.kind in (ErrorKind.CHALLENGE, ErrorKind.THROTTLE,
-                            ErrorKind.PARSE):
+            if err.kind in (ErrorKind.BANNED, ErrorKind.CHALLENGE,
+                            ErrorKind.THROTTLE, ErrorKind.PARSE):
                 raise err
             return False
 
@@ -1251,8 +1254,13 @@ class ApiEngine(BaseEngine):
                     if res.get(key):
                         detail = str(res[key]).strip()
                         break
-            if detail:
-                classified = classify_exception(RuntimeError(detail))
+            if isinstance(res, dict):
+                # Keep the full response: message=challenge_required alone is
+                # not enough to tell a recoverable checkpoint from
+                # challenge.url=/accounts/suspended/. A challenge block can
+                # also arrive without a separate message field.
+                raw_response = json.dumps(res, ensure_ascii=False, default=str)
+                classified = classify_exception(RuntimeError(raw_response))
                 if classified.kind != ErrorKind.UNKNOWN:
                     raise classified
             message = "Native API не вернул пользователя с pk/username"
@@ -1318,6 +1326,10 @@ class ApiEngine(BaseEngine):
         try:
             self._warm_session(self.settings)
         except Exception as exc:  # noqa: BLE001
+            classified = classify_exception(exc)
+            if classified.kind in (ErrorKind.BANNED, ErrorKind.CHALLENGE,
+                                   ErrorKind.SESSION):
+                raise classified
             log.debug("[%s] прогрев не удался: %s", self.account_name, exc)
             self.step(f"прогрев: не удался — {str(exc)[:160]}", "warmup", "warn")
         return True
@@ -1511,12 +1523,22 @@ class ApiEngine(BaseEngine):
                     payload = self._ios_native_get(endpoint, params=params,
                                                    label=label)
             except Exception as exc:  # noqa: BLE001
+                classified = classify_exception(exc)
+                if classified.kind in (ErrorKind.BANNED, ErrorKind.CHALLENGE,
+                                       ErrorKind.SESSION):
+                    raise classified
                 self.step(f"прогрев: {label} не ответил — {exc}",
                           "warmup", "warn")
                 continue
             if not isinstance(payload, dict):
                 payload = {}
-            if str(payload.get("status", "")).lower() == "fail":
+            result_status = str(payload.get("status", "")).lower()
+            if (result_status in {"fail", "error"}
+                    or _has_challenge_response(payload)):
+                raw_response = json.dumps(payload, ensure_ascii=False)
+                classified = classify_exception(RuntimeError(raw_response))
+                if classified.kind != ErrorKind.UNKNOWN:
+                    raise classified
                 msg = str(payload.get("message") or payload.get("error") or
                           payload.get("status") or "")
                 self.step(f"прогрев: {label} отказал — {msg[:120]}",
@@ -1545,6 +1567,11 @@ class ApiEngine(BaseEngine):
                         self.cl.media_like(pk)
                         liked += 1
                     except Exception as exc:  # noqa: BLE001
+                        classified = classify_exception(exc)
+                        if classified.kind in (ErrorKind.BANNED,
+                                               ErrorKind.CHALLENGE,
+                                               ErrorKind.SESSION):
+                            raise classified
                         self.step(f"прогрев: лайк {pk} не прошёл — "
                                   f"{str(exc)[:100]}", "warmup", "warn")
         if not watched:
@@ -1831,10 +1858,22 @@ class ApiEngine(BaseEngine):
                         "configure_to_clips вернул некорректный ответ",
                         ErrorKind.PARSE, retryable=True, raw=result_body)
                 result_status = str(result_body.get("status") or "").lower()
-                if result_status in {"fail", "error"}:
+                has_challenge = _has_challenge_response(result_body)
+                if result_status in {"fail", "error"} or has_challenge:
                     raw_response = json.dumps(result_body, ensure_ascii=False)
                     log.error("configure_to_clips returned status=%s raw Instagram response=%s",
                               result_status, raw_response)
+                    classified = classify_exception(RuntimeError(raw_response))
+                    if classified.kind in (
+                            ErrorKind.BANNED, ErrorKind.CHALLENGE,
+                            ErrorKind.SESSION, ErrorKind.AUTH,
+                            ErrorKind.THROTTLE, ErrorKind.LOGIN_DELAY):
+                        raise classified
+                    if result_status not in {"fail", "error"}:
+                        raise EngineError(
+                            f"configure_to_clips вернул challenge: "
+                            f"{raw_response[:500]}",
+                            ErrorKind.UNKNOWN, retryable=False, raw=result_body)
                     raise EngineError(
                         f"configure_to_clips отказал: {raw_response[:500]}",
                         ErrorKind.MEDIA, retryable=False, raw=result_body)

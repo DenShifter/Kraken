@@ -41,6 +41,13 @@ def interruptible_wait(seconds: float, should_stop) -> bool:
 # Набор намеренно безобидный: без флагов, без символов рекламы.
 EMOJI_POOL = ("✨", "🔥", "🌿", "⚡", "💫", "🎯", "📌", "🌙", "🩶", "🎬")
 
+# These account states require an operator or Instagram-side recovery; jobs
+# must not be auto-created or retried until the account is explicitly fixed.
+NON_RUNNABLE_ACCOUNT_STATUSES = frozenset({
+    "challenge", "checkpoint", "ban", "banned", "suspended",
+    "login_required",
+})
+
 
 # Часовые пояса. На Windows у Python нет системной базы tzdata, поэтому
 # ZoneInfo("Europe/Kyiv") падает с ZoneInfoNotFoundError, если пакет tzdata
@@ -450,6 +457,14 @@ class Runner:
                  job: dict | None = None) -> tuple[bool, str]:
         if not account["enabled"]:
             return False, "выключен"
+        status = str(account.get("status") or "").strip().lower()
+        if status in NON_RUNNABLE_ACCOUNT_STATUSES:
+            reason = ("аккаунт забанен" if status in
+                      {"ban", "banned", "suspended"}
+                      else "требуется подтвердить вход" if status in
+                      {"challenge", "checkpoint"}
+                      else "нужна новая сессия")
+            return False, reason
         # «Отработан» — аккаунт выполнил план по пресету. Повторно не берём:
         # случайный второй прогон по тому же аккаунту — прямой риск бана.
         if account.get("exhausted"):
@@ -711,7 +726,9 @@ class Runner:
         pr = self.store.preset(pid) if pid else None
 
         accounts = [a for a in self.store.accounts(only_enabled=True)
-                    if not account_ids or a["id"] in account_ids]
+                    if (not account_ids or a["id"] in account_ids)
+                    and str(a.get("status") or "").strip().lower()
+                    not in NON_RUNNABLE_ACCOUNT_STATUSES]
         pool = [c for c in self.store.creatives() if c["enabled"]]
         if creative_ids:
             pool = [c for c in pool if c["id"] in creative_ids]
@@ -1025,7 +1042,9 @@ class Runner:
         pid = int(preset_id or (cfg or {}).get("preset_id") or 0)
         preset = self.store.preset(pid) if pid else None
         tid = int(task_id or 0)
-        accounts = self.store.accounts(only_enabled=True)
+        accounts = [a for a in self.store.accounts(only_enabled=True)
+                    if str(a.get("status") or "").strip().lower()
+                    not in NON_RUNNABLE_ACCOUNT_STATUSES]
         creatives = [c for c in self.store.creatives() if c["enabled"]]
         if not accounts or not creatives:
             return {"created": 0, "reason": "нет аккаунтов или креативов"}
@@ -2027,13 +2046,12 @@ class Runner:
                         posted += 1
                 except Exception as exc:  # noqa: BLE001
                     failed += 1
-                    self._handle_error(current_item, acc, exc, kind)
-                    if getattr(exc, "kind", None) in (ErrorKind.AUTH,
-                                                      ErrorKind.CHALLENGE,
-                                                      ErrorKind.SESSION):
-                        stopped = str(getattr(getattr(exc, "kind", None),
-                                              "value", "") or "")
-                        stop_reason = str(exc)[:300]
+                    classified = classify_exception(exc)
+                    self._handle_error(current_item, acc, classified, kind)
+                    if classified.kind in (ErrorKind.AUTH, ErrorKind.BANNED,
+                                           ErrorKind.CHALLENGE, ErrorKind.SESSION):
+                        stopped = classified.kind.value
+                        stop_reason = str(classified)[:300]
                     else:
                         # A failed publication is the retry cursor. Keep the
                         # completed_count and resume this same creative after
@@ -2093,16 +2111,24 @@ class Runner:
             if stopped:
                 # П.4: аккаунт забанен/чекпоинт/сессия истекла — НЕ ставим
                 # «Отработан» и гасим остаток пачки.
-                kind_word = {"auth": "Бан", "challenge": "Чекпоинт",
+                stop_kind = str(stopped).lower()
+                kind_word = {"auth": "Бан", "banned": "Аккаунт забанен (suspended)",
+                             "challenge": "Чекпоинт",
                              "session": "Сессия истекла"}.get(
-                                 str(stopped).lower(), "Чекпоинт")
-                self.store.step(
-                    aid, f"⛔ цикл прерван на {idx}/{total}: {kind_word} — "
-                         f"остальные ролики не заливаются", stage="error",
-                    level="error")
-                status_word = {"auth": "ban", "challenge": "challenge",
+                                 stop_kind, "Чекпоинт")
+                if stop_kind == "banned":
+                    stop_message = (
+                        f"⛔ цикл прерван на {idx}/{total}: "
+                        "Аккаунт забанен (suspended) — остальные ролики не заливаются")
+                else:
+                    stop_message = (
+                        f"⛔ цикл прерван на {idx}/{total}: {kind_word} — "
+                        "остальные ролики не заливаются")
+                self.store.step(aid, stop_message, stage="error", level="error")
+                status_word = {"auth": "ban", "banned": "banned",
+                               "challenge": "challenge",
                                "session": "login_required"}.get(
-                                   str(stopped).lower(), "challenge")
+                                   stop_kind, "challenge")
                 self.store.set_status(aid, status_word, stop_reason)
                 self._task_mark("session" if status_word == "login_required"
                                 else "ban", acc, stop_reason)
@@ -3645,6 +3671,19 @@ class Runner:
             self._switch_proxy(acc, "HTTP 407", job=job)
             return
 
+        if ekind == ErrorKind.BANNED:
+            self.store.set_status(acc["id"], "banned", text[:300])
+            self.store.step(
+                acc["id"], "⛔ Аккаунт забанен (suspended) — вход прекращён",
+                stage="ban", level="error",
+                job_id=(job or {}).get("id"))
+            self._task_mark("ban", acc, text)
+            if self.notifier:
+                self.notifier.send(
+                    f"🔴 *{acc['username']}* аккаунт забанен (suspended):\n"
+                    f"{text[:200]}")
+            return
+
         # ── СЕССИЯ ИСТЕКЛА (login_required) ──
         # Вход по паролю у iOS-аккаунта невозможен, поэтому «перелогин»
         # здесь не помогает: нужна новая сессия. Статус — понятный, задания
@@ -3956,7 +3995,8 @@ class Runner:
     # set_biography превращался в «описание не изменено» (warn), и воркер
     # шёл дальше — залив обложки и ролика на аккаунте с мёртвой сессией.
     # Эти типы обязаны прерывать задачу: их гасит _handle_error.
-    _FATAL_KINDS = (ErrorKind.SESSION, ErrorKind.AUTH, ErrorKind.CHALLENGE)
+    _FATAL_KINDS = (ErrorKind.SESSION, ErrorKind.AUTH, ErrorKind.CHALLENGE,
+                    ErrorKind.BANNED)
 
     def _reraise_fatal(self, exc: Exception) -> None:
         """Пробрасывает исключение, если это мёртвая сессия/бан/чекпоинт."""
@@ -4037,13 +4077,13 @@ class Runner:
                     f"Залив остановлен. Нужна новая iOS-сессия.")
             return
 
-        if ekind in (ErrorKind.AUTH, ErrorKind.CHALLENGE):
+        if ekind in (ErrorKind.AUTH, ErrorKind.CHALLENGE, ErrorKind.BANNED):
             # Бан/чекпоинт: пачку дальше не везём. Остаток снимаем ДО
             # статуса «Бан»/«Чекпоинт» и любых пауз — иначе отменённые
             # задания выглядят как «очередь стоит — отложенный старт».
             self._batch_aborted = True
             self._cancel_batch(
-                acc, f"{'чекпоинт' if ekind == ErrorKind.CHALLENGE else 'бан'}"
+                acc, f"{'чекпоинт' if ekind == ErrorKind.CHALLENGE else 'бан (suspended)' if ekind == ErrorKind.BANNED else 'бан'}"
                      f": {text[:200]}",
                 skip_ids=[job.get("id")])
             self.store.finish_job(job["id"], "failed", error=text, engine=kind)
@@ -4061,9 +4101,10 @@ class Runner:
             #             (выключение — отдельное решение оператора;
             #             главное — он больше не «Отработан» и не в очереди).
             is_challenge = (ekind == ErrorKind.CHALLENGE
-                            or "challenge" in text.lower()
-                            or "checkpoint" in text.lower()
-                            or "чекпоинт" in text.lower())
+                            or (ekind != ErrorKind.BANNED
+                                and ("challenge" in text.lower()
+                                     or "checkpoint" in text.lower()
+                                     or "чекпоинт" in text.lower())))
             if is_challenge:
                 self.store.set_status(acc["id"], "challenge", text[:300])
                 self.store.log(
@@ -4071,11 +4112,13 @@ class Runner:
                     "чекпоинт: аккаунт не выключен — войди вручную, "
                     "после входа он продолжит работу")
             else:
-                self.store.set_status(acc["id"], "ban", text[:300])
+                terminal_status = ("banned" if ekind == ErrorKind.BANNED
+                                   else "ban")
+                self.store.set_status(acc["id"], terminal_status, text[:300])
                 self.store.log(
                     acc["id"], "error",
                     "аккаунт забанен/разлогинен: залив остановлен, "
-                    "статус «Бан»")
+                    f"статус «{terminal_status}»")
                 # снимаем бейдж «Отработан», если он был выставлен
                 try:
                     self.store.mark_exhausted(acc["id"], False)

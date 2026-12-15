@@ -1207,8 +1207,9 @@ def _config_readiness(cfg: dict) -> dict:
     live = []
     for account in accounts:
         if (not account.get("enabled") or
-                account.get("status") in ("error", "challenge", "checkpoint",
-                                           "login_required")):
+                str(account.get("status") or "").strip().lower() in (
+                    "error", "challenge", "checkpoint", "ban", "banned",
+                    "suspended", "login_required")):
             continue
         platform = str(account.get("platform") or "ios").lower()
         if platform == "ios" and not iossess.extract_token(
@@ -1821,8 +1822,8 @@ def account_list_accounts(lid: int, status: str = ""):
         rows = [a for a in rows if a.get("status") == "ok"]
     elif status == "errors":
         rows = [a for a in rows if a.get("status") in
-                ("error", "challenge", "checkpoint", "login_required",
-                 "pause")]
+                ("error", "challenge", "checkpoint", "ban", "banned",
+                 "suspended", "login_required", "pause")]
     elif status == "new":
         rows = [a for a in rows if a.get("status") in ("new", "")]
     out = []
@@ -3889,8 +3890,10 @@ def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
         return out
     except Exception as exc:  # noqa: BLE001
         from .engines import ErrorKind
-        kind = getattr(exc, "kind", None)
-        short = str(getattr(exc, "short", "") or str(exc).split("\n")[0])
+        from .engines.base import classify_exception
+        classified = classify_exception(exc)
+        kind = classified.kind
+        short = str(classified.short or str(classified).split("\n")[0])
         # при сетевой ошибке устройство и TLS уже известны — показываем их
         out["tls"] = getattr(eng, "tls_applied", "") or out["tls"]
 
@@ -3948,6 +3951,20 @@ def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
             out.update({"ok": False, "error": detail,
                         "kind": "network", "proxy_error": True,
                         "cookies_valid": None})   # состояние кук НЕ меняем
+            return out
+
+        if kind == ErrorKind.BANNED:
+            detail = str(classified)
+            store.set_status(acc["id"], "banned", detail[:250])
+            try:
+                store.mark_exhausted(acc["id"], False)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("сброс бейджа «отработан» у забаненного аккаунта: %s",
+                          exc)
+            store.step(acc["id"], detail, stage="check", level="error")
+            out.update({"ok": False, "error": detail, "kind": "banned",
+                        "banned": True, "status_label": "Забанен",
+                        "cookies_valid": None})
             return out
 
         # ── ЧЕКПОИНТ: это НЕ «сессия истекла» и НЕ поломка ──
@@ -4031,8 +4048,20 @@ def _sync_check_all_accounts(body: AccCheckIn | None = None):
             except Exception as exc:  # noqa: BLE001
                 from .engines import ErrorKind as _EK
                 from .engines.api_engine import _is_checkpoint as _is_ck
-                kind = getattr(exc, "kind", None)
-                short = getattr(exc, "short", "") or str(exc).split("\n")[0]
+                from .engines.base import classify_exception as _classify
+                classified = _classify(exc)
+                kind = classified.kind
+                short = classified.short or str(classified).split("\n")[0]
+
+                if kind == _EK.BANNED:
+                    store.set_status(acc["id"], "banned",
+                                     str(classified)[:250])
+                    try:
+                        store.mark_exhausted(acc["id"], False)
+                    except Exception as mark_exc:  # noqa: BLE001
+                        log.debug("сброс бейджа «отработан» у забаненного "
+                                  "аккаунта: %s", mark_exc)
+                    continue
 
                 # ЧЕКПОИНТ ≠ поломка: аккаунт живой, нужен вход с телефона.
                 # Статус «checkpoint», аккаунт НЕ выключаем.
