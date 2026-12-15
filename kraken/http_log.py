@@ -361,6 +361,19 @@ def record(method: str, url: str, proxy: str = "", status: int = 0,
     else:
         line += " · has_auth=False"
     if context:
+        if "auth_mode" in context:
+            line += f" · auth_mode={str(context.get('auth_mode') or 'none')}"
+        if "has_cookie" in context:
+            line += f" · Cookie={'present' if context['has_cookie'] else 'absent'}"
+        for key, label in (
+                ("response_x_fb_debug", "x-fb-debug"),
+                ("response_www_authenticate", "www-authenticate"),
+                ("response_content_type", "content-type")):
+            if key in context:
+                value = " ".join(str(context.get(key) or "—").split())
+                if len(value) > _MAX_HEADER:
+                    value = value[:_MAX_HEADER] + "…"
+                line += f" · response_{label}={value}"
         for key in ("has_cookie_sessionid", "has_igt2_sessionid",
                     "has_www_claim", "has_rupload_offset",
                     "has_rupload_entity_length",

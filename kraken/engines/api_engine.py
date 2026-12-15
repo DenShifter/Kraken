@@ -1268,6 +1268,15 @@ class ApiEngine(BaseEngine):
         pk = str(user.get("pk") or "").strip()
         if pk:
             cl.user_id = pk
+        # NativeIosClient uses this fresh confirmation to decide whether a
+        # single cookie-only video-rupload fallback is safe after a 403.
+        try:
+            cl._kraken_current_user_live = bool(
+                user.get("pk") or user.get("username"))
+            cl._kraken_current_user_id = str(user.get("pk") or "").strip()
+            cl._kraken_current_user_checked_at = time.time()
+        except Exception:  # noqa: BLE001
+            pass
         state = getattr(cl, "state", None)
         if isinstance(state, dict) and getattr(cl, "user_id", None):
             state["user_id"] = str(cl.user_id)

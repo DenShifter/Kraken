@@ -42,7 +42,7 @@ w = src("kraken/worker.py")
 
 # 1.1 пресет «Залив» не запускает прогрев
 chk("залив (content) не запускает прогрев",
-    'if ptype != "farm"' in w and "прогрев пропущен" in w,
+    'ptype != "farm"' in w and "прогрев пропущен" in w,
     "проверка типа пресета перед выдачей настроек прогрева")
 
 # проверяем поведением, а не текстом
@@ -63,12 +63,14 @@ class _S:
 
 
 r.store = _S()
-r._config_settings = lambda s: s
+r._config_settings = lambda s, config=None: s
 res_content = r._warmup_settings(1, {})
 res_farm = r._warmup_settings(2, {})
-chk("пресет content: _warmup НЕ добавлен", "_warmup" not in res_content,
-    f"ключи={list(res_content)}")
-chk("пресет farm: _warmup добавлен", "_warmup" in res_farm,
+chk("пресет content: _warmup выключен",
+    not res_content.get("_warmup", {}).get("enabled", False),
+    f"причина={res_content.get('_warmup', {}).get('skip_reason')}")
+chk("пресет farm: _warmup добавлен",
+    res_farm.get("_warmup", {}).get("enabled") is True,
     f"источник={res_farm.get('_warmup', {}).get('warmup_source')}")
 
 # 1.2 нет мёртвых эндпоинтов
@@ -260,9 +262,14 @@ chk("чекпоинт → CHALLENGE", cp.kind == ErrorKind.CHALLENGE,
     f"kind={cp.kind.value}")
 
 chk("цикл прерывается по AUTH/CHALLENGE", "stopped = str(" in w)
+run_session_source = w.split("def _run_session(", 1)[1].split(
+    "def _run_single(", 1)[0]
+stopped_branch, success_branch = run_session_source.split(
+    "else:\n                for item in jobs:", 1)
 chk("бан не ставит «Отработан»",
-    "перван на" not in w and "if stopped:" in w
-    and "_maybe_mark_exhausted(acc, preset0, posted)" in w)
+    "if stopped:" in stopped_branch
+    and "_maybe_mark_exhausted" not in stopped_branch
+    and "_maybe_mark_exhausted" in success_branch)
 chk("остаток пачки снимается с очереди",
     "_cancel_batch" in w and "пачка отменена" in w)
 chk("статус «Бан» выставляется", 'self.store.set_status(acc["id"], "ban"' in w)
@@ -288,8 +295,10 @@ chk("add_job отказывает в дубле",
     "status IN ('running', 'pending')" in st and "return None" in st)
 # дубль = задание из ДРУГОГО запуска (task_id), а не из этой же пачки:
 # 20 постов одной пачки лежат в jobs одновременно, и это нормально
-chk("дубль проверяется по аккаунту и ДРУГОЙ задаче",
-    "WHERE account_id = ?" in st and "COALESCE(task_id, 0) != ?" in st)
+chk("активная account-level job уникальна для аккаунта",
+    "SELECT id, task_id FROM jobs WHERE account_id = ?" in st
+    and "status IN ('running', 'pending') LIMIT 1" in st
+    and "return None" in st)
 
 chk("_queue_note НЕ пишет в лог задачи (только общий)",
     "store.task_log(int(tid)" not in w

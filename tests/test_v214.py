@@ -253,8 +253,8 @@ chk("GET: X-MID/ig-u-* на месте",
 chk("GET: веб-кук нет", not get_call["headers"].get("Cookie"))
 
 post_call = capture(cl, lambda: cl.set_biography("привет"))
-chk("POST: путь set_biography",
-    post_call["path"].endswith("/api/v1/accounts/set_biography/"), post_call["path"])
+chk("POST: путь edit_profile",
+    post_call["path"].endswith("/api/v1/accounts/edit_profile/"), post_call["path"])
 chk("POST: те же заголовки состояния, что у GET",
     post_call["headers"].get("X-MID") == "MID1"
     and post_call["headers"].get("ig-u-ds-user-id") == "5522113344"
@@ -266,7 +266,7 @@ chk("POST: signed_body=SIGNATURE.*", str(post_call["data"]).startswith(
     "signed_body=SIGNATURE."))
 body = json.loads(__import__("urllib.parse", fromlist=["unquote_plus"])
                   .unquote_plus(str(post_call["data"]).split(".", 1)[1]))
-chk("POST: тело содержит raw_text", body.get("raw_text") == "привет", str(body)[:120])
+chk("POST: тело содержит biography", body.get("biography") == "привет", str(body)[:120])
 chk("POST: тело содержит _uid/_uuid/device_id",
     body.get("_uid") == "5522113344" and body.get("_uuid") == "DEV-1"
     and body.get("device_id"), str(body)[:160])
@@ -347,7 +347,8 @@ chk("worker: строгая проверка расширения в _prepare",
     "not in VIDEO_EXT" in ws and "_prepare" in ws)
 chk("worker: обложка — только IMAGE_EXT", "cp.suffix.lower() in IMAGE_EXT" in ws)
 chk("worker: выключатель cover_enabled и cover_on",
-    'preset.get("cover_enabled") or preset.get("cover_on")' in ws)
+    '_int_flag(preset.get("cover_enabled"))' in ws
+    and '_int_flag(preset.get("cover_on"))' in ws)
 chk("worker: превью-кадр в TMP_DIR", "TMP_DIR / f\"{video.stem}" in ws)
 
 api_src = src("kraken/api.py")
@@ -378,7 +379,7 @@ chk("прогрев больше не зовёт feed/reels_tray",
 chk("прогрев больше не зовёт topical_explore",
     'self._get("discover/topical_explore/' not in warm_src)
 chk("лента Reels — POST clips/discover с seen_reels=[]",
-    '"clips/discover/"' in warm_src and '"seen_reels": json.dumps([])' in warm_src
+    '"clips/discover/"' in warm_src and '"seen_reels": "[]"' in warm_src
     and "clips_viewer_clips_tab" in warm_src)
 
 # Поведенчески: IosWarmupEngine для clips делает POST
@@ -434,8 +435,15 @@ if _session_branch:
         < _session_branch.find("set_status("),
         f'cancel={_session_branch.find("_cancel_batch")} '
         f'status={_session_branch.find("set_status(")}')
-chk("кулдаун/квота отключают пачку",
-    "cooldown_enabled or quota_enabled" in ws)
+throttle_branch = ws.split("if ekind == ErrorKind.THROTTLE:", 1)[1].split(
+    "if ekind == ErrorKind.MEDIA:", 1)[0]
+run_session = ws.split("def _run_session(", 1)[1].split(
+    "def _run_single(", 1)[0]
+chk("429 ставит cooldown и помечает лимит",
+    "self.store.cooldown(acc[\"id\"], mins)" in throttle_branch
+    and 'self._task_mark("limit"' in throttle_branch)
+chk("ошибка публикации останавливает текущую пачку до повтора",
+    "retry_wait = True" in run_session and "break" in run_session)
 chk("reset-session вызывает purge с remove_root=True",
     "purge_account_sessions(acc, remove_root=True)" in api_src)
 
@@ -455,10 +463,20 @@ from kraken.version import __version__ as VER  # noqa: E402
 
 ver = src("kraken/version.py")
 chk(f"версия {VER}", f'__version__ = "{VER}"' in ver)
-iss = src("build/installer/KRAKEN.iss")
-chk(f"установщик {VER}", f'MyAppVersion "{VER}"' in iss)
-notes = src("build/release_notes.md")
-chk(f"заметки о выпуске v{VER}", f"## v{VER}" in notes)
+iss_path = ROOT / "build" / "installer" / "KRAKEN.iss"
+if iss_path.is_file():
+    chk(f"установщик {VER}",
+        f'MyAppVersion "{VER}"' in iss_path.read_text(encoding="utf-8"))
+else:
+    chk("локальный установщик ещё не собран", True,
+        "генерируется Windows release workflow")
+notes_path = ROOT / "build" / "release_notes.md"
+if notes_path.is_file():
+    notes = notes_path.read_text(encoding="utf-8")
+    chk(f"заметки о выпуске v{VER}", f"## v{VER}" in notes)
+else:
+    chk("локальный release_notes ещё не сгенерирован", True,
+        "релизные заметки не являются исходным файлом checkout")
 
 print()
 print("=" * 70)

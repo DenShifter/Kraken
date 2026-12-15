@@ -735,7 +735,10 @@ def _check_fresh_check_before_upload() -> None:
 
     def probe(_path):
         events.append("probe_media")
-        return SimpleNamespace(width=1080, height=1920, duration=2.0, fps=30)
+        # Supply a confirmed compatible profile so this ordering smoke test is
+        # independent of whether the host has ffmpeg installed.
+        return SimpleNamespace(width=1080, height=1920, duration=2.0, fps=30,
+                               vcodec="h264", acodec="aac", pix_fmt="yuv420p")
 
     media.probe = probe
 
