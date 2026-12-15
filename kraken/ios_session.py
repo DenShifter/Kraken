@@ -745,12 +745,13 @@ DEVICE_KEYS = (
 )
 
 UA_KEYS = (
-    "device_model", "model", "phone_model", "os_version", "ios_version",
-    "android_release", "os_build", "resolution", "scale", "manufacturer",
-    "manufacture", "platform", "locale", "language", "tz_name",
-    "timezone_name", "time_zone", "timezone", "timezone_offset",
-    "accept_language", "ua_version", "ua", "user_agent", "app_version",
-    "ig_version", "build_number", "version_code",
+    "device_model", "model", "phone_model", "os_version", "ios_ver",
+    "ios_version", "android_release", "os_build", "resolution", "scale",
+    "manufacturer", "manufacture", "platform", "locale", "language",
+    "tz_name", "timezone_name", "time_zone", "timezone",
+    "timezone_offset", "accept_language", "ua_version", "ua",
+    "user_agent", "app_version", "ig_version", "build_number",
+    "version_code",
 )
 
 APP_KEYS = (
@@ -761,7 +762,7 @@ APP_KEYS = (
 
 DEVICE_PROFILE_ALIASES = {
     "model": ("model", "device_model", "phone_model"),
-    "ios_version": ("ios_version", "os_version", "android_release"),
+    "ios_version": ("ios_ver", "ios_version", "os_version", "android_release"),
     "os_build": ("os_build", "build_id", "system_build"),
     "resolution": ("resolution", "screen_resolution"),
     "scale": ("scale", "display_scale"),
@@ -841,6 +842,61 @@ def _first_field(blocks, aliases) -> str:
     return ""
 
 
+def _normalized_cookie_value(name: object, value: object) -> str:
+    """Decode an imported sessionid once; leave other cookies for their client."""
+    text = _scalar_text(value).strip().strip('"').strip("'")
+    if (not text or "%" not in text
+            or str(name or "").strip().lower() != "sessionid"):
+        return text
+    decoded = unquote(text)
+    # Do not turn a malformed/partial value into the account's session.
+    # Instagram accepts both the encoded and decoded colon delimiters.
+    if not re.match(r"^\d+:[^;\s]+$", decoded):
+        return text
+    return decoded
+
+
+def normalize_cookie_jar(raw) -> dict[str, str]:
+    """Normalize dictionary and Cookie-Editor list formats to name/value pairs."""
+    if isinstance(raw, dict):
+        # Some exporters wrap each cookie value as {"value": "..."}.
+        if any(str(key).strip().lower() in ("name", "key") for key in raw):
+            name = next((value for key, value in raw.items()
+                         if str(key).strip().lower() in ("name", "key")), "")
+            value = next((value for key, value in raw.items()
+                          if str(key).strip().lower() == "value"), None)
+            entries = [(name, value)]
+        else:
+            entries = list(raw.items())
+    elif isinstance(raw, list):
+        entries = []
+        for item in raw:
+            if isinstance(item, dict):
+                values = {str(key).strip().lower(): value
+                          for key, value in item.items()}
+                name = values.get("name") or values.get("key")
+                value = values.get("value")
+                if name is not None and value is not None:
+                    entries.append((name, value))
+            elif isinstance(item, str) and "=" in item:
+                name, _, value = item.partition("=")
+                entries.append((name, value))
+    else:
+        return {}
+
+    out: dict[str, str] = {}
+    for name, value in entries:
+        cookie_name = _scalar_text(name).strip()
+        if isinstance(value, dict):
+            wrapped = {str(key).strip().lower(): item
+                       for key, item in value.items()}
+            value = wrapped.get("value")
+        cookie_value = _normalized_cookie_value(cookie_name, value)
+        if cookie_name and cookie_value:
+            out[cookie_name.lower()] = cookie_value
+    return out
+
+
 def normalize_device_profile(raw: dict | str | None) -> dict[str, str]:
     """Normalize device.json/DB fields to the shared iOS fingerprint shape."""
     if isinstance(raw, str):
@@ -897,45 +953,42 @@ def normalize_device_profile(raw: dict | str | None) -> dict[str, str]:
 
 
 def _base64_candidates(text: str):
-    """
-    Кандидаты на base64-дамп внутри строки импорта.
+    """Yield base64/URL-safe base64 segments embedded in import text.
 
-    Порядок: вся строка (чистый eyJ…) → куски после «::» → самый длинный
-    фрагмент из букв base64. Дамп всегда начинается с eyJ (это «{"» в
-    base64), поэтому фрагменты фильтруем по этому признаку — так
-    «login:pass» никогда не примется за дамп.
+    Seller formats are colon-delimited and may contain any number of empty
+    fields (``login:pass::::<base64>``). Candidates are validated by the JSON
+    decoder rather than being restricted to the familiar ``eyJ`` object prefix.
     """
     raw = (text or "").strip()
     if not raw:
         return
-    seen: set[str] = set()
 
-    def push(value: str):
-        v = (value or "").strip().strip(";,")
-        if len(v) >= 24 and v not in seen:
-            seen.add(v)
-            return v
-        return None
+    candidates: set[str] = set()
 
-    # 1) вся строка
-    if raw.startswith("eyJ"):
-        got = push(raw)
-        if got:
-            yield got
+    def push(value: str) -> None:
+        value = (value or "").strip().strip(";,|:")
+        if len(value) < 16:
+            return
+        if not re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", value):
+            return
+        candidates.add(value)
 
-    # 2) куски после «::» и по разделителям
-    for part in raw.replace("::", "\n").split("\n"):
-        part = part.strip()
-        if part.startswith("eyJ"):
-            got = push(part)
-            if got:
-                yield got
+    # A plain base64 dump is the common standalone form.
+    push(raw)
 
-    # 3) длинные base64-фрагменты внутри строки
-    for m in re.finditer(r"eyJ[A-Za-z0-9+/=_\-]{40,}", raw):
-        got = push(m.group(0))
-        if got:
-            yield got
+    # Colon/pipes delimit credentials, including empty and optional fields.
+    # Whitespace and commas are accepted around export separators as well.
+    for part in re.split(r"[:|,;\s]+", raw):
+        push(part)
+
+    # Also inspect embedded fragments where a seller has added a label or
+    # another non-base64 prefix around the encoded JSON.
+    for match in re.finditer(r"[A-Za-z0-9+/_-]{16,}={0,2}", raw):
+        push(match.group(0))
+
+    # Prefer the longest candidate: an outer session dump normally contains
+    # a smaller token payload, and should win over it.
+    yield from sorted(candidates, key=len, reverse=True)
 
 
 def decode_dump(text: str) -> dict:
@@ -1014,24 +1067,10 @@ def decode_dump(text: str) -> dict:
     if flat:
         out.setdefault("_root", {}).update(flat)
 
-    # ── cookies: ВСЕГДА список или dict, никогда не падаем ──
-    # Приходит и [], и [{"name":..,"value":..}], и {..}; приводим к dict
-    # имя→значение: на нём потом не должно быть .items() от списка.
+    # ── cookies: list/словарь → единый name/value jar ──
     raw_cookies = next((value for key, value in obj.items()
                         if str(key).strip().lower() == "cookies"), None)
-    jar: dict[str, str] = {}
-    if isinstance(raw_cookies, dict):
-        jar = {str(k): str(v) for k, v in raw_cookies.items()}
-    elif isinstance(raw_cookies, list):
-        for item in raw_cookies:
-            if isinstance(item, dict):
-                n = item.get("name") or item.get("Name")
-                v = item.get("value") or item.get("Value")
-                if n is not None and v is not None:
-                    jar[str(n)] = str(v)
-            elif isinstance(item, str) and "=" in item:
-                k, _, v = item.partition("=")
-                jar[k.strip()] = v.strip()
+    jar = normalize_cookie_jar(raw_cookies)
     out["cookies"] = jar
 
     # ── токен ──
@@ -1151,7 +1190,7 @@ def device_from_dump(dump: dict) -> dict[str, str]:
 
 
 def ua_from_dump(dump: dict) -> dict[str, str]:
-    """Return UA fields from all known KODA/DB/root block shapes."""
+    """Return UA fields from known blocks and synthesize a missing UA."""
     if not isinstance(dump, dict):
         return {}
     blocks = _dump_blocks(dump, _DUMP_PROFILE_BLOCKS)
@@ -1177,6 +1216,54 @@ def ua_from_dump(dump: dict) -> dict[str, str]:
         out.setdefault("os_version", out["ios_version"])
     if out.get("app_version"):
         out.setdefault("ua_version", out["app_version"])
+
+    # App exporters disagree about where the version/build live. Keep the
+    # canonical values beside the profile and use them to construct a native
+    # User-Agent when the dump does not already contain one.
+    app = app_from_dump(dump)
+    app_version = (app.get("app_version") or app.get("ua_version")
+                   or out.get("app_version") or out.get("ua_version") or "")
+    build_number = (app.get("build_number") or app.get("version_code")
+                    or out.get("build_number") or out.get("version_code") or "")
+    if app_version:
+        out.setdefault("app_version", app_version)
+        out.setdefault("ua_version", app_version)
+    if build_number:
+        out.setdefault("build_number", build_number)
+        out.setdefault("version_code", build_number)
+
+    ready_ua = str(out.get("user_agent") or out.get("ua") or "").strip()
+    if not ready_ua:
+        # KODA's older profiles use os_version (e.g. 17.4.1) rather than
+        # ios_ver. Preserve that dotted iOS version in the native UA.
+        ios_ver = _first_field(blocks, ("ios_ver", "ios_version"))
+        if not ios_ver:
+            ios_ver = _first_field(blocks, ("os_version", "android_release"))
+        device = {
+            "model": (out.get("device_model") or out.get("model") or ""),
+            "ios_version": ios_ver,
+            "app_version": app_version,
+            "build_number": build_number,
+            "locale": out.get("locale") or "",
+            "scale": out.get("scale") or "",
+            "resolution": out.get("resolution") or "",
+        }
+        # Don't manufacture missing fingerprint fields here: this profile is
+        # also used by strict session hydration, which must report omissions.
+        # The request layer can still build its regular fallback UA later.
+        complete_profile = all(str(device.get(key) or "").strip() for key in (
+            "model", "ios_version", "app_version", "build_number",
+            "locale", "scale", "resolution"))
+        if complete_profile:
+            try:
+                from .engines.api_engine import ios_user_agent
+                ready_ua = ios_user_agent(device, locale=device["locale"],
+                                          strict=True)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("iOS UA из профиля не собран: %s", exc)
+            if ready_ua:
+                out["ua"] = ready_ua
+                out["user_agent"] = ready_ua
     return out
 
 
@@ -1269,10 +1356,11 @@ def app_from_dump(dump: dict) -> dict[str, str]:
 SESSION_KEYS = (
     "ds_user_id", "mid", "csrf", "www_claim", "sessionid", "authorization",
     "rur", "shbid", "shbts", "direct_region_hint", "timezone_offset",
-    "accept_language",
+    "accept_language", "locale", "country", "tz_name", "email",
+    "totp_seed",
 )
 
-# Алиасы: дамперы кладут те же значения под именами заголовков.
+# Алиасы: дамперы кладут те же значения под именами заголовков и профилей.
 # Сравниваем по lower-case: KODA может сохранить исходный регистр HTTP-поля.
 SESSION_ALIASES = {
     "ig-u-ds-user-id": "ds_user_id",
@@ -1294,21 +1382,31 @@ SESSION_ALIASES = {
     "authorization_data": "authorization",
     "authorization_header": "authorization",
     "token": "authorization",
+    "email_address": "email",
+    "totp_secret": "totp_seed",
+    "two_factor_secret": "totp_seed",
+    "two_factor_auth": "totp_seed",
+    "app_locale": "locale",
+    "device_locale": "locale",
+    "language": "locale",
+    "country_code": "country",
+    "country_name": "country",
+    "timezone_name": "tz_name",
+    "time_zone": "tz_name",
+    "timezone": "tz_name",
+    "x-ig-timezone-offset": "timezone_offset",
 }
 
 
 def session_from_dump(dump: dict) -> dict[str, str]:
-    """
-    Поля сессии и заголовки маршрутизации из дампа.
-
-    Источники: `session`, `headers`, корень дампа. Алиасы приводятся к
-    каноническим именам (`ig-u-rur` → `rur`, `csrftoken` → `csrf`,
-    `X-MID` → `mid`). Сам `Bearer IGT:2:…` сохраняется в `authorization`.
-    """
+    """Extract canonical session fields from root, session, and cookie blocks."""
+    if not isinstance(dump, dict):
+        return {}
     out: dict[str, str] = {}
     blocks = _dump_blocks(dump, (
         "session", "headers", "meta", "auth", "state", "session_state",
-        "auth_state", "_root", "misc", "extra"))
+        "auth_state", "ua_profile", "ua", "profile", "device", "ios_device",
+        "app", "cookies", "_root", "misc", "extra"))
     for block in blocks:
         for raw_key, value in block.items():
             raw_name = str(raw_key).strip().lower()
@@ -1326,6 +1424,68 @@ def session_from_dump(dump: dict) -> dict[str, str]:
                     out[name] = text
                 continue
             out[name] = clean_rur_value(text) if name == "rur" else text
+
+    token = extract_token(str(dump.get("token") or ""))
+    if token and not out.get("authorization"):
+        out["authorization"] = token
+    if token:
+        payload = decode_token(token)
+        for raw_key, value in payload.items():
+            raw_name = str(raw_key).strip().lower()
+            name = SESSION_ALIASES.get(raw_name, raw_name)
+            if name not in SESSION_KEYS or out.get(name):
+                continue
+            text = _scalar_text(value)
+            if text:
+                out[name] = clean_rur_value(text) if name == "rur" else text
+
+    # Normalize locale/country metadata and provide a country-based timezone
+    # when the dump has no explicit zone/offset. Offsets are seconds, matching
+    # X-IG-Timezone-Offset. An explicit valid zero offset remains authoritative.
+    try:
+        from .geo_locale import (COUNTRY_TIMEZONES, norm_country, norm_locale,
+                                 timezone_offset_for)
+        locale = norm_locale(out.get("locale") or "")
+        if locale:
+            out["locale"] = locale
+        raw_country = str(out.get("country") or "").strip()
+        country = norm_country(raw_country)
+        if country:
+            out["country"] = country
+        locale_country = norm_country(locale.split("_", 1)[1]) \
+            if "_" in locale else ""
+        country_for_timezone = country or locale_country
+        tz_name = str(out.get("tz_name") or "").strip()
+        if not tz_name and country_for_timezone:
+            tz_name = COUNTRY_TIMEZONES.get(country_for_timezone, "")
+            if tz_name:
+                out["tz_name"] = tz_name
+
+        valid_offset = ""
+        raw_offset = str(out.get("timezone_offset") or "").strip()
+        if raw_offset:
+            try:
+                valid_offset = str(int(float(raw_offset)))
+            except (TypeError, ValueError, OverflowError):
+                valid_offset = ""
+        if valid_offset:
+            out["timezone_offset"] = valid_offset
+        elif tz_name:
+            try:
+                from datetime import datetime
+                from zoneinfo import ZoneInfo
+                now = datetime.now(ZoneInfo(tz_name))
+                delta = now.utcoffset()
+                if delta is not None:
+                    out["timezone_offset"] = str(int(delta.total_seconds()))
+            except Exception:  # noqa: BLE001
+                pass
+        if not out.get("timezone_offset") and country_for_timezone:
+            out["timezone_offset"] = str(
+                timezone_offset_for(locale, country_for_timezone))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("iOS metadata locale/timezone normalization skipped: %s", exc)
+
     return out
 
 
@@ -1344,11 +1504,11 @@ def clean_rur_value(value: object) -> str:
 
 
 def clean_cookie_value(value: object) -> str:
-    """Return an HTTP-safe native cookie value without web encoding noise."""
-    text = str(value or "").strip().strip('"').replace("\\054", ",")
+    """Return an HTTP-safe native cookie value without URL-encoding noise."""
+    text = str(value or "").strip().strip('"').replace(r"\054", ",")
+    text = unquote(text)
     text = text.replace("\r", "").replace("\n", "")
     return "".join(ch for ch in text if ord(ch) < 128 and ch not in "\r\n")
-
 
 NATIVE_COOKIE_ALLOWLIST = frozenset({
     "mid", "csrftoken", "rur", "ds_user_id"})

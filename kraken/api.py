@@ -604,9 +604,22 @@ def _save_imported_account(raw_line: str, *, list_id: int, platform: str,
             if value and not app_block.get(key):
                 app_block[key] = value
         session_block = dict(dump.get("session") or {})
-        for key, value in (iossess.session_from_dump(dump) or {}).items():
+        normalized_session = iossess.session_from_dump(dump) or {}
+        for key, value in normalized_session.items():
             if value and not session_block.get(key):
                 session_block[key] = value
+        # Credentials outside the Base64 blob (e.g. username:password:2FA::)
+        # are not present in decode_dump. Persist TOTP in the account column
+        # and email/2FA metadata in ios_meta_json so re-imports retain them.
+        imported_totp = str(parsed.get("totp_secret")
+                            or parsed.get("totp_seed")
+                            or session_block.get("totp_seed") or "").strip()
+        imported_email = str(parsed.get("email")
+                             or session_block.get("email") or "").strip()
+        if imported_totp:
+            session_block["totp_seed"] = imported_totp
+        if imported_email:
+            session_block["email"] = imported_email
         if ios_token and not session_block.get("authorization"):
             session_block["authorization"] = ios_token
         ds_user_id = str(
@@ -652,7 +665,7 @@ def _save_imported_account(raw_line: str, *, list_id: int, platform: str,
         fields = dict(
             password="", proxy_id=proxy_id, engine=engine,
             batch_size=batch_size, note=note, platform="ios",
-            cookies="", totp_secret="", auth_mode="cookies",
+            cookies="", totp_secret=imported_totp, auth_mode="cookies",
             ios_token=ios_token, ios_model=ios_model,
             ios_version=ios_version, status=status,
             status_detail=status_detail, uuids=uuids_json,

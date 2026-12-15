@@ -487,6 +487,7 @@ chk("нет ГЕО прокси → локаль из дампа pt_BR",
     f'{no_geo.state.get("locale")}/{no_geo.state.get("locale_source")}')
 chk("UA и заголовки согласованы по локали",
     "pt_BR" in de_cl.headers.get("User-Agent", "")
+    and "; pt_BR; pt;" in de_cl.headers.get("User-Agent", "")
     and de_cl.headers.get("Accept-Language", "").startswith("pt-BR"),
     f'{de_cl.headers.get("User-Agent", "")[:60]} / '
     f'{de_cl.headers.get("Accept-Language")}')

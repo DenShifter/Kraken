@@ -216,6 +216,96 @@ def _check_import_routes() -> dict:
         "ios_app_json", "uuids")), public
     assert public["ios_uuid_count"] >= 4 and public["ios_ua_version"], public
 
+    # Regression: username:password::Base64 with nested KODA blocks, an
+    # IGT token, URL-escaped sessionid/cookies, and metadata fields.
+    nested_uid = "5522113346"
+    nested_token = "Bearer IGT:2:" + base64.b64encode(json.dumps(
+        {"ds_user_id": nested_uid}, separators=(",", ":")
+    ).encode()).decode().rstrip("=")
+    nested_dump = {
+        "session": {
+            "authorization": nested_token,
+            "ig-u-ds-user-id": nested_uid,
+            "locale": "pt_BR",
+            "country": "BR",
+            "email": "nested@example.test",
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+        },
+        "device": {
+            "model": "iPhone11,8",
+            "ios_ver": "16.4.1",
+            "phone_id": "NESTED-PHONE-1",
+            "device_id": "NESTED-DEVICE-1",
+        },
+        "ua_profile": {
+            "locale": "pt_BR",
+            "ua_version": "456.0.0.36.62",
+            "build_number": "1114925422",
+            "scale": "3.00",
+            "resolution": "1170x2532",
+        },
+        "app": {"app_id": "124024574287414"},
+        "cookies": [
+            {"Name": "sessionid", "Value": f"{nested_uid}%3Anested%3A1"},
+            {"name": "csrftoken", "value": "CSRF%2FNESTED"},
+            {"name": "mid", "value": "MID%2520NESTED"},
+            {"name": "ig_did", "value": "WEB-COOKIE-MUST-NOT-SEND"},
+        ],
+        "unrecognized_koda_block": {"custom": "nested-block-preserved"},
+    }
+    nested_encoded = _encoded_dump(nested_dump)
+    nested_line = f"nested_smoke:nested_password::{nested_encoded}"
+    nested_parsed = accparser.normalize(nested_line)
+    assert nested_parsed["username"] == "nested_smoke", nested_parsed
+    assert nested_parsed["password"] == "nested_password", nested_parsed
+    assert nested_parsed["email"] == "nested@example.test", nested_parsed
+    assert nested_parsed["totp_seed"] == "JBSWY3DPEHPK3PXP", nested_parsed
+    assert nested_parsed["sessionid"] == f"{nested_uid}:nested:1", nested_parsed
+    assert ios_session.status_for_ios(nested_line) == (True, "")
+    nested_dump_decoded = ios_session.decode_dump(nested_line)
+    assert nested_dump_decoded["token"].startswith("Bearer IGT:2:"), nested_dump_decoded
+    assert ios_session.decode_token(nested_dump_decoded["token"])["sessionid"] == \
+        f"{nested_uid}:nested:1", nested_dump_decoded
+    nested_import = api.bulk_accounts(api.BulkAccounts(
+        text=nested_line, platform="ios"))
+    assert nested_import["added"] == 1 and not nested_import["errors"], nested_import
+    nested_row = api.store.account_in_list(0, "nested_smoke")
+    assert nested_row and nested_row["status"] == "new", nested_row
+    assert nested_row["ios_token"].startswith("Bearer IGT:2:"), nested_row
+    assert nested_row["totp_secret"] == "JBSWY3DPEHPK3PXP", nested_row
+    nested_meta = _load(nested_row["ios_meta_json"])
+    assert nested_meta["email"] == "nested@example.test", nested_meta
+    assert nested_meta["totp_seed"] == "JBSWY3DPEHPK3PXP", nested_meta
+    assert nested_meta["locale"] == "pt_BR" and nested_meta["country"] == "BR", nested_meta
+    assert nested_meta["tz_name"] == "America/Sao_Paulo", nested_meta
+    nested_device = _load(nested_row["ios_device_json"])
+    nested_ua = _load(nested_row["ios_ua_json"])
+    assert nested_device["ios_version"] == "16.4.1", nested_device
+    assert "; pt_BR; pt;" in nested_ua["user_agent"], nested_ua
+    nested_restored = ios_session.dump_from_account(nested_row)
+    native_cookie_jar = ios_session.native_cookies(nested_restored, nested_row)
+    assert native_cookie_jar["csrftoken"] == "CSRF/NESTED", native_cookie_jar
+    assert native_cookie_jar["mid"] == "MID%20NESTED", native_cookie_jar
+    assert "sessionid" not in native_cookie_jar and "ig_did" not in native_cookie_jar, \
+        native_cookie_jar
+    assert nested_restored["unrecognized_koda_block"] == {
+        "custom": "nested-block-preserved"}, nested_restored
+
+    # Optional seller columns before the Base64 remain importable too; explicit
+    # line credentials override values inside the dump.
+    prefix_line = (
+        "nested_prefix:nested_password:2FA=KRSXG5DSNFXGOIDB:"
+        "email=prefix@example.test::" + nested_encoded)
+    prefix_parsed = accparser.normalize(prefix_line)
+    assert prefix_parsed["totp_seed"] == "KRSXG5DSNFXGOIDB", prefix_parsed
+    assert prefix_parsed["email"] == "prefix@example.test", prefix_parsed
+    prefix_import = api.bulk_accounts(api.BulkAccounts(
+        text=prefix_line, platform="ios"))
+    assert prefix_import["added"] == 1 and not prefix_import["errors"], prefix_import
+    prefix_row = api.store.account_in_list(0, "nested_prefix")
+    assert prefix_row["totp_secret"] == "KRSXG5DSNFXGOIDB", prefix_row
+    assert _load(prefix_row["ios_meta_json"])["email"] == "prefix@example.test", prefix_row
+
     # Re-import over login_required must refresh rather than retain a stale
     # status/cooldown or create a duplicate row.
     api.store.update_account(

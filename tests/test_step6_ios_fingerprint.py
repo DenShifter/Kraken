@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from kraken import device as device_state  # noqa: E402
-from kraken import ios_session, ios_upload, tls  # noqa: E402
+from kraken import geo_locale, ios_session, ios_upload, tls  # noqa: E402
 from kraken.engines.api_engine import ApiEngine, ios_user_agent  # noqa: E402
 
 
@@ -518,6 +518,21 @@ class Step6IosFingerprintTests(unittest.TestCase):
             "scale": "2.00", "resolution": "1242x2688",
             "build_number": "1114925422",
         }), EXPECTED_UA.replace("scale=3.00", "scale=2.00"))
+
+    def test_ios_ua_language_tracks_saved_locale_and_ios_ver_alias(self):
+        dump = {
+            "device": {"model": "iPhone11,8", "ios_ver": "17.4.1",
+                       "resolution": "1179x2556", "scale": "3.00"},
+            "ua_profile": {"locale": "sr_RS"},
+            "app": {"app_version": "456.0.0.36.62",
+                    "build_number": "1114925422"},
+        }
+        profile = ios_session.ua_from_dump(dump)
+        self.assertEqual(profile["ios_version"], "17.4.1")
+        self.assertIn("iOS 17.4.1; sr_RS; sr;", profile["user_agent"])
+        self.assertIn("sr_RS; sr;", geo_locale.apply_to_user_agent(
+            "Instagram 456.0.0.36.62 (iPhone11,8; iOS 17.4.1; en_US; en; "
+            "scale=3.00; 1179x2556; 1114925422) AppleWebKit/420+", "sr_RS"))
 
 
 if __name__ == "__main__":
