@@ -261,7 +261,10 @@ cp = classify_exception(_FakeExc("checkpoint_required"))
 chk("чекпоинт → CHALLENGE", cp.kind == ErrorKind.CHALLENGE,
     f"kind={cp.kind.value}")
 
-chk("цикл прерывается по AUTH/CHALLENGE", "stopped = str(" in w)
+chk("цикл прерывается по AUTH/BANNED/CHALLENGE/SESSION",
+    "if classified.kind in (ErrorKind.AUTH, ErrorKind.BANNED," in w
+    and "ErrorKind.CHALLENGE, ErrorKind.SESSION):" in w
+    and "stopped = classified.kind.value" in w)
 run_session_source = w.split("def _run_session(", 1)[1].split(
     "def _run_single(", 1)[0]
 stopped_branch, success_branch = run_session_source.split(
@@ -272,17 +275,24 @@ chk("бан не ставит «Отработан»",
     and "_maybe_mark_exhausted" in success_branch)
 chk("остаток пачки снимается с очереди",
     "_cancel_batch" in w and "пачка отменена" in w)
-chk("статус «Бан» выставляется", 'self.store.set_status(acc["id"], "ban"' in w)
+chk("AUTH и BANNED сохраняют отдельные статусы",
+    'status_word = {"auth": "ban", "banned": "banned",' in w
+    and 'self.store.set_status(aid, status_word, stop_reason)' in w
+    and 'terminal_status = ("banned" if ekind == ErrorKind.BANNED' in w)
+terminal_account_branch = w.split(
+    "if ekind in (ErrorKind.AUTH, ErrorKind.CHALLENGE, ErrorKind.BANNED):",
+    1)[1][:1800]
 chk("чекпоинт НЕ выключает аккаунт",
-    'self.store.set_status(acc["id"], "challenge", text[:300])' in w
-    and "update_account(acc[\"id\"], enabled=0)" not in w.split(
-        "if ekind in (ErrorKind.AUTH, ErrorKind.CHALLENGE):")[1][:1200])
+    'self.store.set_status(acc["id"], "challenge", text[:300])' in terminal_account_branch
+    and "update_account(acc[\"id\"], enabled=0)" not in terminal_account_branch)
 chk("бейдж «Отработан» снимается при бане",
     'self.store.mark_exhausted(acc["id"], False)' in w)
 
 idx_html = src("web/index.html")
 chk("UI знает статус «Бан»", "ban:'Бан'" in idx_html)
-chk("UI относит «Бан» к проблемным", "'ban'].includes(a.status)" in idx_html)
+chk("UI относит terminal ban-статусы к проблемным",
+    "['error','challenge','checkpoint','ban','banned','suspended'].includes(a.status)"
+    in idx_html)
 
 # ═══════════════════════════════════════════════════════════════
 print()

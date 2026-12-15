@@ -373,13 +373,16 @@ chk("worker: есть ветка ErrorKind.SESSION",
     "if ekind == ErrorKind.SESSION:" in src_w)
 chk("worker: статус «Сессия истекла (login_required)»",
     "Сессия истекла (login_required)" in src_w)
-chk("batch: stopped берётся из .value, а не str(kind)",
-    "stopped = str(getattr(getattr(exc, \"kind\", None)," in src_w)
+chk("batch: stopped берётся из нормализованного ErrorKind.value",
+    "stopped = classified.kind.value" in src_w
+    and "ErrorKind.BANNED" in src_w)
 ios_src2 = Path("kraken/ios_session.py").read_text(encoding="utf-8")
 chk("state_headers_from_dump не читает ios_meta_json напрямую",
     "meta.get(" not in ios_src2.split("def state_headers_from_dump")[1])
+batch_stop_branch = src_w.split(
+    "if classified.kind in (ErrorKind.AUTH, ErrorKind.BANNED,", 1)[1][:160]
 chk("пачка прерывается и на SESSION",
-    "ErrorKind.SESSION" in src_w.split("if getattr(exc, \"kind\", None) in (")[1][:220])
+    "ErrorKind.CHALLENGE, ErrorKind.SESSION)" in batch_stop_branch)
 
 # поведение: _handle_error на SESSION
 class _FakeStore:

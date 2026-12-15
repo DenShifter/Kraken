@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from kraken.engines.api_engine import ApiEngine   # noqa: E402
+from kraken.engines.base import EngineError, ErrorKind  # noqa: E402
 
 RESULT = []
 
@@ -156,14 +157,19 @@ def main() -> int:
           next((t for _, t in eng2._steps if "не получено" in t
                 or "ни один" in t), "нет"))
 
-    # ---------- 4. отказ Instagram (checkpoint) виден в логе ----------
+    # ---------- 4. checkpoint не глотается и не уходит в fallback ----------
     eng3 = FakeEngine([DENIED, DENIED, DENIED, DENIED])
-    eng3._warm_session(cfg)
-    check("checkpoint_required → warn, а не тишина",
-          any("checkpoint" in t.lower() or "отказал" in t
-              for _, t in eng3._steps),
-          next((t for _, t in eng3._steps if "checkpoint" in t.lower()
-                or "отказал" in t), "нет"))
+    try:
+        eng3._warm_session(cfg)
+    except EngineError as exc:
+        check("checkpoint_required → CHALLENGE и прогрев остановлен",
+              exc.kind == ErrorKind.CHALLENGE, str(exc))
+    else:
+        check("checkpoint_required → CHALLENGE и прогрев остановлен", False,
+              "исключение challenge не проброшено")
+    check("после checkpoint нет fallback-запросов",
+          len(eng3._responses) == 3,
+          f"осталось ответов: {len(eng3._responses)}")
 
     # ---------- 5. ошибка лайка не глотается ----------
     eng4 = FakeEngine([FEED_ITEMS], likes_ok=False)
