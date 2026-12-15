@@ -23,6 +23,7 @@ from pydantic import BaseModel
 
 from . import __version__, checker, folder_picker, media, proxies, tls, updater
 from .media_types import IMAGE_EXT, VIDEO_EXT
+from .process import no_console_kwargs
 from .engines import ENGINES, make_engine
 from .paths import DATA_DIR, PROG_DIR, TMP_DIR, ensure_dirs, migrate_legacy_data
 from .stats import StatsCollector
@@ -1152,8 +1153,10 @@ def uniq_check():
                 "Поставь ffmpeg или укажи путь в PATH."}
     try:
         import subprocess
-        out = subprocess.run(["ffmpeg", "-version"], capture_output=True,
-                             text=True, timeout=10).stdout
+        out = subprocess.run(
+            ["ffmpeg", "-version"],
+            **no_console_kwargs(capture_output=True, text=True,
+                                timeout=10)).stdout
         ver = out.split("\n")[0] if out else "ffmpeg"
         return {"ok": True, "version": ver[:80]}
     except Exception as exc:  # noqa: BLE001
@@ -3700,9 +3703,11 @@ def open_logs_folder():
         if system == "windows":
             os.startfile(str(folder))  # type: ignore[attr-defined]
         elif system == "darwin":
-            subprocess.run(["open", str(folder)], check=False)
+            subprocess.run(["open", str(folder)],
+                           **no_console_kwargs(check=False))
         else:
-            subprocess.run(["xdg-open", str(folder)], check=False)
+            subprocess.run(["xdg-open", str(folder)],
+                           **no_console_kwargs(check=False))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"не открылось: {exc}") from exc
     return {"ok": True, "folder": str(folder)}
@@ -5144,9 +5149,9 @@ def preset_open_folder(pid: int, kind: str = "media"):
         if sys.platform.startswith("win"):
             os.startfile(folder)  # type: ignore[attr-defined]
         elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(folder)])
+            subprocess.Popen(["open", str(folder)], **no_console_kwargs())
         else:
-            subprocess.Popen(["xdg-open", str(folder)])
+            subprocess.Popen(["xdg-open", str(folder)], **no_console_kwargs())
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"не смог открыть папку: {exc}")
     return {"ok": True, "folder": str(folder)}

@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from kraken import updater  # noqa: E402
+from kraken.process import no_console_kwargs  # noqa: E402
 
 FAIL = []
 
@@ -304,7 +305,7 @@ t3.mkdir()
 proc = subprocess.run(
     [sys.executable, str(ROOT / "kraken" / "update_helper.py"),
      "--zip", str(z3), "--target", str(t3), "--no-relaunch"],
-    capture_output=True, text=True, timeout=60)
+    **no_console_kwargs(capture_output=True, text=True, timeout=60))
 chk("update_helper.py как процесс: код 0", proc.returncode == 0,
     (proc.stderr or proc.stdout)[-120:])
 chk("update_helper.py установил файл",

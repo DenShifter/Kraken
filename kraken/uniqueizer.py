@@ -30,6 +30,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from .process import no_console_kwargs
+
 log = logging.getLogger("igauto.uniqueizer")
 
 
@@ -171,8 +173,9 @@ def run_builtin(src: Path, dst: Path, *, meta: bool = True, noise: bool = True,
     log.info("встроенная уникализация: %s", " ".join(cmd))
     started = time.time()
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True,
-                             timeout=timeout)
+        res = subprocess.run(
+            cmd, **no_console_kwargs(capture_output=True, text=True,
+                                     timeout=timeout))
     except subprocess.TimeoutExpired as exc:
         raise UniqError(f"ffmpeg висел дольше {timeout}s") from exc
 
@@ -227,8 +230,10 @@ def run_command(template: str, src: Path, dst: Path, account: str = "",
     log.info("уникализатор: %s", cmd)
     started = time.time()
     try:
-        res = subprocess.run(cmd, shell=True, capture_output=True,
-                             text=True, timeout=timeout)
+        res = subprocess.run(
+            cmd, shell=True,
+            **no_console_kwargs(capture_output=True, text=True,
+                                timeout=timeout))
     except subprocess.TimeoutExpired as exc:
         raise UniqError(f"уникализатор висел дольше {timeout}s") from exc
 

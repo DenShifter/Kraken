@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from .media_types import IMAGE_EXT, STORY_VIDEO_EXT
+from .process import no_console_kwargs
 
 log = logging.getLogger("kraken.stories")
 
@@ -156,7 +157,8 @@ def uniquify(src: str | Path, out_dir: str | Path | None = None) -> Path:
                "-map_metadata", "-1", str(dst)]
 
     try:
-        res = subprocess.run(cmd, capture_output=True, timeout=180)
+        res = subprocess.run(
+            cmd, **no_console_kwargs(capture_output=True, timeout=180))
         if res.returncode != 0 or not dst.exists():
             log.warning("уникализация сторис не удалась: %s",
                         res.stderr.decode("utf-8", "ignore")[:200])

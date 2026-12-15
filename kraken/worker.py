@@ -19,6 +19,7 @@ from . import scenarios as scenes
 from .engines import (EngineError, ErrorKind, classify_exception, make_engine)
 from .media_types import IMAGE_EXT, VIDEO_EXT
 from .paths import TMP_DIR
+from .process import no_console_kwargs
 from .store import Store
 from .warmup import IosWarmupEngine
 
@@ -4826,7 +4827,7 @@ def _phash_file(path) -> str:
                 res = subprocess.run(
                     ["ffmpeg", "-v", "error", "-ss", f"{max(at, 0):.2f}",
                      "-i", str(path), "-frames:v", "1", "-y", str(frame)],
-                    capture_output=True, timeout=120)
+                    **no_console_kwargs(capture_output=True, timeout=120))
                 if res.returncode != 0 or not frame.exists():
                     continue
                 with Image.open(frame) as im:

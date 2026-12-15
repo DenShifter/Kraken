@@ -92,6 +92,7 @@ def redirect_console() -> bool:
 redirect_console()
 
 import uvicorn  # noqa: E402 — импорт после подмены консоли (см. выше)
+from kraken.process import no_console_kwargs  # noqa: E402
 
 # Пути определяем до остального кода: в сборке KRAKEN.exe данные лежат
 # не рядом с кодом, а в %LOCALAPPDATA%\\KRAKEN (см. kraken/paths.py).
@@ -234,9 +235,10 @@ def who_holds(port: int) -> list[int]:
     pids: list[int] = []
     try:
         if sys.platform.startswith("win"):
-            out = subprocess.run(["netstat", "-ano"], capture_output=True,
-                                 text=True, timeout=15,
-                                 errors="ignore").stdout
+            out = subprocess.run(
+                ["netstat", "-ano"],
+                **no_console_kwargs(capture_output=True, text=True,
+                                    timeout=15, errors="ignore")).stdout
             for line in out.splitlines():
                 parts = line.split()
                 if len(parts) >= 5 and parts[0].upper() == "TCP":
@@ -250,14 +252,17 @@ def who_holds(port: int) -> list[int]:
             try:
                 out = subprocess.run(
                     ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
-                    capture_output=True, text=True, timeout=10).stdout
+                    **no_console_kwargs(capture_output=True, text=True,
+                                        timeout=10)).stdout
                 pids = [int(x) for x in out.split() if x.strip().isdigit()]
             except Exception:  # noqa: BLE001
                 pids = []
             if not pids:
                 try:
-                    out = subprocess.run(["ss", "-lptn"], capture_output=True,
-                                         text=True, timeout=10).stdout
+                    out = subprocess.run(
+                        ["ss", "-lptn"],
+                        **no_console_kwargs(capture_output=True, text=True,
+                                            timeout=10)).stdout
                     import re
                     for line in out.splitlines():
                         if f":{port}" in line and "LISTEN" in line:
@@ -274,9 +279,10 @@ def proc_name(pid: int) -> str:
     """Имя процесса по PID, чтобы понять — наш это KRAKEN или чужой."""
     try:
         if sys.platform.startswith("win"):
-            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV",
-                                  "/NH"], capture_output=True, text=True,
-                                 timeout=10, errors="ignore").stdout
+            out = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                **no_console_kwargs(capture_output=True, text=True,
+                                    timeout=10, errors="ignore")).stdout
             first = out.strip().split(",")[0].strip('"')
             return first or "?"
         for path in (f"/proc/{pid}/comm",):
@@ -285,8 +291,10 @@ def proc_name(pid: int) -> str:
                     return fh.read().strip()
             except OSError:
                 continue
-        out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
-                             capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "comm="],
+            **no_console_kwargs(capture_output=True, text=True,
+                                timeout=10)).stdout
         return out.strip() or "?"
     except Exception:  # noqa: BLE001
         return "?"
@@ -295,11 +303,13 @@ def proc_name(pid: int) -> str:
 def kill_pid(pid: int) -> None:
     try:
         if sys.platform.startswith("win"):
-            subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"],
-                           capture_output=True, timeout=10)
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F", "/T"],
+                **no_console_kwargs(capture_output=True, timeout=10))
         else:
-            subprocess.run(["kill", "-9", str(pid)], capture_output=True,
-                           timeout=10)
+            subprocess.run(
+                ["kill", "-9", str(pid)],
+                **no_console_kwargs(capture_output=True, timeout=10))
     except Exception:  # noqa: BLE001
         pass
 

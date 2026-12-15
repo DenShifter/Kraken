@@ -26,6 +26,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .process import no_console_kwargs
+
 log = logging.getLogger(__name__)
 
 IS_WIN = sys.platform.startswith("win")
@@ -57,11 +59,6 @@ def _cleanup(*paths: Path) -> None:
             p.unlink(missing_ok=True)
         except Exception:  # noqa: BLE001
             pass
-
-
-def _no_window() -> int:
-    """Флаг «не показывать консольное окно» (только Windows)."""
-    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 # ------------------------------------------------------- 1. Windows COM ---
@@ -215,9 +212,9 @@ def _powershell_exe() -> str | None:
     """powershell.exe есть почти всегда; pwsh — если стоит PowerShell 7."""
     for exe in ("powershell", "pwsh"):
         try:
-            subprocess.run([exe, "-NoProfile", "-Command", "exit 0"],
-                           capture_output=True, timeout=25,
-                           creationflags=_no_window())
+            subprocess.run(
+                [exe, "-NoProfile", "-Command", "exit 0"],
+                **no_console_kwargs(capture_output=True, timeout=25))
             return exe
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             continue
@@ -261,8 +258,8 @@ def _pick_com(initial: str, title: str) -> tuple[str, str]:
     try:
         proc = subprocess.run(
             [exe, "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
-            capture_output=True, timeout=PICK_TIMEOUT,
-            creationflags=_no_window())
+            **no_console_kwargs(capture_output=True, timeout=PICK_TIMEOUT,
+                                show_gui=True))
         stderr = (proc.stderr or b"").decode("utf-8", "replace").strip()
     except subprocess.TimeoutExpired:
         _cleanup(ps1, init_file)
@@ -350,7 +347,8 @@ def _pick_tk(initial: str, title: str) -> tuple[str, str]:
     try:
         proc = subprocess.run(
             [sys.executable, str(script), initial or "", str(out_file), title or ""],
-            capture_output=True, timeout=PICK_TIMEOUT, creationflags=_no_window())
+            **no_console_kwargs(capture_output=True, timeout=PICK_TIMEOUT,
+                                show_gui=True))
     except subprocess.TimeoutExpired:
         _cleanup(out_file, script)
         return "", "окно закрыто по таймауту"

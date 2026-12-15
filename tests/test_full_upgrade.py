@@ -23,9 +23,11 @@ import threading
 import time
 from pathlib import Path
 
-sys.path.insert(0, "/home/user/kraken")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import logging
 logging.basicConfig(level=logging.CRITICAL)
+
+from kraken.process import no_console_kwargs
 
 import numpy as np
 from PIL import Image
@@ -61,7 +63,7 @@ def frame(path: Path, at: float = 1.0) -> Image.Image:
         f = Path(td) / "f.png"
         subprocess.run([dq.ffmpeg_path() or "ffmpeg", "-v", "error",
                         "-ss", str(at), "-i", str(path), "-frames:v", "1",
-                        "-y", str(f)], check=True, capture_output=True)
+                        "-y", str(f)], **no_console_kwargs(check=True, capture_output=True))
         return Image.open(f).convert("RGB").copy()
 
 
@@ -92,7 +94,7 @@ def setup():
             f"fontcolor=white:fontsize=90:x={240 + i * 60}:y=800[v]",
             "-map", "[v]", "-map", "1:a", "-c:v", "libx264", "-crf", "20",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(out)],
-            check=True, capture_output=True)
+            **no_console_kwargs(check=True, capture_output=True))
     # обложки: имена такие, что алфавитный порядок очевиден
     for i, name in enumerate(("a_cover.jpg", "b_cover.jpg", "c_cover.jpg")):
         im = Image.new("RGB", (1080, 1920), (50 + i * 60, 90, 160))
@@ -287,7 +289,8 @@ def main():
     say("-" * 76)
     probe_txt = subprocess.run([dq.ffmpeg_path() or "ffmpeg", "-hide_banner",
                                 "-i", str(out_bg)],
-                               capture_output=True, text=True).stderr
+                               **no_console_kwargs(capture_output=True,
+                                                   text=True)).stderr
     has_lavf = "Lavf" in probe_txt
     has_apple = "Apple" in probe_txt
     say(f"   Lavf в метаданных: {'ЕСТЬ (плохо)' if has_lavf else 'нет'}")

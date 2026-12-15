@@ -40,6 +40,7 @@ from pathlib import Path
 
 from .paths import DATA_DIR, PROG_DIR
 from .version import __version__
+from .process import no_console_kwargs
 
 log = logging.getLogger("kraken.updater")
 
@@ -363,7 +364,7 @@ def _spawn_detached(cmd: list[str]):
         kwargs["creationflags"] = flags
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(cmd, **kwargs)
+    return subprocess.Popen(cmd, **no_console_kwargs(show_gui=True, **kwargs))
 
 
 def _relaunch(target: Path) -> None:

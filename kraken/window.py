@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 
 from .paths import DATA_DIR, PROG_DIR
+from .process import no_console_kwargs
 
 log = logging.getLogger("kraken.window")
 
@@ -338,7 +339,7 @@ def open_app_window(url: str) -> "subprocess.Popen | None":
             kwargs["creationflags"] = flags
         else:
             kwargs["start_new_session"] = True
-        return subprocess.Popen(cmd, **kwargs)
+        return subprocess.Popen(cmd, **no_console_kwargs(show_gui=True, **kwargs))
     except Exception as exc:  # noqa: BLE001
         log.warning("окно %s --app= не открылось: %s", exe, exc)
         return None
