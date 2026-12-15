@@ -1161,7 +1161,7 @@ class ApiEngine(BaseEngine):
             return
         try:
             wait = (
-                float(self.settings.get("ios_transcode_wait_min", 3.0)),
+                float(self.settings.get("ios_transcode_wait_min", 4.0)),
                 float(self.settings.get("ios_transcode_wait_max", 6.0)),
             )
         except (TypeError, ValueError):
@@ -1804,7 +1804,7 @@ class ApiEngine(BaseEngine):
                 # synthesized image upload; Instagram uses poster_frame_index.
                 try:
                     tw = (float(self.settings.get("ios_transcode_wait_min",
-                                                  3.0)),
+                                                  4.0)),
                           float(self.settings.get("ios_transcode_wait_max",
                                                   6.0)))
                 except (TypeError, ValueError):

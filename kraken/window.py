@@ -165,9 +165,10 @@ _SELECT_CSS = """
 (function(){
   var css = document.createElement('style');
   css.textContent = [
-    '.log,.term,.logterm,.tasklogs,table,td,.toast,#toasts,',
-    '.filelist,.filerow,.path-box,pre,code,.acc-modal-card,.sub,',
-    '.logrow,.ln,.waitline,.queue-panel-text{user-select:text !important;',
+    'input,textarea,[contenteditable="true"],.log,.term,.logterm,.tasklogs,',
+    'table,td,.toast,#toasts,.filelist,.filerow,.path-box,pre,code,',
+    '.acc-modal-card,.sub,.logrow,.ln,.waitline,.queue-panel-text{',
+    'user-select:text !important;',
     '-webkit-user-select:text !important;}'
   ].join('\\n');
   (document.head || document.documentElement).appendChild(css);
@@ -198,10 +199,10 @@ def _enable_webview2_context_menu(win=None) -> None:
     try:
         settings = win.web_view_controller.Settings
         settings.AreDefaultContextMenusEnabled = True
-    except Exception:  # noqa: BLE001
-        # pythonnet не поднялся или контроллёр ещё не готов — не страшно:
-        # выделение уже разрешено правилами CSS на странице.
-        pass
+    except Exception as exc:  # noqa: BLE001
+        # pythonnet не поднялся или контроллёр ещё не готов — не ломаем окно;
+        # WebView2 по умолчанию показывает меню, а CSS сохраняет выделение.
+        log.debug("WebView2 default context menu не удалось включить: %s", exc)
 
 
 def _active_window():

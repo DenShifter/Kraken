@@ -394,9 +394,9 @@ FORBIDDEN_HEADERS = (
 )
 _FORBIDDEN_HEADER_NAMES = frozenset(name.lower() for name in FORBIDDEN_HEADERS)
 
-# Fields forbidden in generic query/form params. ``retry_context`` and
-# ``xsharing_user_ids`` are allowed only inside the Reels rupload JSON header;
-# the generic signed-form/query transport still strips them.
+# Fields forbidden in generic query parameters. Reels retry_context belongs
+# in rupload/configure payloads, xsharing_user_ids in rupload metadata; neither
+# may leak into unrelated endpoint query strings.
 FORBIDDEN_PARAMS = (
     "retry_context",
     "xsharing_user_ids",
@@ -2645,8 +2645,11 @@ class NativeIosClient:
     def request(self, method, path, **kwargs):
         method = str(method or "GET").upper()
         url = self.build_url(path)
-        forced_cookie_auth = bool(kwargs.pop("_kraken_cookie_auth", False))
+        cookie_auth_override = kwargs.pop("_kraken_cookie_auth", None)
         forced_cookie_values = kwargs.pop("_kraken_cookie_values", None)
+        force_no_cookie = bool(kwargs.pop("_kraken_no_cookie", False))
+        configure_upload_id = str(
+            kwargs.pop("_kraken_configure_upload_id", "") or "").strip()
         headers = CaseInsensitiveDict(self.headers)
         headers.update(kwargs.pop("headers", {}) or {})
         # Normalize at the NativeIosClient boundary as well as in IosSession:
@@ -2662,11 +2665,19 @@ class NativeIosClient:
         is_native_configure_post = (method == "POST" and
                                     "/api/v1/media/configure_to_clips/"
                                     in endpoint_path)
-        cookie_auth = bool(forced_cookie_auth or (
+        automatic_cookie_auth = bool(
             getattr(self, "_ios_cookie_upload_mode", False)
             and (endpoint_path.startswith("/rupload_igvideo/")
                  or endpoint_path.startswith("/rupload_igphoto/")
-                 or is_native_configure_post)))
+                 or is_native_configure_post))
+        cookie_auth = (bool(cookie_auth_override)
+                       if cookie_auth_override is not None
+                       else automatic_cookie_auth)
+        if force_no_cookie:
+            # A caller may explicitly leave cookie mode for one control POST,
+            # even while the surrounding upload chain is in cookie fallback.
+            cookie_auth = False
+            kwargs.pop("cookies", None)
         cookie_values = (forced_cookie_values if isinstance(
             forced_cookie_values, dict) else
             getattr(self, "_ios_cookie_upload_cookies", {}))
@@ -2823,6 +2834,14 @@ class NativeIosClient:
             suppress_cookie_jar = True
             drop_private_headers.update(("authorization", "cookie"))
             drop_private_headers.add("ig-u-*")
+        elif force_no_cookie:
+            # The single IGT:2 configure probe must not inherit either a
+            # caller Cookie header or cookies from IosSession's persistent jar.
+            for key in tuple(headers):
+                if str(key).strip().lower() == "cookie":
+                    headers.pop(key, None)
+            suppress_cookie_jar = True
+            drop_private_headers.add("cookie")
         elif igt2_rupload:
             # Do not send even an empty or allowlisted subset of Cookie beside
             # IGT:2. The jar is also suppressed for this single transport call.
@@ -2952,6 +2971,13 @@ class NativeIosClient:
             raise
         status = int(getattr(response, "status_code", 0) or 0)
         endpoint = str(path or "")
+        if is_native_configure_post:
+            raw_body = str(getattr(response, "text", "") or "")
+            has_csrf = bool(str(headers.get("x-csrftoken") or "").strip())
+            log.info("configure_to_clips response HTTP %s upload_id=%s "
+                     "x-csrftoken=%s body=%s",
+                     status, configure_upload_id or "<unknown>",
+                     "present" if has_csrf else "absent", raw_body)
         is_reels_endpoint = ("rupload_" in endpoint.lower()
                              or "configure_to_clips" in endpoint.lower())
         if status == 400:
@@ -3306,7 +3332,47 @@ class NativeIosClient:
             self._kraken_current_user_checked_at = time.time()
         return payload
 
-    def _form(self, path, payload, headers=None):
+    def _current_csrf_token(self) -> str:
+        """Read the latest csrf cookie, falling back to active cookie auth."""
+        jar = getattr(getattr(self, "private", None), "cookies", None)
+        values = {}
+        try:
+            getter = getattr(jar, "get_dict", None)
+            source = getter() if callable(getter) else jar
+            values = self._cookie_values_from_source(source)
+        except Exception:  # noqa: BLE001
+            values = {}
+        csrf = str(values.get("csrftoken") or "").strip()
+        if not csrf:
+            try:
+                direct = getattr(jar, "get", None)
+                if callable(direct):
+                    csrf = str(direct("csrftoken") or "").strip()
+            except Exception:  # noqa: BLE001
+                csrf = ""
+        # Cookie-only uploads attach the account's full cookie set as a
+        # request-local Cookie header. Use that same set if the transport jar
+        # doesn't contain csrftoken, so the CSRF header matches the wire cookie.
+        if not csrf and getattr(self, "_ios_cookie_upload_mode", False):
+            fallback = self._cookie_values_from_source(
+                getattr(self, "_ios_cookie_upload_cookies", {}))
+            csrf = str(fallback.get("csrftoken") or "").strip()
+        return csrf
+
+    def _current_www_claim(self, *sources) -> str:
+        """Resolve a real client WWW-Claim or the native wire fallback ``0``."""
+        try:
+            from . import ios_session as _ios_session
+            claim = _ios_session.www_claim_from_sources(
+                *sources, getattr(self, "state", {}) or {},
+                getattr(self, "account", {}) or {},
+                getattr(self, "headers", None),
+                getattr(getattr(self, "private", None), "headers", None))
+        except Exception:  # noqa: BLE001
+            claim = ""
+        return str(claim or "0").strip() or "0"
+
+    def _form(self, path, payload, headers=None, *, request_options=None):
         # `signed_body` обязан быть ПОЛНОСТЬЮ URL-кодирован — так делает
         # сама instagrapi (`generate_signature` → `urllib.parse.quote_plus`).
         # Раньше здесь стоял голый `json.dumps`: фигурные скобки, кавычки и
@@ -3334,8 +3400,7 @@ class NativeIosClient:
         # Bearer IGT:2 — источник авторизации. IosSession отдельно передаёт
         # allowlisted same-account native cookies из IGT/KODA; generic web
         # account.cookies сюда не гидрируются. Пустые значения не навязываем:
-        # пустой Authorization перекрыл бы
-        # тот, что уже стоит в сессии.
+        # пустой Authorization перекрыл бы тот, что уже стоит в сессии.
         for src, dest in (("Authorization", "Authorization"),
                           ("User-Agent", "User-Agent"),
                           ("X-IG-App-ID", "X-IG-App-ID"),
@@ -3346,13 +3411,18 @@ class NativeIosClient:
         req_headers["X-IG-App-ID"] = req_headers.get("X-IG-App-ID",
                                                      self.APP_ID)
         req_headers.update(headers or {})
+        csrf = self._current_csrf_token()
+        if csrf:
+            req_headers["X-CSRFToken"] = csrf
+        req_headers["X-IG-WWW-Claim"] = self._current_www_claim(req_headers)
         # Content-Type — не переопределяем: он обязателен и строгий.
         for name in list(req_headers):
             if str(name).strip().lower() == "content-type":
                 req_headers.pop(name, None)
         req_headers["Content-Type"] = FORM_CONTENT_TYPE
+        request_kwargs = dict(request_options or {})
         return self.request("POST", path, data=body,
-                            headers=req_headers).json()
+                            headers=req_headers, **request_kwargs).json()
 
     # ── НАТИВНАЯ ЗАГРУЗКА REELS: 3 ЭТАПА, БЕЗ JSON-ИНИЦИАЛИЗАЦИИ ──
     # JSON-настроек загрузки (`POST /upload_settings/{id}` и его перенос на
@@ -3473,10 +3543,15 @@ class NativeIosClient:
                            "quality": "90"}, separators=(",", ":"))
 
     @staticmethod
-    def _retry_context_params() -> str:
-        """Initial-attempt retry metadata used by the native Reels ruploads."""
+    def _retry_context_params(num_step_manual_retry: int = 0) -> str:
+        """Native retry metadata for ruploads and configure attempts."""
+        try:
+            manual_retry = max(0, int(num_step_manual_retry or 0))
+        except (TypeError, ValueError):
+            manual_retry = 0
         return json.dumps({"num_step_auto_retry": 0, "num_reupload": 0,
-                           "num_step_manual_retry": 0}, separators=(",", ":"))
+                           "num_step_manual_retry": manual_retry},
+                          separators=(",", ":"))
 
     @staticmethod
     def _is_upload_network_interruption(exc: BaseException) -> bool:
@@ -3876,7 +3951,9 @@ class NativeIosClient:
         return 0
 
     def configure_clips(self, upload_id, caption, video_meta, session_uuids=None,
-                        show_in_grid=None, tz_name=""):
+                        show_in_grid=None, tz_name="", *,
+                        num_step_manual_retry: int = 0,
+                        force_igt2: bool = False):
         m = dict(video_meta or {})
         u = dict(session_uuids or self.uuids)
         ms = int(m.get("duration_ms") or 0)
@@ -3892,14 +3969,20 @@ class NativeIosClient:
             share = "1"
         else:
             share = "1" if show_in_grid else "0"
-        payload = {"_uid": str(self.user_id or u.get("ds_user_id") or ""),
+        ds_user_id = (u.get("ds_user_id") or self.uuids.get("ds_user_id")
+                      or self.state.get("ds_user_id") or self.user_id or "")
+        csrf = self._current_csrf_token()
+        payload = {"_uid": str(ds_user_id),
+                   "_csrftoken": str(csrf or ""),
                    # В терминах Instagram `_uuid` = X-IG-Device-ID
                    # (=device_id/guid), `device_id` в теле = phone_id.
-                   # Именно в таком виде тело принимает приложение:
-                   # `_uuid` и `X-IG-Device-ID` обязаны совпадать.
+                   # Оба значения берём из одного профиля клиента, включая
+                   # session_uuids, переданный цепочкой Reels.
                    "_uuid": str(u.get("device_id") or u.get("guid") or ""),
                    "device_id": str(u.get("phone_id") or u.get("device_id")
                                     or u.get("guid") or ""),
+                   "retry_context": self._retry_context_params(
+                       num_step_manual_retry),
                    "filter_type": "0",
                    "timezone_offset": str(self._timezone_offset(
                        tz_name, self.state.get("timezone_offset", 0))),
@@ -3928,7 +4011,18 @@ class NativeIosClient:
             payload = scrub_payload(payload)
         except Exception:  # noqa: BLE001
             pass
-        return self._form("/api/v1/media/configure_to_clips/?video=1", payload)
+        request_options = {
+            "_kraken_configure_upload_id": str(upload_id),
+        }
+        if force_igt2:
+            # Exactly one caller-controlled probe can override the surrounding
+            # cookie-mode chain and suppress Cookie at both header and jar.
+            request_options.update({
+                "_kraken_cookie_auth": False,
+                "_kraken_no_cookie": True,
+            })
+        return self._form("/api/v1/media/configure_to_clips/?video=1",
+                          payload, request_options=request_options)
 
     def configure_photo(self, upload_id, caption, photo_meta=None, location=None):
         """Одиночный фото-пост: `POST /api/v1/media/configure/`."""

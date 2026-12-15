@@ -123,6 +123,15 @@ def header(call, name):
     return ""
 
 
+def signed_payload(call):
+    from urllib.parse import parse_qs
+    form = parse_qs(str(call["kwargs"].get("data") or ""),
+                    keep_blank_values=True)
+    signed = form.get("signed_body", [""])[0]
+    raw = signed.split(".", 1)[1] if "." in signed else signed
+    return json.loads(raw)
+
+
 class Step8ReelsPipelineTests(unittest.TestCase):
     def test_full_video_cover_configure_pipeline_and_rupload_schema(self):
         upload_id = "STEP8-UPLOAD-100"
@@ -216,6 +225,178 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(json.loads(cover_params["retry_context"]), retry_context)
         self.assertEqual(json.loads(cover_params["image_compression"])["lib_name"],
                          "ios")
+
+    def test_cookie_mode_configure_headers_and_signed_identity_fields(self):
+        upload_id = "COOKIE-CONFIGURE-100"
+        response_body = {
+            "status": "ok", "media_id": "123456_10001",
+            "message": "configure response body is logged in full",
+        }
+        client = make_client(
+            responder=lambda method, url, kwargs: FakeResponse(response_body),
+            cookies={"csrftoken": "jar-csrf", "mid": "jar-mid"})
+        client.headers["X-IG-WWW-Claim"] = "live-www-claim"
+        client.private.headers["X-IG-WWW-Claim"] = "live-www-claim"
+        client._ios_cookie_upload_mode = True
+        client._ios_cookie_upload_cookies = {
+            "sessionid": "123456%3Acookie-session",
+            "ds_user_id": "123456",
+            "csrftoken": "jar-csrf",
+        }
+
+        with self.assertLogs("kraken.tls", level="INFO") as captured:
+            result = ios_upload.publish_reels(
+                client, video_bytes=b"cookie-video", cover_bytes=b"cookie-cover",
+                caption="cookie configure", video_meta={
+                    "width": 720, "height": 1280, "duration_sec": 3,
+                    "duration_ms": 3000,
+                }, upload_id=upload_id, transcode_wait=(0, 0))
+
+        self.assertEqual(result, response_body)
+        configure = client.private.calls[-1]
+        payload = signed_payload(configure)
+        self.assertEqual(payload["_csrftoken"], "jar-csrf")
+        self.assertEqual(payload["_uid"], "123456")
+        self.assertEqual(payload["device_id"], client.uuids["phone_id"])
+        self.assertEqual(payload["upload_id"], upload_id)
+        self.assertEqual(json.loads(payload["retry_context"]), {
+            "num_step_auto_retry": 0,
+            "num_reupload": 0,
+            "num_step_manual_retry": 0,
+        })
+        self.assertEqual(header(configure, "X-CSRFToken"), "jar-csrf")
+        self.assertEqual(header(configure, "X-IG-WWW-Claim"), "live-www-claim")
+        self.assertIn("sessionid=123456%3Acookie-session",
+                      header(configure, "Cookie"))
+        self.assertEqual(header(configure, "Authorization"), "")
+        log_output = "\n".join(captured.output)
+        self.assertIn("HTTP 200", log_output)
+        self.assertIn(f"upload_id={upload_id}", log_output)
+        self.assertIn("x-csrftoken=present", log_output)
+        self.assertIn("configure response body is logged in full", log_output)
+
+        # If the client has no real claim, the signed-form POST uses the
+        # protocol fallback rather than omitting X-IG-WWW-Claim.
+        no_claim = make_client(cookies={"csrftoken": "csrf-no-claim"})
+        no_claim._ios_cookie_upload_mode = True
+        no_claim._ios_cookie_upload_cookies = {"sessionid": "sid",
+                                               "csrftoken": "csrf-no-claim"}
+        no_claim.configure_clips("NO-CLAIM-ID", "", {}, no_claim.uuids)
+        self.assertEqual(header(no_claim.private.calls[-1], "X-IG-WWW-Claim"),
+                         "0")
+
+    def test_configure_retries_500_and_202_without_reuploading_media(self):
+        upload_id = "RETRY-CONFIGURE-100"
+        configure_responses = [
+            (500, {"message": "Something went wrong during media publish"}),
+            (202, {"message": "Transcode not finished yet"}),
+            (500, {"message": "Something went wrong during media publish"}),
+            (200, {"status": "ok", "media_id": "123456_20001"}),
+        ]
+        configure_index = 0
+
+        def responder(method, url, kwargs):
+            nonlocal configure_index
+            if "/media/configure_to_clips/" not in url:
+                return FakeResponse()
+            status, payload = configure_responses[configure_index]
+            configure_index += 1
+            return FakeResponse(payload, status=status)
+
+        client = make_client(responder=responder)
+        with patch.object(ios_upload.time, "sleep") as sleep:
+            result = ios_upload.publish_reels(
+                client, video_bytes=b"one-video-upload",
+                cover_bytes=b"one-cover-upload", caption="retry me",
+                video_meta={"width": 720, "height": 1280,
+                            "duration_sec": 4, "duration_ms": 4000},
+                upload_id=upload_id, transcode_wait=(0, 0))
+
+        self.assertEqual(result["status"], "ok")
+        calls = client.private.calls
+        video_calls = [row for row in calls if "/rupload_igvideo/" in row["url"]]
+        cover_calls = [row for row in calls if "/rupload_igphoto/" in row["url"]]
+        configure_calls = [row for row in calls
+                           if "/media/configure_to_clips/" in row["url"]]
+        self.assertEqual(len(video_calls), 1)
+        self.assertEqual(len(cover_calls), 1)
+        self.assertEqual(len(configure_calls), 4)
+        self.assertEqual([signed_payload(row)["upload_id"]
+                          for row in configure_calls], [upload_id] * 4)
+        self.assertEqual([json.loads(signed_payload(row)["retry_context"])
+                          ["num_step_manual_retry"] for row in configure_calls],
+                         [0, 1, 2, 3])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list],
+                         [6.0, 10.0, 15.0])
+
+    def test_cookie_mode_500_gets_one_cookie_free_igt2_control_configure(self):
+        upload_id = "COOKIE-CONTROL-CONFIGURE-100"
+        client = make_client(cookies={"csrftoken": "csrf-control",
+                                      "mid": "control-mid"})
+        client._ios_cookie_upload_mode = True
+        client._ios_cookie_upload_cookies = {
+            "sessionid": "123456%3Acookie-session",
+            "ds_user_id": "123456",
+            "csrftoken": "csrf-control",
+        }
+        configure_cookie_modes = []
+
+        def responder(method, url, kwargs):
+            if "/media/configure_to_clips/" not in url:
+                return FakeResponse()
+            headers = kwargs.get("headers") or {}
+            has_cookie = any(str(key).lower() == "cookie" and value
+                             for key, value in headers.items())
+            configure_cookie_modes.append(has_cookie)
+            if has_cookie:
+                return FakeResponse(
+                    {"message": "Something went wrong during media publish"},
+                    status=500)
+            return FakeResponse({"status": "ok", "media_id": "123456_30001"})
+
+        client.private.responder = responder
+        with patch.object(ios_upload.time, "sleep") as sleep:
+            result = ios_upload.publish_reels(
+                client, video_bytes=b"control-video", cover_bytes=b"control-cover",
+                caption="control configure", video_meta={
+                    "width": 720, "height": 1280, "duration_sec": 3,
+                    "duration_ms": 3000,
+                }, upload_id=upload_id, transcode_wait=(0, 0))
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(configure_cookie_modes, [True, True, True, True, False])
+        calls = client.private.calls
+        self.assertEqual(len([row for row in calls
+                              if "/rupload_igvideo/" in row["url"]]), 1)
+        self.assertEqual(len([row for row in calls
+                              if "/rupload_igphoto/" in row["url"]]), 1)
+        configure_calls = [row for row in calls
+                           if "/media/configure_to_clips/" in row["url"]]
+        self.assertEqual(len(configure_calls), 5)
+        for row in configure_calls:
+            self.assertEqual(signed_payload(row)["upload_id"], upload_id)
+        self.assertEqual([json.loads(signed_payload(row)["retry_context"])
+                          ["num_step_manual_retry"] for row in configure_calls],
+                         [0, 1, 2, 3, 4])
+        control = configure_calls[-1]
+        self.assertTrue(header(control, "Authorization").startswith(
+            "Bearer IGT:2:"))
+        self.assertEqual(header(control, "Cookie"), "")
+        self.assertEqual(control["cookies_at_request"], {})
+        self.assertEqual([call.args[0] for call in sleep.call_args_list],
+                         [6.0, 10.0, 15.0])
+
+    def test_first_configure_wait_defaults_to_four_to_six_seconds(self):
+        client = make_client()
+        with patch.object(ios_upload.random, "uniform", return_value=5.0) as uniform, \
+                patch.object(ios_upload.time, "sleep") as sleep:
+            ios_upload.publish_reels(
+                client, video_bytes=b"timed-video", caption="wait",
+                video_meta={"width": 720, "height": 1280,
+                            "duration_sec": 2, "duration_ms": 2000},
+                upload_id="WAIT-4-6", cover_enabled=False)
+        uniform.assert_called_once_with(4.0, 6.0)
+        sleep.assert_called_once_with(5.0)
 
     def test_native_client_constructor_enriches_and_persists_igt2_token(self):
         token = igt2_token({"ds_user_id": "123456"})
