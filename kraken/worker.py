@@ -565,31 +565,19 @@ class Runner:
             or _int_flag(pr.get("cover_on"))))
         out["cover_enabled"] = int(cover_enabled)
         out["cover_on"] = int(cover_enabled)
-        ptype = str((pr or {}).get("preset_type") or "content").strip().lower()
-        if pr and ptype != "farm":
+        # This Reels phase follows the explicit per-preset switch, regardless
+        # of preset_type. warmup_enabled remains the account-age posting ramp
+        # switch and must not silently override the preset's warmup_on toggle.
+        if pr and not _int_flag(pr.get("warmup_on", 1)):
             out["_warmup"] = {
                 "enabled": False,
-                "skip_reason": f"прогрев пропущен: тип пресета {ptype}",
-            }
-            log.info("прогрев пропущен для пресета типа %s", ptype)
-            return out
-        if not self.store.sbool("warmup_enabled"):
-            out["_warmup"] = {
-                "enabled": False,
-                "skip_reason": "глобальный переключатель warmup_enabled выключен",
-            }
-            return out
-        if pr and not _int_flag(pr.get("warmup_on")):
-            out["_warmup"] = {
-                "enabled": False,
-                "skip_reason": f"в пресете #{preset_id} выключен warmup_on",
+                "skip_reason": f"переключатель прогрева выключен в пресете #{preset_id}",
             }
             return out
 
         # Preset fields and the launch form use the same canonical names.
         # If a launch has no preset, keep warmup enabled with safe defaults;
-        # a missing preset is not a silent reason to skip the user's global
-        # warmup switch.
+        # a missing preset is not a reason to silently skip the Reels phase.
         def value(key, default):
             raw = (pr or {}).get(key, default)
             try:
@@ -1971,12 +1959,12 @@ class Runner:
             elif not warm.get("enabled"):
                 reason = str(warm.get("skip_reason") or
                              "конфигурация прогрева не сформирована")
-                self.store.step(aid, f"прогрев пропущен: {reason}",
+                self.store.step(aid, _warmup_skip_message(reason),
                                 stage="warmup", level="warn")
             else:
                 reason = (f"выбранный движок {getattr(engine, 'platform', 'unknown')} "
                           "не поддерживает нативный iOS clips/discover")
-                self.store.step(aid, f"прогрев пропущен: {reason}",
+                self.store.step(aid, _warmup_skip_message(reason),
                                 stage="warmup", level="warn")
 
             # ---- упаковка и очистка профиля (до залива) ----
@@ -4727,6 +4715,13 @@ def _int_flag(value) -> int:
     if isinstance(value, (int, float)):
         return 1 if value else 0
     return int(str(value).strip().lower() in ("1", "true", "yes", "on"))
+
+
+def _warmup_skip_message(reason: str) -> str:
+    """Format a warmup skip reason without repeating its log prefix."""
+    prefix = "прогрев пропущен:"
+    text = str(reason or "конфигурация прогрева не сформирована").strip()
+    return text if text.casefold().startswith(prefix) else f"{prefix} {text}"
 
 
 def _deep_opts(preset: dict | None) -> dict:

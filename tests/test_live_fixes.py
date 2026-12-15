@@ -35,28 +35,33 @@ print("=" * 74)
 print("1. РАЗДЕЛЕНИЕ ЗАЛИВА И ПРОГРЕВА + РАБОЧИЙ iOS-ПРОГРЕВ")
 print("=" * 74)
 
-from kraken.worker import Runner, _shuffle_cycle  # noqa: E402
+from kraken.worker import (  # noqa: E402
+    Runner, _shuffle_cycle, _warmup_skip_message,
+)
 from kraken.engines.api_engine import ApiEngine  # noqa: E402
 
 w = src("kraken/worker.py")
 
-# 1.1 пресет «Залив» не запускает прогрев
-chk("залив (content) не запускает прогрев",
-    'ptype != "farm"' in w and "прогрев пропущен" in w,
-    "проверка типа пресета перед выдачей настроек прогрева")
+# 1.1 прогрев задаётся явным переключателем пресета, а не его типом
+chk("ограничение прогрева по preset_type удалено",
+    'ptype != "farm"' not in w,
+    "переключатель warmup_on — источник правды для Reels-прогрева")
 
-# проверяем поведением, а не текстом
+# проверяем поведением, а не только текстом
 r = Runner.__new__(Runner)
 r.settings = {}
 
 
 class _S:
     def sbool(self, k, d="0"):
-        return True if k == "warmup_enabled" else False
+        # Старый глобальный флаг не должен переопределять тумблер пресета.
+        return False
 
     def preset(self, pid):
-        return {1: {"id": 1, "preset_type": "content", "warmup_on": 1},
-                2: {"id": 2, "preset_type": "farm", "warmup_on": 1}}[pid]
+        return {
+            1: {"id": 1, "preset_type": "content", "warmup_on": 1},
+            2: {"id": 2, "preset_type": "content", "warmup_on": 0},
+        }[pid]
 
     def setting(self, k, d=None):
         return d
@@ -65,13 +70,22 @@ class _S:
 r.store = _S()
 r._config_settings = lambda s, config=None: s
 res_content = r._warmup_settings(1, {})
-res_farm = r._warmup_settings(2, {})
-chk("пресет content: _warmup выключен",
-    not res_content.get("_warmup", {}).get("enabled", False),
-    f"причина={res_content.get('_warmup', {}).get('skip_reason')}")
-chk("пресет farm: _warmup добавлен",
-    res_farm.get("_warmup", {}).get("enabled") is True,
-    f"источник={res_farm.get('_warmup', {}).get('warmup_source')}")
+res_disabled = r._warmup_settings(2, {})
+chk("пресет content с warmup_on=1: _warmup включён",
+    res_content.get("_warmup", {}).get("enabled") is True,
+    f"источник={res_content.get('_warmup', {}).get('warmup_source')}")
+chk("warmup_on=0: _warmup выключен",
+    res_disabled.get("_warmup", {}).get("enabled") is False,
+    f"причина={res_disabled.get('_warmup', {}).get('skip_reason')}")
+chk("причина пропуска не дублирует префикс",
+    _warmup_skip_message("прогрев пропущен: warmup_on выключен")
+    == "прогрев пропущен: warmup_on выключен"
+    and _warmup_skip_message("warmup_on выключен")
+    == "прогрев пропущен: warmup_on выключен"
+    and "_warmup_skip_message(reason)" in w)
+chk("UI говорит, что для «Залива» не нужен тип «Фарм»",
+    "Для типа «Залив»" in src("web/index.html")
+    and "на «Фарм» не нужно" in src("web/index.html"))
 
 # 1.2 нет мёртвых эндпоинтов
 chk("нет /feed/reels_tray/", "/feed/reels_tray/" not in src(
