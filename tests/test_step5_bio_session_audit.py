@@ -173,6 +173,104 @@ class Step5BioSessionAuditTests(unittest.TestCase):
         on_engine.change_bio.assert_called_once()
         self.assertIn("bio-user", on_engine.change_bio.call_args.args[0])
 
+    def test_preset_grid_toggle_defaults_persists_and_overrides_global_setting(self):
+        defaults = api.PresetIn(name="grid-default")
+        self.assertEqual(defaults.show_in_grid, 1)
+        created = api.preset_create(defaults)
+        preset_id = created["id"]
+        self.assertEqual(self.store.preset(preset_id)["show_in_grid"], 1)
+
+        updated = asyncio.run(api.preset_update(
+            preset_id, _JsonRequest({"show_in_grid": "0"})))
+        self.assertEqual(updated["preset"]["show_in_grid"], 0)
+        self.assertEqual(self.store.preset(preset_id)["show_in_grid"], 0)
+
+        # A selected preset overrides the old global setting at the engine
+        # boundary; a job without that field retains the global fallback.
+        self.store.set_setting("share_to_feed", "1")
+        feed_off_id = self.store.add_preset(
+            "feed-off", show_in_grid=0, warmup_on=0)
+        feed_off = self.runner._warmup_settings(
+            feed_off_id, self.store.settings(),
+            preset=self.store.preset(feed_off_id))
+        self.assertEqual(feed_off["share_to_feed"], "0")
+        engine = ApiEngine.__new__(ApiEngine)
+        engine.settings = feed_off
+        self.assertFalse(engine._share_to_feed())
+
+        feed_on_id = self.store.add_preset(
+            "feed-on", show_in_grid=1, warmup_on=0)
+        feed_on = self.runner._warmup_settings(
+            feed_on_id, self.store.settings(), preset=self.store.preset(feed_on_id))
+        self.assertEqual(feed_on["share_to_feed"], "1")
+        engine.settings = feed_on
+        self.assertTrue(engine._share_to_feed())
+
+        fallback = self.runner._warmup_settings(
+            None, {"share_to_feed": "0"}, preset=None)
+        self.assertEqual(fallback["share_to_feed"], "0")
+
+        html = (Path(__file__).resolve().parents[1] / "web" / "index.html").read_text(
+            encoding="utf-8")
+        self.assertIn("show_in_grid: 1", html)
+        self.assertIn("Показывать в общей сетке профиля", html)
+        self.assertIn(
+            "Вкл — ролик появляется и в общей сетке профиля, и во вкладке Reels; "
+            "Выкл — только во вкладке Reels", html)
+        self.assertIn("show_in_grid: p.show_in_grid", html)
+
+    def test_content_preset_runs_avatar_and_bio_profile_actions(self):
+        acc = self._account("content-profile")
+        avatar_dir = self.root / "avatar-library"
+        avatar_dir.mkdir()
+        avatar = avatar_dir / "avatar.jpg"
+        avatar.write_bytes(b"fake image file; selection is by image extension")
+        preset_id = self.store.add_preset(
+            "content-profile", preset_type="content", avatar_on=1,
+            avatar_folder=str(avatar_dir), bio_on=1, bio_mode="template",
+            bio_template="bio for {username}")
+        preset = self.store.preset(preset_id)
+
+        self.assertTrue(self.runner._profile_prepare_requested(preset))
+        self.assertTrue(self.runner._profile_prepare_requested({
+            "preset_type": "content", "avatar_on": "1"}))
+        self.assertTrue(self.runner._profile_prepare_requested({
+            "preset_type": "content", "bio_on": 1}))
+        self.assertFalse(self.runner._profile_prepare_requested({
+            "preset_type": "content", "avatar_on": 0, "bio_on": 0}))
+
+        engine = SimpleNamespace(
+            change_avatar=Mock(return_value=True),
+            change_bio=Mock(return_value=True))
+        self.runner._profile_prepare(engine, acc, preset, jid=0)
+        engine.change_avatar.assert_called_once_with(avatar)
+        engine.change_bio.assert_called_once_with("bio for @content-profile")
+        messages = [row["message"] for row in self.store.steps(
+            account_id=acc["id"], limit=100)]
+        self.assertTrue(any("аватарка обновлена" in msg for msg in messages),
+                        messages)
+        self.assertTrue(any("био обновлено" in msg for msg in messages), messages)
+
+    def test_profile_actions_log_empty_avatar_folder_and_bio_template(self):
+        acc = self._account("empty-profile")
+        preset_id = self.store.add_preset(
+            "empty-profile", preset_type="content", avatar_on=1,
+            avatar_folder="", bio_on=1, bio_mode="template", bio_template="")
+        engine = SimpleNamespace(
+            change_avatar=Mock(), change_bio=Mock())
+        self.runner._profile_prepare(
+            engine, acc, self.store.preset(preset_id), jid=0)
+        engine.change_avatar.assert_not_called()
+        engine.change_bio.assert_not_called()
+        messages = [row["message"] for row in self.store.steps(
+            account_id=acc["id"], limit=100)]
+        self.assertTrue(any(
+            "аватарка не обновлена: папка с аватарками не задана" in msg
+            for msg in messages), messages)
+        self.assertTrue(any(
+            "био не обновлено: шаблон био пустой" in msg for msg in messages),
+            messages)
+
     def test_zero_string_flags_stay_disabled_across_profile_helpers(self):
         self.assertFalse(presets.flag_is_on("0"))
         self.assertEqual(presets.publication_format({

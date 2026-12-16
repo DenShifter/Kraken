@@ -4372,7 +4372,7 @@ def _preset_fields(body: PresetIn) -> dict:
         "cover_on": 1 if (flag_is_on(body.cover_enabled)
                             or flag_is_on(body.cover_on)) else 0,
         "shuffle_files": 1 if body.shuffle_files else 0,
-        "show_in_grid": 1 if body.show_in_grid else 0,
+        "show_in_grid": 1 if flag_is_on(body.show_in_grid) else 0,
         "warmup_posts": max(0, int(body.warmup_posts or 0)),
         "warmup_like": max(0, min(100, int(body.warmup_like or 0))),
         "warmup_pause_min": max(1, int(body.warmup_pause_min or 3)),

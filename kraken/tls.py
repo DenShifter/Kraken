@@ -4008,8 +4008,11 @@ class NativeIosClient:
         poster = min(30, max(0, int(dur * fps) - 1)) if dur > 0 else 0
         if show_in_grid is None:
             share = "1"
+        elif isinstance(show_in_grid, str):
+            share = ("1" if show_in_grid.strip().lower()
+                     in {"1", "true", "yes", "on"} else "0")
         else:
-            share = "1" if show_in_grid else "0"
+            share = "1" if bool(show_in_grid) else "0"
         ds_user_id = (u.get("ds_user_id") or self.uuids.get("ds_user_id")
                       or self.state.get("ds_user_id") or self.user_id or "")
         csrf = self._current_csrf_token()

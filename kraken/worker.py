@@ -556,6 +556,14 @@ class Runner:
         pr = (preset if preset is not None else
               self.store.preset(preset_id) if preset_id else None)
         out = dict(settings)
+        # A preset's grid switch wins over the legacy global setting. Keep the
+        # global value as the fallback for jobs without a preset field.
+        if pr:
+            preset_share = (pr.get("share_to_feed")
+                            if "share_to_feed" in pr
+                            else pr.get("show_in_grid"))
+            if preset_share is not None:
+                out["share_to_feed"] = "1" if _int_flag(preset_share) else "0"
         # The API engine receives settings, not the full preset. Carry the
         # preset's authoritative cover switch into that boundary so a generic
         # generated preview (`make_thumbnail`) cannot be mistaken for an
@@ -1968,27 +1976,23 @@ class Runner:
                                 stage="warmup", level="warn")
 
             # ---- упаковка и очистка профиля (до залива) ----
-            if preset0:
-                if (_int_flag(preset0.get("clean_on"))
-                        or _int_flag(preset0.get("avatar_on"))
-                        or _int_flag(preset0.get("profile_name_on"))
-                        or _int_flag(preset0.get("bio_on"))
-                        or _int_flag(preset0.get("bio_link_on"))
-                        or self._profile_csv_needed(preset0)):
-                    self._profile_prepare(engine, acc, preset0,
-                                          jobs[0]["id"] if jobs else 0)
-                    # перечитаем аккаунт: _profile_prepare мог обновить
-                    # ссылку из CSV — она нужна стикеру сторис
-                    fresh = self.store.account(aid)
-                    if fresh:
-                        acc = fresh
+            if self._profile_prepare_requested(preset0):
+                # This deliberately does not depend on preset_type: content
+                # presets may also request profile preparation (avatar/bio).
+                self._profile_prepare(engine, acc, preset0,
+                                      jobs[0]["id"] if jobs else 0)
+                # перечитаем аккаунт: _profile_prepare мог обновить
+                # ссылку из CSV — она нужна стикеру сторис
+                fresh = self.store.account(aid)
+                if fresh:
+                    acc = fresh
 
-                # ---- сторис «до Reels» ----
-                if _int_flag(preset0.get("stories_on")) and \
-                        (preset0.get("story_order") or "after") == "before":
-                    self._publish_stories(engine, acc, preset0,
-                                          jobs[0]["id"] if jobs else 0,
-                                          0, total)
+            # ---- сторис «до Reels» ----
+            if (preset0 and _int_flag(preset0.get("stories_on")) and
+                    (preset0.get("story_order") or "after") == "before"):
+                self._publish_stories(engine, acc, preset0,
+                                      jobs[0]["id"] if jobs else 0,
+                                      0, total)
 
             # П.4: причина досрочной остановки пачки.
             # Обычный break по «running=0» её не ставит — нам нужно
@@ -3355,6 +3359,19 @@ class Runner:
             and mode == "csv")
         return bool(bio_csv or link_csv or story_csv)
 
+    def _profile_prepare_requested(self, preset: dict | None) -> bool:
+        """Whether the profile phase has work, for any preset type.
+
+        Content presets are not exempt: avatar and biography toggles must run
+        before their Reels batch just like other profile actions.
+        """
+        if not preset:
+            return False
+        return (any(_int_flag(preset.get(key)) for key in (
+                    "clean_on", "avatar_on", "profile_name_on", "bio_on",
+                    "bio_link_on", "pro_on"))
+                or self._profile_csv_needed(preset))
+
     def _profile_prepare(self, engine, acc: dict, preset: dict,
                          jid: int) -> None:
         """Упаковка профиля: очистка, аватар, био из CSV или шаблона.
@@ -3421,37 +3438,41 @@ class Runner:
 
         # ---- 3. аватар ----
         if _int_flag(preset.get("avatar_on")):
-            folder = preset.get("avatar_folder") or ""
-            path = stories.pick_media(folder) if folder else None
-            # аватарки — это фото; pick_media вернёт и видео, отфильтруем
-            if path and stories.is_video(path):
-                found = stories.scan_folder(folder)
-                path = random.choice(found["photos"]) if found["photos"] else None
-            if path:
+            folder = str(preset.get("avatar_folder") or "").strip()
+            avatar_path = Path(folder).expanduser() if folder else None
+            path = None
+            reason = ""
+            if not folder:
+                reason = "папка с аватарками не задана"
+            elif not avatar_path.is_dir():
+                reason = f"папка с аватарками не найдена или не является папкой: {folder}"
+            else:
+                photos = stories.scan_folder(avatar_path).get("photos") or []
+                if photos:
+                    path = random.choice(photos)
+                else:
+                    reason = ("в папке нет изображений подходящего формата "
+                              f"(JPG/JPEG/PNG/WEBP): {folder}")
+
+            if not path:
+                self.store.step(aid, f"аватарка не обновлена: {reason}",
+                                stage="profile", level="warn", job_id=jid)
+            else:
                 try:
-                    # ═══ РЕЗУЛЬТАТ ОБЯЗАТЕЛЕН К ПРОВЕРКЕ ═══
-                    # На живом прогоне change_avatar() вернул False
-                    # (HTTP 403 login_required), а воркер всё равно
-                    # написал «аватар обновлён» и УДАЛИЛ файл с диска.
-                    # Файл терялся, хотя аватар не менялся: при
-                    # avatar_delete_used=1 библиотека аватарок таяла на
-                    # каждом прогоне, и подменить было уже нечем.
                     ok_av = engine.change_avatar(Path(path))
                     if ok_av is False:
                         self.store.step(
-                            aid, "аватар НЕ сменён (сервер вернул отказ) — "
-                                 "файл сохранён", stage="profile",
-                            level="warn", job_id=jid)
+                            aid, "аватарка не обновлена: клиент вернул отказ; "
+                                 "файл сохранён",
+                            stage="profile", level="warn", job_id=jid)
                     elif ok_av is None:
-                        # движок ничего не вернул: считаем, что попытка
-                        # была, но подтверждения нет — файл не трогаем
                         self.store.step(
-                            aid, f"аватар: результат не подтверждён — "
-                                 f"{Path(path).name} оставлен",
+                            aid, "аватарка не обновлена: клиент не подтвердил "
+                                 f"результат; {Path(path).name} оставлен",
                             stage="profile", level="warn", job_id=jid)
                     else:
                         self.store.step(
-                            aid, f"аватар обновлён: {Path(path).name}",
+                            aid, f"аватарка обновлена: {Path(path).name}",
                             stage="profile", job_id=jid)
                         # удаляем ТОЛЬКО при подтверждённом успехе
                         if _int_flag(preset.get("avatar_delete_used")):
@@ -3466,9 +3487,10 @@ class Runner:
                                     stage="profile", level="warn",
                                     job_id=jid)
                 except Exception as exc:  # noqa: BLE001
+                    self.store.step(
+                        aid, f"аватарка не обновлена: {str(exc)[:160]}",
+                        stage="profile", level="warn", job_id=jid)
                     self._reraise_fatal(exc)
-                    self.store.step(aid, f"аватар не сменён: {str(exc)[:120]}",
-                                    stage="profile", level="warn", job_id=jid)
 
         # ---- 4. имя профиля ----
         if _int_flag(preset.get("profile_name_on")):
@@ -3529,7 +3551,7 @@ class Runner:
             else:
                 bio = preset.get("bio_template") or ""
 
-        if bio:
+        if bio_on and bio:
             text = captions.render(
                 bio, account=acc["username"], index=0, filename="",
                 use_spintax=self.store.sbool("caption_spintax"))
@@ -3537,17 +3559,33 @@ class Runner:
             # {emoji} — случайный из безопасного набора
             if "{emoji}" in text:
                 text = text.replace("{emoji}", random.choice(EMOJI_POOL))
-            try:
-                engine.change_bio(text)
-                self.store.step(aid, f"описание обновлено · {len(text)} симв.",
-                                stage="profile", job_id=jid)
-            except Exception as exc:  # noqa: BLE001
-                self._reraise_fatal(exc)
-                self.store.step(aid, f"описание не изменено: {str(exc)[:120]}",
-                                stage="profile", level="warn", job_id=jid)
-                # строка не израсходована — вернём в пул
-                if row:
-                    self.store.release_profile_row(row["id"])
+            if not text.strip():
+                self.store.step(
+                    aid, "био не обновлено: шаблон дал пустой текст",
+                    stage="profile", level="warn", job_id=jid)
+            else:
+                try:
+                    ok_bio = engine.change_bio(text)
+                    if ok_bio is False:
+                        self.store.step(
+                            aid, "био не обновлено: клиент вернул отказ",
+                            stage="profile", level="warn", job_id=jid)
+                    else:
+                        self.store.step(aid, f"био обновлено · {len(text)} симв.",
+                                        stage="profile", job_id=jid)
+                except Exception as exc:  # noqa: BLE001
+                    self.store.step(
+                        aid, f"био не обновлено: {str(exc)[:160]}",
+                        stage="profile", level="warn", job_id=jid)
+                    self._reraise_fatal(exc)
+                    # строка не израсходована — вернём в пул
+                    if row:
+                        self.store.release_profile_row(row["id"])
+        elif bio_on:
+            reason = ("в CSV нет строки с непустым био" if mode == "csv"
+                      else "шаблон био пустой")
+            self.store.step(aid, f"био не обновлено: {reason}",
+                            stage="profile", level="warn", job_id=jid)
 
         # ---- 5. ссылка в шапке профиля (Волна 6) ----
         # Отдельный тумблер: на iOS ссылка ставится и на личный профиль,

@@ -212,6 +212,76 @@ class Step7IosApiTests(unittest.TestCase):
                 self.assertNotIn("android_version", payload)
                 self.assertEqual(payload["_uid"], "123456")
 
+    def test_configure_clips_serializes_explicit_profile_grid_flag(self):
+        for value, expected in ((False, "0"), (True, "1"),
+                                ("0", "0"), ("1", "1")):
+            with self.subTest(show_in_grid=value):
+                client = make_client()
+                client.configure_clips(
+                    "UPLOAD-GRID", "caption",
+                    {"duration_ms": 1000, "duration_sec": 1,
+                     "width": 720, "height": 1280},
+                    show_in_grid=value)
+                call = client.private.calls[-1]
+                self.assertTrue(call["url"].split("?", 1)[0].endswith(
+                    "/api/v1/media/configure_to_clips/"), call["url"])
+                signed = parse_qs(call["data"])["signed_body"][0]
+                payload = json.loads(signed[len("SIGNATURE."):])
+                self.assertEqual(payload["clips_share_preview_to_feed"], expected)
+
+    def test_api_engine_avatar_sends_normalized_jpeg_through_native_client(self):
+        import io
+        import tempfile
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="kraken-native-avatar-") as td:
+            source = Path(td) / "profile.png"
+            Image.new("RGBA", (1600, 1200), (20, 80, 140, 180)).save(source)
+            client = make_client()
+            engine = ApiEngine.__new__(ApiEngine)
+            engine._logged_in = True
+            engine.cl = client
+            engine.save = Mock()
+
+            self.assertTrue(engine.change_avatar(source))
+            calls = client.private.calls
+            self.assertEqual(len(calls), 2, calls)
+            rupload, change = calls
+            self.assertEqual(rupload["method"], "POST")
+            self.assertIn("/rupload_igphoto/", rupload["url"])
+            params = json.loads(rupload["headers"]["X-Instagram-Rupload-Params"])
+            self.assertEqual(params["media_type"], "1")
+            self.assertTrue(params["upload_id"])
+            with Image.open(io.BytesIO(rupload["data"])) as uploaded:
+                self.assertEqual(uploaded.format, "JPEG")
+                self.assertEqual(uploaded.size, (1080, 1080))
+
+            self.assertEqual(change["method"], "POST")
+            self.assertTrue(change["url"].endswith(
+                "/api/v1/accounts/change_profile_picture/"))
+            signed = parse_qs(change["data"])["signed_body"][0]
+            body = json.loads(signed[len("SIGNATURE."):])
+            self.assertEqual(body["upload_id"], params["upload_id"])
+            self.assertEqual(body["use_fbuploader"], "true")
+            engine.save.assert_called_once_with()
+
+    def test_api_engine_avatar_rejects_explicit_client_failure(self):
+        import tempfile
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="kraken-avatar-failure-") as td:
+            source = Path(td) / "profile.png"
+            Image.new("RGB", (128, 128), (20, 80, 140)).save(source)
+            client = SimpleNamespace(change_profile_picture=Mock(return_value=False))
+            engine = ApiEngine.__new__(ApiEngine)
+            engine._logged_in = True
+            engine.cl = client
+            engine.save = Mock()
+
+            with self.assertRaisesRegex(RuntimeError, "клиент вернул отказ"):
+                engine.change_avatar(source)
+            engine.save.assert_not_called()
+
     def test_current_user_to_edit_profile_hydrates_all_fields(self):
         def respond(method, url, kwargs):
             if "/accounts/current_user/" in url:
@@ -246,7 +316,7 @@ class Step7IosApiTests(unittest.TestCase):
         self.assertTrue(engine.change_bio("new bio"))
         engine.cl.account_edit.assert_called_once_with(biography="new bio")
         engine.save.assert_called_once_with()
-        self.assertIn("не изменено", engine.step.call_args.args[0])
+        self.assertIn("совпадает", engine.step.call_args.args[0])
 
     def test_unchanged_biography_skips_edit_profile_post(self):
         def respond(method, url, kwargs):
