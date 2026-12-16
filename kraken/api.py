@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from fastapi import (FastAPI, File, Form, HTTPException, Request,
@@ -21,7 +23,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, checker, folder_picker, media, proxies, tls, updater
+from . import (__version__, checker, folder_picker, media, proxies,
+              proxy_precheck, tls, updater)
 from .media_types import IMAGE_EXT, VIDEO_EXT
 from .process import no_console_kwargs
 from .engines import ENGINES, make_engine
@@ -195,6 +198,12 @@ class ProxyIn(BaseModel):
     dsn: str
     rotate_url: str = ""
     country: str = ""
+
+
+class ProxyCheckIn(BaseModel):
+    text: str = ""
+    timeout_seconds: int = 10
+    concurrency: int = 8
 
 
 class BulkProxies(BaseModel):
@@ -1157,23 +1166,194 @@ def save_settings(body: SettingsIn):
     return res
 
 
+_FFMPEG_CHECK_SENTINEL = "KRAKEN_FFMPEG_CHECK_METADATA_SENTINEL"
+
+
+def _ffmpeg_self_test(ffmpeg: str, ffprobe: str) -> dict:
+    """Encode a 2-second synthetic clip through every built-in filter.
+
+    Input video/audio are generated locally by testsrc2 and sine. The second
+    pass also checks that -map_metadata -1 removes a known source tag. Paths
+    are temporary and the function reports each capability independently.
+    """
+    import tempfile
+
+    checks = {"filters": {"status": "skipped",
+                           "detail": "FFmpeg-проверка не запускалась"},
+              "metadata": {"status": "skipped",
+                            "detail": "проверка метаданных не запускалась"}}
+    if not ffmpeg:
+        checks["filters"] = {"status": "failed",
+                             "detail": "бинарник FFmpeg не найден"}
+        checks["metadata"] = {"status": "skipped",
+                              "detail": "нет входного файла для проверки"}
+        return checks
+
+    def run(cmd: list[str], timeout: int = 60):
+        return subprocess.run(
+            cmd, **no_console_kwargs(capture_output=True, text=True,
+                                    timeout=timeout))
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="kraken-ffmpeg-check-") as raw:
+            root = Path(raw)
+            source, rendered = root / "synthetic-input.mp4", root / "filters-output.mp4"
+            generated = run([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=320x568:r=24:d=2",
+                "-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-map", "0:v:0", "-map", "1:a:0", "-t", "2",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+                "-metadata", f"comment={_FFMPEG_CHECK_SENTINEL}",
+                str(source)], timeout=45)
+            if generated.returncode != 0 or not source.is_file():
+                detail = (generated.stderr or "входной ролик не создан")[-700:]
+                checks["filters"] = {
+                    "status": "failed",
+                    "detail": "не удалось создать testsrc2/sine-вход или "
+                              f"закодировать libx264: {detail}"}
+                checks["metadata"] = {
+                    "status": "skipped",
+                    "detail": "синтетический вход не создан"}
+                return checks
+
+            graph = (
+                "[0:v]noise=alls=2:allf=t+u,"
+                "eq=brightness=0.01:contrast=1.01,"
+                "rotate=0.01:fillcolor=black,"
+                "scale=iw*1.04:ih*1.04,crop=320:568,"
+                "rgbashift=rh=1:bh=-1,unsharp=5:5:0.25:5:5:0,"
+                "scale=288:512:force_original_aspect_ratio=decrease[fg];"
+                "[2:v]scale=320:568:force_original_aspect_ratio=increase,"
+                "crop=320:568,gblur=sigma=2[bg];"
+                "[bg][fg]overlay=(W-w)/2:(H-h)/2[comp];"
+                "[1:v]format=rgba,colorchannelmixer=aa=0.25[ovl];"
+                "[comp][ovl]overlay=(W-w)/2:(H-h)/2:shortest=1,"
+                "format=yuv420p[vout];"
+                "[0:a]atempo=1.01[amain];"
+                "anoisesrc=c=pink:r=48000:a=0.001:d=2[noise];"
+                "[amain][noise]amix=inputs=2:duration=first:"
+                "dropout_transition=0:normalize=0,"
+                "asetpts=PTS-STARTPTS[aout]"
+            )
+            encoded = run([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(source), "-f", "lavfi", "-i",
+                "color=c=red@0.5:s=80x80:r=24:d=2,format=rgba",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x568:r=24:d=2",
+                "-filter_complex", graph,
+                "-map", "[vout]", "-map", "[aout]", "-t", "2",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+                "-map_metadata", "-1", "-map_chapters", "-1",
+                "-shortest", str(rendered)], timeout=60)
+            if encoded.returncode != 0 or not rendered.is_file() \
+                    or rendered.stat().st_size < 2048:
+                detail = (encoded.stderr or "выходной файл не создан")[-900:]
+                checks["filters"] = {
+                    "status": "failed",
+                    "detail": "synthetic render не прошёл: " + detail}
+                checks["metadata"] = {
+                    "status": "skipped",
+                    "detail": "рендер не завершился успешно"}
+                return checks
+
+            checks["filters"] = {
+                "status": "ok",
+                "detail": "testsrc2 + sine · 2 с · noise, eq, rotate, scale/crop, "
+                          "rgbashift, unsharp, gblur, overlay, atempo, anoisesrc, "
+                          "libx264/AAC"}
+
+            if not ffprobe:
+                checks["metadata"] = {
+                    "status": "skipped",
+                    "detail": "ffprobe не найден — очистку нельзя подтвердить"}
+                return checks
+
+            try:
+                before = media.ffprobe_report(source)
+                after = media.ffprobe_report(rendered)
+            except Exception as exc:  # noqa: BLE001
+                checks["metadata"] = {
+                    "status": "failed",
+                    "detail": f"ffprobe не смог проверить синтетические файлы: {exc}"}
+                return checks
+            source_tags = before.get("format_tags") or {}
+            output_tags = after.get("format_tags") or {}
+            sentinel_present = any(
+                str(value) == _FFMPEG_CHECK_SENTINEL
+                for value in source_tags.values())
+            sentinel_removed = not any(
+                str(value) == _FFMPEG_CHECK_SENTINEL
+                for value in output_tags.values())
+            metadata_ok = sentinel_present and sentinel_removed
+            checks["metadata"] = {
+                "status": "ok" if metadata_ok else "failed",
+                "detail": ("контрольный исходный тег обнаружен ffprobe и "
+                           "не попал в выходной файл" if metadata_ok else
+                           "не удалось подтвердить удаление контрольного тега "
+                           f"(вход есть: {sentinel_present}, удалён: "
+                           f"{sentinel_removed})"),
+                "source_tags": source_tags,
+                "output_tags": output_tags,
+            }
+    except subprocess.TimeoutExpired as exc:
+        checks["filters"] = {
+            "status": "failed",
+            "detail": f"synthetic test превысил таймаут {exc.timeout} с"}
+        if checks["metadata"]["status"] == "skipped":
+            checks["metadata"]["detail"] = "проверка прервана таймаутом"
+    except Exception as exc:  # noqa: BLE001
+        checks["filters"] = {"status": "failed", "detail": str(exc)[:700]}
+        if checks["metadata"]["status"] == "skipped":
+            checks["metadata"]["detail"] = "проверка не завершилась"
+    return checks
+
+
 @app.get("/api/uniq/check")
 def uniq_check():
-    """Готов ли встроенный уникализатор (есть ли ffmpeg)."""
-    from . import uniqueizer
-    if not uniqueizer.have_ffmpeg():
-        return {"ok": False, "error": "ffmpeg не найден в PATH. "
-                "Поставь ffmpeg или укажи путь в PATH."}
-    try:
-        import subprocess
-        out = subprocess.run(
-            ["ffmpeg", "-version"],
-            **no_console_kwargs(capture_output=True, text=True,
-                                timeout=10)).stdout
-        ver = out.split("\n")[0] if out else "ffmpeg"
-        return {"ok": True, "version": ver[:80]}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)[:200]}
+    """Проверяет оба бинарника, фильтры, libx264 и очистку тегов."""
+    ffmpeg = media.ffmpeg_path()
+    ffprobe = media._ffprobe_path()
+
+    def inspect_binary(name: str, executable: str) -> dict:
+        if not executable:
+            return {"status": "failed", "detail": f"{name} не найден"}
+        try:
+            result = subprocess.run(
+                [executable, "-version"],
+                **no_console_kwargs(capture_output=True, text=True, timeout=12))
+            if result.returncode != 0:
+                return {"status": "failed",
+                        "detail": (result.stderr or result.stdout or
+                                   "ошибка запуска")[-400:]}
+            first = (result.stdout or result.stderr or "").splitlines()
+            return {"status": "ok",
+                    "detail": first[0][:160] if first else f"{name}: доступен"}
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "failed", "detail": str(exc)[:300]}
+
+    ffmpeg_status = inspect_binary("FFmpeg", ffmpeg)
+    ffprobe_status = inspect_binary("FFprobe", ffprobe)
+    smoke = _ffmpeg_self_test(
+        ffmpeg if ffmpeg_status["status"] == "ok" else "",
+        ffprobe if ffprobe_status["status"] == "ok" else "")
+    checks = [
+        {"id": "ffmpeg", "label": "FFmpeg", **ffmpeg_status},
+        {"id": "ffprobe", "label": "FFprobe", **ffprobe_status},
+        {"id": "filters", "label": "Фильтры видео/аудио и libx264",
+         **smoke["filters"]},
+        {"id": "metadata", "label": "Очистка метаданных",
+         **smoke["metadata"]},
+    ]
+    return {
+        "ok": all(check["status"] == "ok" for check in checks),
+        "checks": checks,
+        "ffmpeg_path": ffmpeg or "",
+        "ffprobe_path": ffprobe or "",
+    }
 
 
 # ================= ЗАДАНИЯ (ЗАЛИВ ПО КОНФИГУРАЦИИ) =================
@@ -1457,16 +1637,27 @@ def _task_runner(tid: int, cfg: dict, account_ids: list[int],
     """Фоновый запуск задания: залив + закрытие задания в конце."""
     try:
         creative_ids = None
+        intro_creative_ids: list[int] = []
+        intro_key = ""
         if preset_id:
             creative_ids = _register_preset_creatives(preset_id, task_id=tid)
             if not creative_ids:
                 store.update_task(tid, status="error", finished_at=time.time())
                 return
+            try:
+                intro_creative_ids, intro_key = _register_preset_intro(
+                    preset_id, task_id=tid)
+            except Exception as exc:  # noqa: BLE001
+                # Intro is optional; leave the regular media queue intact.
+                store.task_log(
+                    tid, "warn",
+                    f"интро пропущено, основная очередь продолжится: {str(exc)[:180]}")
         size = int(preset.get("posts_per_acc") or 0) or None
         res = runner.schedule_batch(
             size=size, account_ids=account_ids or None,
             creative_ids=creative_ids, task_id=tid,
             config_id=int(cfg["id"]), preset_id=preset_id,
+            intro_creative_ids=intro_creative_ids, intro_key=intro_key,
             force_now=force_now)
         created = int(res.get("created") or 0)
         store.update_task(tid, total_count=created or len(account_ids))
@@ -2027,6 +2218,29 @@ def account_list_bulk(lid: int, body: dict | None = None):
 
     return {"added": added, "refreshed": refreshed, "total": total,
             "skipped": skipped, "errors": errors, "sources": by_source}
+
+
+# ================= ПРОВЕРКА ПРОКСИ =================
+
+@app.post("/api/proxy-check/start")
+def proxy_check_start(body: ProxyCheckIn):
+    """Start an independent, in-memory connectivity/Exit IP check job."""
+    try:
+        return proxy_precheck.manager.start(
+            body.text, timeout_seconds=body.timeout_seconds,
+            concurrency=body.concurrency)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(429, str(exc)) from exc
+
+
+@app.get("/api/proxy-check/{job_id}")
+def proxy_check_status(job_id: str):
+    job = proxy_precheck.manager.get(job_id)
+    if job is None:
+        raise HTTPException(404, "проверка не найдена или срок её хранения истёк")
+    return job
 
 
 # ================= СПИСКИ ПРОКСИ =================
@@ -2934,6 +3148,11 @@ def _register_preset_creatives(preset_id: int,
     existing_rows = store.creatives()
     existing_by_path: dict[str, dict] = {}
     for row in existing_rows:
+        # Intro-only records are disabled in the general queue. If a user
+        # later selects the same directory as the main source, register a
+        # separate enabled media row instead of reusing that disabled intro.
+        if str(row.get("source_kind") or "media").lower() == "intro":
+            continue
         raw_path = str(row.get("path") or "")
         if not raw_path:
             continue
@@ -3016,6 +3235,109 @@ def _register_preset_creatives(preset_id: int,
     return ids
 
 
+def _register_preset_intro(preset_id: int,
+                           task_id: int | None = None) -> tuple[list[int], str]:
+    """Register optional intro videos, disabled in the general creative pool.
+
+    Intro rows are made available to the preset scheduler by ID, but remain
+    disabled for ordinary/global batches. The returned key identifies the
+    selected folder so each account only receives its intro once per source.
+    """
+    from . import presets as pmod
+
+    pr = store.preset(int(preset_id))
+    if (not pr or not pmod.flag_is_on(pr.get("intro_on"))
+            or pmod.publication_format(pr) != "reels"):
+        return [], ""
+    raw_folder = str(pr.get("intro_folder") or "").strip()
+    if not raw_folder:
+        return [], ""
+    try:
+        folder = Path(os.path.expandvars(os.path.expanduser(raw_folder))).resolve()
+    except OSError as exc:
+        _media_registration_log(
+            task_id, "warn", f"интро: путь к папке не разобран: {exc}")
+        return [], ""
+    if not folder.is_dir():
+        _media_registration_log(
+            task_id, "warn", f"интро: папка недоступна: {folder}")
+        return [], ""
+
+    folder_key = hashlib.sha256(
+        os.path.normcase(str(folder)).encode("utf-8", errors="surrogatepass")
+    ).hexdigest()
+    files = pmod.folder_files(str(folder), "reels")
+    if not files:
+        return [], ""
+
+    existing_by_path: dict[str, dict] = {}
+    for row in store.creatives():
+        raw_path = str(row.get("path") or "")
+        if not raw_path:
+            continue
+        try:
+            key = str(Path(raw_path).expanduser().resolve())
+        except OSError:
+            key = os.path.abspath(os.path.expanduser(raw_path))
+        existing_by_path[key] = row
+
+    ids: list[int] = []
+    seen: set[str] = set()
+    for item in files:
+        raw_path = str(item.get("path") or "")
+        path = Path(raw_path).expanduser()
+        try:
+            path = path.resolve()
+        except OSError as exc:
+            _media_registration_log(
+                task_id, "warn", f"интро: путь не разобран ({raw_path}): {exc}")
+            continue
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not path.is_file() or path.suffix.lower() not in VIDEO_EXT:
+            continue
+        try:
+            metadata = _probe_creative_metadata(
+                path, task_id=task_id, format_label="intro")
+        except Exception as exc:  # noqa: BLE001
+            _media_registration_log(
+                task_id, "warn",
+                f"интро: метаданные {path.name} не получены: {str(exc)[:180]}")
+            continue
+
+        existing = existing_by_path.get(key)
+        if existing:
+            refreshed = {
+                "duration": metadata["duration"] or float(existing.get("duration") or 0),
+                "width": metadata["width"] or int(existing.get("width") or 0),
+                "height": metadata["height"] or int(existing.get("height") or 0),
+                "size_mb": metadata["size_mb"] or float(existing.get("size_mb") or 0),
+            }
+            store.update_creative(int(existing["id"]), **refreshed)
+            ids.append(int(existing["id"]))
+            continue
+
+        file_key = hashlib.sha256(
+            key.encode("utf-8", errors="surrogatepass")).hexdigest()
+        cid = store.add_creative(
+            filename=str(item.get("filename") or path.name),
+            path=str(path),
+            file_hash=f"preset:intro:{preset_id}:{file_key}",
+            caption=pr.get("caption") or "",
+            enabled=0, source_kind="intro", **metadata)
+        if cid:
+            ids.append(int(cid))
+            existing_by_path[key] = {"id": int(cid), **metadata,
+                                     "path": str(path),
+                                     "source_kind": "intro", "enabled": 0}
+        else:
+            _media_registration_log(
+                task_id, "warn", f"интро: файл не зарегистрирован: {path}")
+    return (ids, folder_key) if ids else ([], "")
+
+
 @app.post("/api/batch/run")
 async def batch_run(body: BatchRunIn | None = None, size: int | None = None):
     """Залив пачки. account_ids пустой = все активные аккаунты."""
@@ -3039,6 +3361,8 @@ async def batch_run(body: BatchRunIn | None = None, size: int | None = None):
             extra["accounts_source"] = "конфигурация"
 
     creative_ids = None
+    intro_creative_ids: list[int] = []
+    intro_key = ""
     preset = store.preset(int(preset_id)) if preset_id else {}
     preset = preset or {}
     selected = [account for account in store.accounts(only_enabled=True)
@@ -3098,6 +3422,16 @@ async def batch_run(body: BatchRunIn | None = None, size: int | None = None):
         extra["preset_files"] = len(creative_ids)
         size = size or (body.size if body else None) or \
             int(preset.get("posts_per_acc") or 0) or None
+        try:
+            intro_creative_ids, intro_key = await asyncio.to_thread(
+                _register_preset_intro, preset_id, task_id)
+        except Exception as exc:  # noqa: BLE001
+            # Intro is optional: a registration problem must not change the
+            # regular queue or abort a valid preset run.
+            if task_id:
+                store.task_log(
+                    task_id, "warn",
+                    f"интро пропущено, основная очередь продолжится: {str(exc)[:180]}")
 
     try:
         res = await asyncio.to_thread(
@@ -3105,7 +3439,8 @@ async def batch_run(body: BatchRunIn | None = None, size: int | None = None):
             size=(body.size if body and body.size else size),
             account_ids=ids or None,
             creative_ids=creative_ids,
-            task_id=task_id, config_id=config_id, preset_id=preset_id)
+            task_id=task_id, config_id=config_id, preset_id=preset_id,
+            intro_creative_ids=intro_creative_ids, intro_key=intro_key)
     except Exception as exc:  # noqa: BLE001
         if task_id:
             store.task_log(task_id, "error",
@@ -3226,6 +3561,7 @@ class PickFolderIn(BaseModel):
 
 _PICK_TITLES = {
     "video_folder": "Папка с видео",
+    "intro_folder": "Папка с интро-видео",
     "story_folder": "Папка со сторис",
     "avatar_folder": "Папка с аватарками",
     "photo_folder": "Папка с фото",
@@ -4129,24 +4465,26 @@ class PresetIn(BaseModel):
     cover_on: int = 0
     covers_per_acc: int = 0
     delete_covers: int = 0
-    uniq_on: int = 0
+    uniq_on: int = 1
     uniq_policy: str = "always"
     # встроенная уникализация ffmpeg
     uniq_mode: str = "builtin"
     uniq_meta: int = 1
     uniq_noise: int = 1
     uniq_color: int = 1
+    uniq_rgbshift: int = 1
     warmup_on: int = 1
     # новые поля: пресет указывает на папки на диске
     video_folder: str = ""
+    intro_on: int = 0
+    intro_folder: str = ""
     cover_folder: str = ""
     story_folder: str = ""
     # фото-посты и карусели: своя папка + число слайдов
     photo_folder: str = ""
     slides_count: int = 1
-    # подложки 9:16 и глубокий 4-слойный конвейер
+    # подложка и оверлей — дополнительные параметры FFmpeg
     bg_folder: str = ""
-    deep_uniq: int = 0
     # параметры подложки (рамка вокруг ролика)
     bg_on: int = 0
     bg_scale: int = 90          # масштаб ролика поверх фона, 85–95%
@@ -4154,9 +4492,8 @@ class PresetIn(BaseModel):
     bg_dark: int = 10           # затемнение фона, 0–50%
     # статический оверлей: размер, позиция и прозрачность фиксированы
     overlay_folder: str = ""
-    overlay_on: int = 0
-    delete_render_assets: int = 0
-    overlay_opacity: int = 100  # 0–100%
+    overlay_on: int = 1
+    overlay_opacity: int = 25  # 0–100%
     overlay_scale: int = 100    # 5–200%
     overlay_pos: str = "center"  # center | full | custom
     overlay_x: int = 0
@@ -4165,6 +4502,8 @@ class PresetIn(BaseModel):
     uniq_rotate: int = 1
     uniq_speed: int = 1
     uniq_audio: int = 1
+    delete_bg_used: int = 0
+    delete_overlay_used: int = 0
     # явный тумблер обложек: единственный выключатель кастомного превью
     cover_enabled: int = 0
     shuffle_files: int = 0
@@ -4311,23 +4650,25 @@ def _preset_fields(body: PresetIn) -> dict:
         "delete_used": 1 if body.delete_used else 0,
         "covers_per_acc": max(0, int(body.covers_per_acc or 0)),
         "delete_covers": 1 if body.delete_covers else 0,
-        "uniq_on": 1 if body.uniq_on else 0,
+        "uniq_on": 1 if flag_is_on(body.uniq_on) else 0,
         "uniq_policy": body.uniq_policy or "always",
         "uniq_mode": body.uniq_mode if body.uniq_mode in (
             "builtin", "command", "python") else "builtin",
-        "uniq_meta": 1 if body.uniq_meta else 0,
-        "uniq_noise": 1 if body.uniq_noise else 0,
-        "uniq_color": 1 if body.uniq_color else 0,
+        "uniq_meta": 1 if flag_is_on(body.uniq_meta) else 0,
+        "uniq_noise": 1 if flag_is_on(body.uniq_noise) else 0,
+        "uniq_color": 1 if flag_is_on(body.uniq_color) else 0,
+        "uniq_rgbshift": 1 if flag_is_on(body.uniq_rgbshift) else 0,
         "warmup_on": 1 if body.warmup_on else 0,
         "video_folder": (body.video_folder or "").strip(),
+        "intro_on": 1 if flag_is_on(body.intro_on) else 0,
+        "intro_folder": (body.intro_folder or "").strip(),
         "cover_folder": (body.cover_folder or "").strip(),
         "story_folder": (body.story_folder or "").strip(),
         # фото-посты/карусели — своя папка, чтобы видео и фото не смешивались
         "photo_folder": (body.photo_folder or "").strip(),
         "slides_count": max(1, min(10, int(body.slides_count or 1))),
-        # подложки 9:16 + глубокий 4-слойный конвейер
+        # подложка 9:16
         "bg_folder": (body.bg_folder or "").strip(),
-        "deep_uniq": 1 if body.deep_uniq else 0,
         # --- подложка 9:16 ---
         # Тумблер уважаем всегда. Раньше здесь стояло «без папки в ЭТОМ
         # ЖЕ запросе подложку не включать», и PUT одного bg_on=1
@@ -4335,7 +4676,7 @@ def _preset_fields(body: PresetIn) -> dict:
         # Проверка «есть ли папка» уже сделана в эндпоинте превью и в
         # воркере (там с предупреждением в лог), дублировать её здесь и
         # молча гаснуть тумблером нельзя.
-        "bg_on": 1 if body.bg_on else 0,
+        "bg_on": 1 if flag_is_on(body.bg_on) else 0,
         "bg_scale": max(85, min(95, int(body.bg_scale or 90))),
         "bg_blur": max(0, min(50, int(body.bg_blur if body.bg_blur is not None else 26))),
         "bg_dark": max(0, min(50, int(body.bg_dark if body.bg_dark is not None else 10))),
@@ -4343,10 +4684,9 @@ def _preset_fields(body: PresetIn) -> dict:
         "overlay_folder": (body.overlay_folder or "").strip(),
         # то же правило: тумблер не гаснет из-за отсутствия папки
         # в конкретном запросе
-        "overlay_on": 1 if body.overlay_on else 0,
-        "delete_render_assets": 1 if body.delete_render_assets else 0,
+        "overlay_on": 1 if flag_is_on(body.overlay_on) else 0,
         "overlay_opacity": max(0, min(100, int(body.overlay_opacity
-                                              if body.overlay_opacity is not None else 100))),
+                                              if body.overlay_opacity is not None else 25))),
         "overlay_scale": max(5, min(200, int(body.overlay_scale
                                             if body.overlay_scale is not None else 100))),
         # ВАЖНО: список должен совпадать с селектом в интерфейсе и с
@@ -4361,9 +4701,11 @@ def _preset_fields(body: PresetIn) -> dict:
         "overlay_x": int(body.overlay_x or 0),
         "overlay_y": int(body.overlay_y or 0),
         # --- слои уникализации ---
-        "uniq_rotate": 1 if body.uniq_rotate else 0,
-        "uniq_speed": 1 if body.uniq_speed else 0,
-        "uniq_audio": 1 if body.uniq_audio else 0,
+        "uniq_rotate": 1 if flag_is_on(body.uniq_rotate) else 0,
+        "uniq_speed": 1 if flag_is_on(body.uniq_speed) else 0,
+        "uniq_audio": 1 if flag_is_on(body.uniq_audio) else 0,
+        "delete_bg_used": 1 if flag_is_on(body.delete_bg_used) else 0,
+        "delete_overlay_used": 1 if flag_is_on(body.delete_overlay_used) else 0,
         # --- обложки: явный тумблер ---
         # cover_enabled = «Ставить свою обложку». При выключенном
         # кастомная обложка не ставится вообще; cover_on оставлен для
@@ -4623,18 +4965,121 @@ async def preset_generate_backgrounds(body: BgGenIn):
             "sample": [Path(x).name for x in made[:5]]}
 
 
+_PREVIEW_FILES: dict[str, Path] = {}
+_PREVIEW_FILES_LOCK = threading.Lock()
+
+
+_APP_EXPORT_TAGS = {
+    "make", "model", "software", "creation_time",
+    "com.apple.quicktime.creationdate",
+}
+_CONTAINER_GENERATED_TAGS = {
+    "encoder", "major_brand", "minor_version", "compatible_brands",
+}
+
+
+def _preview_metadata_report(before: dict, after: dict,
+                             *, metadata_rewrite: bool) -> dict:
+    """Compare actual ffprobe container tags, accounting for muxer-owned tags."""
+    source_tags = dict(before.get("format_tags") or {})
+    output_tags = dict(after.get("format_tags") or {})
+    source_norm = {str(key).casefold(): (str(key), str(value))
+                   for key, value in source_tags.items()}
+    output_norm = {str(key).casefold(): (str(key), str(value))
+                   for key, value in output_tags.items()}
+    removed, replaced, regenerated, retained = [], [], [], []
+    for normalized, (key, value) in source_norm.items():
+        current = output_norm.get(normalized)
+        item = {"key": key, "before": value,
+                "after": current[1] if current else None}
+        if current is None:
+            removed.append(item)
+        elif current[1] != value:
+            replaced.append(item)
+        elif normalized in _CONTAINER_GENERATED_TAGS:
+            regenerated.append({**item, "reason": "тег контейнера/мультиплексора"})
+        elif metadata_rewrite and normalized in _APP_EXPORT_TAGS:
+            regenerated.append({**item, "reason": "задан политикой экспорта KRAKEN"})
+        else:
+            retained.append(item)
+    return {
+        "source_tags": source_tags,
+        "output_tags": output_tags,
+        "removed": removed,
+        "replaced": replaced,
+        "regenerated": regenerated,
+        "retained": retained,
+        "clean": not retained,
+    }
+
+
+def _preview_technical_report(source: Path, output: Path,
+                              *, metadata_rewrite: bool) -> dict:
+    """Build before/after details strictly from ffprobe plus explicit checks."""
+    try:
+        before = media.ffprobe_report(source)
+        after = media.ffprobe_report(output)
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "error": str(exc)[:500]}
+
+    metadata = _preview_metadata_report(
+        before, after, metadata_rewrite=metadata_rewrite)
+    video = after.get("video") or {}
+    audio = after.get("audio") or {}
+    video_duration = video.get("duration_seconds")
+    audio_duration = audio.get("duration_seconds")
+    delta = (abs(float(video_duration) - float(audio_duration))
+             if video_duration is not None and audio_duration is not None
+             else None)
+    sync_tolerance = 0.1
+    sync = {
+        "available": delta is not None,
+        "video_duration_seconds": video_duration,
+        "audio_duration_seconds": audio_duration,
+        "delta_seconds": delta,
+        "tolerance_seconds": sync_tolerance,
+        "ok": delta is not None and delta <= sync_tolerance,
+    }
+
+    duration = (after.get("container_duration_seconds")
+                or video.get("duration_seconds") or 0)
+    borders = media.detect_black_borders(
+        output, duration=float(duration or 0),
+        width=int(video.get("width") or 0),
+        height=int(video.get("height") or 0), samples=3)
+    return {
+        "available": True,
+        "before": before,
+        "after": after,
+        "metadata": metadata,
+        "av_sync": sync,
+        "black_borders": borders,
+    }
+
+
 class PreviewIn(BaseModel):
     preset_id: int = 0
     kind: str = "video"          # video | photo
     # Поля ниже перекрывают пресет: интерфейс присылает ровно то, что
     # человек видит в форме, даже если он ещё не нажал «Сохранить».
-    source: str = ""
-    bg_folder: str = ""
-    deep_uniq: int = 0
-    # Оверлей: раньше эти поля не приходили вовсе, и тестовый образец
-    # собирался без оверлея даже при включённом тумблере.
+    source: str | None = None
+    uniq_on: int = -1
+    uniq_mode: str = ""
+    uniq_meta: int = -1
+    uniq_noise: int = -1
+    uniq_color: int = -1
+    uniq_rgbshift: int = -1
+    uniq_rotate: int = -1
+    uniq_speed: int = -1
+    uniq_audio: int = -1
+    bg_folder: str | None = None
+    bg_on: int = -1               # -1 = «как в пресете»
+    bg_scale: float = -1.0
+    bg_blur: float = -1.0
+    bg_dark: float = -1.0
+    # Оверлей: параметры формы перекрывают сохранённые значения.
     overlay_on: int = -1          # -1 = «как в пресете»
-    overlay_folder: str = ""
+    overlay_folder: str | None = None
     overlay_scale: float = -1.0
     overlay_opacity: float = -1.0
     overlay_pos: str = ""
@@ -4645,10 +5090,11 @@ class PreviewIn(BaseModel):
 @app.post("/api/presets/preview")
 async def preset_preview(body: PreviewIn):
     """
-    «Сделать 1 тестовый образец»: прогоняет ОДИН файл через тот же
-    конвейер, что и пачка, и кладёт результат в data/preview_test.*.
+    Генерирует случайный тестовый образец из папки пресета.
 
-    Нужен, чтобы посмотреть качество глазами до запуска 20 постов.
+    Видео сохраняется во временный файл, доступный встроенному плееру по
+    одноразовому preview_id; закрытие панели удаляет этот файл. Параметры
+    обработки берутся из пресета с учётом значений текущей формы.
     """
     from . import deep_unique as dq
     from . import photo_uniqueizer as pu
@@ -4665,7 +5111,9 @@ async def preset_preview(body: PreviewIn):
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if body.kind == "photo":
-        folder = (body.source or pres.get("photo_folder") or "").strip()
+        folder = folder_picker.normalize(
+            body.source if body.source is not None
+            else pres.get("photo_folder") or "")
         files = sorted(Path(folder).glob("*")) if folder else []
         files = [f for f in files if f.suffix.lower() in IMAGE_EXT]
         if not files:
@@ -4681,51 +5129,81 @@ async def preset_preview(body: PreviewIn):
     # Раньше здесь стоял `glob("*.mp4")` — все .mov/.m4v/.avi/.mkv из
     # папки молча выпадали, а файл с двойным расширением (clip.mp4.jpg)
     # мог уехать в конвейер как «видео». Теперь — единый список видео.
-    folder = (body.source or pres.get("video_folder") or "").strip()
+    folder = folder_picker.normalize(
+        body.source if body.source is not None
+        else pres.get("video_folder") or "")
     files = sorted(p for p in Path(folder).glob("*")
                    if p.is_file() and p.suffix.lower() in VIDEO_EXT) if folder else []
     if not files:
         raise HTTPException(400, "в папке с видео нет видеофайлов "
                                  "(.mp4/.mov/.m4v/.avi/.mkv/.webm): "
                                  f"{folder or '—'}")
-    dst = out_dir / "preview_test.mp4"
+    source_file = random.choice(files)
+    preview_id = uuid.uuid4().hex
+    dst = out_dir / f"preview_{preview_id}.mp4"
+
+    from .worker import _deep_opts
+    opts = _deep_opts(pres)
+    preset_uniq = str(pres.get("uniq_on", 1) or 0).strip().casefold() in (
+        "1", "true", "yes", "on")
+    uniq_on = bool(body.uniq_on) if body.uniq_on >= 0 else preset_uniq
+    uniq_mode = str(body.uniq_mode or pres.get("uniq_mode") or "builtin").strip()
+    if uniq_on and uniq_mode != "builtin":
+        raise HTTPException(
+            400, "тестовый образец поддерживает встроенный режим FFmpeg; "
+                 f"в пресете выбран uniq_mode={uniq_mode!r}")
 
     # ── ПОДЛОЖКА ──
     bg = ""
-    bgf = (body.bg_folder or pres.get("bg_folder") or "").strip()
-    if bgf and Path(bgf).is_dir():
-        cands = sorted(Path(bgf).glob("*.jpg")) + sorted(Path(bgf).glob("*.png"))
-        bg = str(cands[0]) if cands else ""
+    bgf = folder_picker.normalize(
+        body.bg_folder if body.bg_folder is not None
+        else pres.get("bg_folder") or "")
+    bg_wanted = (bool(body.bg_on) if body.bg_on >= 0
+                 else bool(pres.get("bg_on")))
+    if uniq_on and bgf and bg_wanted and Path(bgf).expanduser().is_dir():
+        cands = sorted(p for p in Path(bgf).expanduser().iterdir()
+                       if p.is_file() and p.suffix.lower() in IMAGE_EXT)
+        bg = str(random.choice(cands)) if cands else ""
 
     # ── ОВЕРЛЕЙ ──
-    # ГЛАВНАЯ ПРИЧИНА БАГА: здесь оверлей не собирался ВООБЩЕ, а
-    # dq.process() вызывался без opts. Тестовый образец поэтому всегда
-    # выходил только с подложкой, хотя в пресете оверлей включён.
     ov = ""
-    ovf = (body.overlay_folder or pres.get("overlay_folder") or "").strip()
+    ovf = folder_picker.normalize(
+        body.overlay_folder if body.overlay_folder is not None
+        else pres.get("overlay_folder") or "")
     ov_wanted = (body.overlay_on >= 0 and bool(body.overlay_on)) or \
                 (body.overlay_on < 0 and bool(pres.get("overlay_on")))
-    if ovf and ov_wanted and Path(ovf).expanduser().is_dir():
-        cands = []
-        for ext in ("*.png", "*.webp", "*.mp4", "*.mov", "*.jpg", "*.jpeg"):
-            cands += sorted(Path(ovf).expanduser().glob(ext))
-        cands = [c for c in cands if c.is_file()]
+    if uniq_on and ovf and ov_wanted and Path(ovf).expanduser().is_dir():
+        cands = sorted(
+            p for p in Path(ovf).expanduser().iterdir()
+            if p.is_file() and p.suffix.lower() in (IMAGE_EXT | VIDEO_EXT))
         if cands:
-            ov = str(cands[0])
+            ov = str(random.choice(cands))
         else:
             store.log(None, "warn",
-                      f"оверлей включён, но в папке нет файлов "
-                      f"(.png/.webp/.mp4/.mov): {ovf}")
-    elif ov_wanted and not ovf:
+                      f"оверлей включён, но в папке нет картинок или "
+                      f"видео: {ovf}")
+    elif uniq_on and ov_wanted and not ovf:
         store.log(None, "warn", "оверлей включён, но папка с оверлеями "
                                 "не выбрана")
 
-    # ── настройки слоёв: пресет + то, что прислал интерфейс ──
-    from .worker import _deep_opts
-    opts = _deep_opts(pres)
-    # поля формы перекрывают пресет (человек мог ещё не нажать «Сохранить»)
-    if body.bg_folder:
-        opts["bg_on"] = 1 if Path(body.bg_folder).expanduser().is_dir() else 0
+    # Настройки формы перекрывают значения пресета, даже если сохранение
+    # поля ещё выполняется параллельно.
+    for field, option in (
+            ("uniq_meta", "meta"), ("uniq_noise", "noise"),
+            ("uniq_color", "color"), ("uniq_rgbshift", "rgbshift"),
+            ("uniq_rotate", "rotate"), ("uniq_speed", "speed"),
+            ("uniq_audio", "audio_on")):
+        value = getattr(body, field)
+        if value >= 0:
+            opts[option] = int(bool(value))
+    if body.bg_on >= 0:
+        opts["bg_on"] = int(bool(body.bg_on))
+    if body.bg_scale >= 0:
+        opts["bg_scale"] = float(body.bg_scale)
+    if body.bg_blur >= 0:
+        opts["bg_blur"] = float(body.bg_blur)
+    if body.bg_dark >= 0:
+        opts["bg_dark"] = float(body.bg_dark)
     if body.overlay_on >= 0:
         opts["overlay_on"] = int(bool(body.overlay_on))
     if body.overlay_scale >= 0:
@@ -4738,39 +5216,159 @@ async def preset_preview(body: PreviewIn):
         opts["overlay_x"] = int(body.overlay_x)
     if body.overlay_y >= 0:
         opts["overlay_y"] = int(body.overlay_y)
-    if body.deep_uniq:
-        opts.setdefault("deep_uniq", 1)
-    # подложки/оверлея нет — соответствующий слой не включаем
+    # Нет выбранного ресурса — соответствующий слой не добавляем.
     if not bg:
         opts["bg_on"] = 0
     if not ov:
         opts["overlay_on"] = 0
 
     try:
-        res = await asyncio.to_thread(
-            dq.process, files[0], dst,
-            bg_image=Path(bg) if bg else None,
-            overlay_file=Path(ov) if ov else None,
-            opts=opts)
+        if uniq_on:
+            res = await asyncio.to_thread(
+                dq.process, source_file, dst,
+                bg_image=Path(bg) if bg else None,
+                overlay_file=Path(ov) if ov else None,
+                opts=opts)
+            if not isinstance(res, dict) or not res.get("ok"):
+                raise RuntimeError("FFmpeg не подтвердил успешный рендер")
+        else:
+            started = time.time()
+            await asyncio.to_thread(shutil.copy2, source_file, dst)
+            res = {"ok": True,
+                   "mode": "уникализация выключена — копия без обработки",
+                   "seconds": round(time.time() - started, 1),
+                   "layers": [], "used_bg": False, "used_overlay": False,
+                   "command": [], "command_display": "Копирование исходного файла"}
     except Exception as exc:  # noqa: BLE001
+        try:
+            if dst.exists():
+                dst.unlink()
+        except OSError:
+            pass
         raise HTTPException(500, f"образец не собрался: {exc}") from exc
 
-    # строка статуса: видно и подложку, и КАКОЙ ИМЕННО файл оверлея лёг
+    # Показываем только те файлы, которые реально подключились к графу.
+    used_bg = bg if res.get("used_bg") else ""
+    used_overlay = ov if res.get("used_overlay") else ""
     status_line = res.get("mode", "")
-    if ov:
-        status_line += (f" · оверлей {Path(ov).name} "
-                        f"({opts.get('overlay_opacity', 100):g}%)")
-    if bg:
-        status_line += f" · фон {Path(bg).name}"
+    if used_overlay:
+        status_line += (f" · оверлей {Path(used_overlay).name} "
+                        f"({opts.get('overlay_opacity', 25):g}%)")
+    if used_bg:
+        status_line += f" · фон {Path(used_bg).name}"
+
+    technical_report = await asyncio.to_thread(
+        _preview_technical_report, source_file, dst,
+        metadata_rewrite=bool(opts.get("meta", 1)) and uniq_on)
+    with _PREVIEW_FILES_LOCK:
+        _PREVIEW_FILES[preview_id] = dst
+
     store.log(None, "info", f"тестовый образец: {dst.name} "
-                            f"({status_line}, {res['seconds']}с)")
-    return {"ok": True, "path": str(dst), "out": str(dst),
+                            f"({status_line}, {res.get('seconds', 0)}с)")
+    return {"ok": True, "preview_id": preview_id,
+            "video_url": f"/api/presets/preview/{preview_id}/video",
+            "path": str(dst), "out": str(dst), "output": dst.name,
             "mode": res.get("mode", ""), "status_line": status_line,
-            "overlay": Path(ov).name if ov else "",
-            "overlay_path": ov, "bg": Path(bg).name if bg else "",
-            "bg_path": bg, "layers": res.get("layers", []),
+            "overlay": Path(used_overlay).name if used_overlay else "",
+            "overlay_path": used_overlay,
+            "bg": Path(used_bg).name if used_bg else "",
+            "bg_path": used_bg, "layers": res.get("layers", []),
             "seconds": res.get("seconds", 0),
-            "detail": res, "source": files[0].name}
+            "detail": res, "source": source_file.name,
+            "technical_report": technical_report}
+
+
+def _preview_path(preview_id: str) -> Path:
+    if (len(preview_id) != 32
+            or any(char not in "0123456789abcdef" for char in preview_id)):
+        raise HTTPException(404, "предпросмотр не найден")
+    with _PREVIEW_FILES_LOCK:
+        path = _PREVIEW_FILES.get(preview_id)
+    if not path or not path.is_file():
+        raise HTTPException(404, "файл предпросмотра уже освобождён")
+    return path
+
+
+@app.get("/api/presets/preview/{preview_id}/video")
+def preset_preview_video(preview_id: str):
+    """Serve a registered preview file inline; Starlette supports byte ranges."""
+    path = _preview_path(preview_id)
+    return FileResponse(
+        path, media_type="video/mp4",
+        headers={"Cache-Control": "no-store", "Accept-Ranges": "bytes"})
+
+
+@app.post("/api/presets/preview/{preview_id}/open-folder")
+def preset_preview_open_folder(preview_id: str):
+    """Open the system file manager on the generated sample."""
+    path = _preview_path(preview_id).resolve()
+    try:
+        if os.name == "nt":
+            subprocess.Popen(["explorer.exe", "/select,", str(path)],
+                             **no_console_kwargs(show_gui=True))
+            selected = True
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(path)],
+                             **no_console_kwargs())
+            selected = True
+        else:
+            selected = False
+            managers = (
+                ("nautilus", ["--select", str(path)]),
+                ("dolphin", ["--select", str(path)]),
+                ("caja", ["--select", str(path)]),
+            )
+            for executable, args in managers:
+                found = shutil.which(executable)
+                if found:
+                    subprocess.Popen([found, *args], **no_console_kwargs())
+                    selected = True
+                    break
+            if not selected:
+                opener = shutil.which("xdg-open")
+                if not opener:
+                    raise FileNotFoundError("не найден системный файловый менеджер")
+                subprocess.Popen([opener, str(path.parent)],
+                                 **no_console_kwargs())
+    except OSError as exc:
+        raise HTTPException(500, f"не удалось открыть папку: {exc}") from exc
+    return {"ok": True, "selected": selected,
+            "message": ("файл выделен" if selected else
+                        "открыта папка с видео; этот файловый менеджер "
+                        "не поддерживает выделение")}
+
+
+@app.delete("/api/presets/preview/{preview_id}")
+def preset_preview_close(preview_id: str):
+    """Release the sample produced for the preview panel."""
+    if (len(preview_id) != 32
+            or any(char not in "0123456789abcdef" for char in preview_id)):
+        raise HTTPException(404, "предпросмотр не найден")
+    with _PREVIEW_FILES_LOCK:
+        path = _PREVIEW_FILES.get(preview_id)
+    if not path:
+        return {"ok": True, "deleted": False}
+    root = TMP_DIR.resolve()
+    try:
+        resolved = path.resolve()
+        if resolved.parent != root:
+            raise HTTPException(403, "нельзя удалить файл вне временной папки")
+        for attempt in range(5):
+            try:
+                resolved.unlink(missing_ok=True)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.1)
+    except OSError as exc:
+        # Сохраняем регистрационную запись, чтобы закрытие можно было
+        # повторить после освобождения файла плеером или файловой системой.
+        raise HTTPException(500, f"не удалось освободить образец: {exc}") from exc
+    with _PREVIEW_FILES_LOCK:
+        if _PREVIEW_FILES.get(preview_id) == path:
+            _PREVIEW_FILES.pop(preview_id, None)
+    return {"ok": True, "deleted": True}
 
 
 @app.get("/api/presets/folder-field")
@@ -4865,7 +5463,10 @@ async def preset_update(pid: int, request: Request):
         raise HTTPException(400, "нечего обновлять")
     preset_columns = {row["name"] for row in store._all(
         "PRAGMA table_info(presets)")}
-    allowed = preset_columns - {"id", "created_at", "updated_at"}
+    # Deprecated storage columns: old presets are migrated to the current
+    # independent controls, but these legacy switches are no longer writable.
+    allowed = preset_columns - {"id", "created_at", "updated_at",
+                               "deep_uniq", "delete_render_assets"}
     unknown = sorted(set(incoming) - allowed)
     if unknown:
         raise HTTPException(400, "неизвестные поля пресета: "
@@ -4999,6 +5600,7 @@ class FolderCheckIn(BaseModel):
 # какие расширения считать для каждого поля
 _FIELD_EXT = {
     "video_folder": ("videos",),
+    "intro_folder": ("videos",),
     "story_folder": ("photos", "videos"),
     "story_cover_folder": ("photos",),
     "avatar_folder": ("photos",),

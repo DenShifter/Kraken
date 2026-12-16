@@ -10,9 +10,9 @@ KRAKEN · глубокая уникализация видео (4 слоя, ур
 Здесь четыре независимых слоя, каждый меняет свой уровень восприятия:
 
   1. ВИЗУАЛЬНЫЙ
-     • микро-поворот 0.35°–0.85° с компенсирующим авто-зумом
-       (или подложка-фон 9:16 с масштабом ролика 86–94%);
-     • сдвиг скорости 0.975x–1.025x — меняет тайминги кадров;
+     • микро-поворот 0.35°–0.75° с компенсирующим авто-зумом
+       и crop до исходного размера (подложка 9:16 — отдельный слой);
+     • сдвиг скорости 0.98x–1.02x — меняет тайминги кадров;
      • деликатная цветокоррекция eq + colorbalance;
      • невидимый шум + лёгкий unsharp, чтобы ролик НЕ мылился.
 
@@ -44,6 +44,7 @@ import logging
 import math
 import random
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -137,7 +138,8 @@ def probe_streams(path: Path) -> dict:
     `ffmpeg -i` печатает ту же информацию в stderr и есть всегда.
     """
     info = {"has_audio": False, "has_video": False,
-            "width": 1080, "height": 1920, "duration": 0.0}
+            "width": 1080, "height": 1920, "duration": 0.0,
+            "audio_sample_rate": 44100}
     try:
         res = subprocess.run(
             [ffmpeg_path() or "ffmpeg", "-hide_banner", "-i", str(path)],
@@ -152,6 +154,9 @@ def probe_streams(path: Path) -> dict:
             continue
         if "audio:" in low:
             info["has_audio"] = True
+            rate = __import__("re").search(r"\b(\d{4,6})\s*Hz\b", line)
+            if rate:
+                info["audio_sample_rate"] = int(rate.group(1))
         if "video:" in low:
             info["has_video"] = True
             m = __import__("re").search(r"(\d{2,5})x(\d{2,5})", line)
@@ -189,7 +194,7 @@ def _overlay_static_args(opts: dict, w: int, h: int) -> tuple[str, str]:
 
     Возвращает (фильтр-для-подготовки-оверлея, x:y для overlay).
     """
-    opacity = max(0.0, min(1.0, float(opts.get("overlay_opacity", 100)) / 100))
+    opacity = max(0.0, min(1.0, float(opts.get("overlay_opacity", 25)) / 100))
     scale = max(0.05, min(2.0, float(opts.get("overlay_scale", 100)) / 100))
     pos = (opts.get("overlay_pos") or "center").lower()
     ox = int(opts.get("overlay_x", 0) or 0)
@@ -211,7 +216,6 @@ def _overlay_static_args(opts: dict, w: int, h: int) -> tuple[str, str]:
     # Раньше поддерживались только center и full, а top/bottom/*-left/
     # *-right молча падали в «0:0» — оверлей всегда липнул к верхнему
     # левому углу, и выбор позиции в интерфейсе ни на что не влиял.
-    W, H = w, h
     if pos in ("full", "stretch"):
         return prep, "0:0"
     if pos == "center":
@@ -248,77 +252,76 @@ def build_visual_filter(rng: random.Random, *, w: int, h: int,
                         overlay_file: str = "",
                         opts: dict | None = None
                         ) -> tuple[str, str, dict]:
-    """
-    Собирает визуальный граф. Возвращает (фильтр, метка, входы).
-
-    opts — настройки пресета. Ключи (все необязательные):
-      rotate        1/0  микро-поворот + авто-зум
-      speed         1/0  микро-сдвиг скорости
-      color         1/0  цветокоррекция + зерно + резкость
-      bg_on         1/0  подложка 9:16
-      bg_scale      85..95  масштаб ролика поверх фона, %
-      bg_blur       0..50   размытие фона
-      bg_dark       0..50   затемнение фона, %
-      overlay_on    1/0  статический оверлей
-      overlay_opacity / overlay_scale / overlay_pos / overlay_x / overlay_y
-
-    Каждый слой можно выключить тумблером: раньше конвейер был
-    монолитным, и «лёгкий шум» нельзя было отключить, не отключая весь
-    ffmpeg-блок.
-    """
+    """Собрать видео-граф; каждый слой управляется своим флагом opts."""
     o = dict(opts or {})
     on = lambda k, d=1: bool(int(o.get(k, d) or 0))  # noqa: E731
 
-    angle = rng.uniform(0.35, 0.80)
+    angle = rng.uniform(0.35, 0.75)
     theta = math.radians(angle)
-    speed = rng.uniform(0.975, 1.025)
+    rotate_on = bool(use_rotate) and on("rotate", 1)
+    # speed — реальная скорость воспроизведения; PTS видео и atempo аудио
+    # используют взаимно обратные коэффициенты, чтобы сохранить A/V sync.
+    speed = rng.uniform(0.98, 1.02) if on("speed", 1) else 1.0
+    pts_factor = 1.0 / speed
 
     parts: list[str] = []
     inputs: dict = {"bg": None, "overlay": None}
     next_idx = 1
+    foreground = "[0:v]"
+    if rotate_on:
+        # Малый случайный сдвиг crop (до 0.5% кадра) сохраняет целевой
+        # размер, но не фиксирует все копии на одном и том же пиксельном
+        # окне. Ограничиваем его чётными числами для yuv420p.
+        max_dx = (int(w * 0.005) // 2) * 2
+        max_dy = (int(h * 0.005) // 2) * 2
+        if w >= 256 and max_dx == 0:
+            max_dx = 2
+        if h >= 256 and max_dy == 0:
+            max_dy = 2
+        dx = rng.choice(tuple(range(-max_dx, max_dx + 1, 2))) if max_dx else 0
+        dy = rng.choice(tuple(range(-max_dy, max_dy + 1, 2))) if max_dy else 0
+        crop = (f"crop={w}:{h}:x='(iw-{w})/2+{dx}':"
+                f"y='(ih-{h})/2+{dy}'")
+        parts.append(
+            f"[0:v]rotate={theta:.5f}:fillcolor=black,"
+            f"scale=iw*1.04:ih*1.04,{crop}[rotated]")
+        foreground = "[rotated]"
 
-    use_bg = bool(bg_image) and on("bg_on", 1)
+    use_bg = bool(bg_image) and on("bg_on", 1 if bg_image else 0)
     if use_bg:
-        # ---- режим подложки: ролик 85–95% на размытом фоне 9:16 ----
         bscale = max(0.85, min(0.95,
                                float(o.get("bg_scale", 90) or 90) / 100))
-        blur = max(0.1, min(50.0, float(o.get("bg_blur", 26) or 26)))
-        dark = max(0.0, min(50.0, float(o.get("bg_dark", 10) or 0))) / 100
+        blur = max(0.1, min(50.0,
+                            float(o.get("bg_blur", 26)
+                                  if o.get("bg_blur") is not None else 26)))
+        dark = max(0.0, min(50.0,
+                            float(o.get("bg_dark", 10)
+                                  if o.get("bg_dark") is not None else 10))) / 100
         parts += [
             f"[{next_idx}:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
             f"crop={w}:{h},gblur=sigma={blur:.1f},"
             f"eq=brightness=-{dark:.2f}:saturation=0.92[bg]",
-            f"[0:v]scale={int(w * bscale)}:{int(h * bscale)}:"
+            f"{foreground}scale={int(w * bscale)}:{int(h * bscale)}:"
             f"force_original_aspect_ratio=decrease[fg]",
         ]
         inputs["bg"] = next_idx
         next_idx += 1
-        # микро-сдвиг ролика внутри кадра
         dx = int(rng.uniform(-0.02, 0.02) * w)
         dy = int(rng.uniform(-0.03, 0.03) * h)
         parts.append(f"[bg][fg]overlay=(W-w)/2+({dx}):(H-h)/2+({dy})[comp]")
         src = "[comp]"
         mode = f"подложка {bscale * 100:.0f}%"
-    elif on("rotate", 1):
-        # ---- режим поворота: микро-угол + компенсирующий зум ----
-        zoom = 1.0 / math.cos(theta) + 0.02
-        # ПОВОРОТ, ЗАТЕМ ЗУМ, ЗАТЕМ ОБРЕЗКА — именно в этом порядке.
-        # Размеры считаем в Python: ffmpeg инициализирует crop РАНЬШЕ
-        # scale, и выражение `scale=iw*1.02` даёт «Invalid too big or
-        # non positive size». С явными числами граф собирается.
-        zw, zh = int(w * zoom) | 1, int(h * zoom) | 1
-        parts.append(
-            f"[0:v]rotate={theta:.5f}:fillcolor=black,"
-            f"scale={zw}:{zh},"
-            f"crop={w}:{h}[comp]")
-        src = "[comp]"
+        if rotate_on:
+            mode += f", поворот {angle:.2f}°"
+    elif rotate_on:
+        src = foreground
         mode = f"поворот {angle:.2f}°"
     else:
         parts.append("[0:v]null[comp]")
         src = "[comp]"
         mode = "без геометрии"
 
-    chain = []
+    chain: list[str] = []
     if on("color", 1):
         brightness = round(rng.uniform(-0.018, 0.018), 4)
         contrast = round(rng.uniform(0.985, 1.015), 4)
@@ -333,80 +336,67 @@ def build_visual_filter(rng: random.Random, *, w: int, h: int,
             f"colorbalance=rs={rs}:gs={gs}:bs={bs}",
         ]
     if on("noise", 1):
-        chain.append(f"noise=alls={rng.randint(1, 3)}:allf=t+u")
-    # резкость — всегда: после шума и перекодирования картинка мылится,
-    # а главное видео должно остаться чётким
+        chain.append(f"noise=alls={rng.randint(2, 4)}:allf=t+u")
+    if on("rgbshift", 1):
+        red_shift = rng.choice((-2, -1, 1, 2))
+        chain.append(f"rgbashift=rh={red_shift}:bh={-red_shift}")
+    # Резкость после цветовых сдвигов помогает сохранить мелкий текст.
     chain.append(f"unsharp=5:5:{rng.uniform(0.25, 0.45):.2f}:5:5:0.0")
     if on("speed", 1):
-        chain.append(f"setpts=PTS/{speed:.4f}")
+        chain.append(f"setpts=PTS*{pts_factor:.6f}")
 
-    # --- оверлей: последним, поверх готовой картинки ---
     if overlay_file and on("overlay_on", 1):
         prep, xy = _overlay_static_args(o, w, h)
         parts.append(f"[{next_idx}:v]{prep}[ovl]")
         inputs["overlay"] = next_idx
-        next_idx += 1
-        # [src-фильтры] -> [ovl2];  без цепочки — прямо overlay
         if chain:
             parts.append(f"{src}{','.join(chain)}[base]")
         else:
             parts.append(f"{src}null[base]")
-        # shortest=1 — видео-оверлей не должен удлинять ролик;
-        # format=auto — не навязываем пиксельный формат оверлея,
-        # иначе ffmpeg приводит ВСЮ картинку к формату оверлея.
         parts.append(f"[base][ovl]overlay={xy}:format=auto:shortest=1[ovl_out]")
-        # ФИНАЛЬНЫЙ формат — строго после оверлея: Instagram/iOS не
-        # принимают rgba/yuva, а overlay как раз может его вернуть.
         parts.append("[ovl_out]format=yuv420p[vout]")
         mode += ", оверлей"
+    elif chain:
+        parts.append(f"{src}{','.join(chain)},format=yuv420p[vout]")
     else:
-        # без оверлея: цепочка навешивается прямо на метку источника
-        if chain:
-            parts.append(f"{src}{','.join(chain)},format=yuv420p[vout]")
-        else:
-            parts.append(f"{src}format=yuv420p[vout]")
+        parts.append(f"{src}format=yuv420p[vout]")
 
-    full = ";".join(parts)
-    return full, f"{mode}, {speed:.3f}x", inputs
+    inputs["speed"] = speed
+    return ";".join(parts), f"{mode}, {speed:.3f}x", inputs
 
 
-def build_audio_filter(rng: random.Random, speed: float) -> str:
-    """
-    Питч и темп двигаются синхронно, чтобы голос не «поплыл».
-
-    asetrate меняет и высоту, и длительность; atempo возвращает
-    длительность к исходной. Итог: тембр сместился на 0.8–1.5%,
-    а речь звучит в обычном темпе.
-
-    Подмешиваем шум −60 dB: он не слышен, но меняет байты аудиопотока.
-    """
+def build_audio_filter(rng: random.Random, speed: float,
+                       sample_rate: int = 44100,
+                       output_sample_rate: int | None = None) -> str:
+    """Сдвиг питча, синхронный темп и тихий шум без сдвига тайминга."""
+    try:
+        input_rate = int(sample_rate)
+    except (TypeError, ValueError):
+        input_rate = 44100
+    if input_rate < 8000 or input_rate > 192000:
+        input_rate = 44100
+    try:
+        output_rate = int(output_sample_rate or input_rate)
+    except (TypeError, ValueError):
+        output_rate = input_rate
+    if output_rate not in (44100, 48000):
+        output_rate = 44100
     shift = rng.uniform(0.008, 0.015) * rng.choice((-1, 1))
-    # 44100 * (1±shift) — сдвиг по высоте
-    rate = int(44100 * (1 + shift))
-    # компенсация длительности обратным atempo
-    tempo = 1.0 / (1 + shift)
-    # лёгкая эквализация: срез низа и микро-подъём верха
+    shifted_rate = int(input_rate * (1 + shift))
+    pitch_tempo = 1.0 / (1 + shift)
+    speed = max(0.98, min(1.02, float(speed or 1.0)))
     eq = (f"equalizer=f=85:t=q:w=1:g={rng.uniform(-1.6, -0.8):.2f},"
           f"equalizer=f=7200:t=q:w=1.2:g={rng.uniform(0.3, 0.9):.2f}")
-    # ВАЖНО: anoisesrc — ИСТОЧНИК, а не фильтр. Раньше он стоял в конце
-    # той же цепочки через запятую, и ffmpeg молча раздваивал аудио:
-    #   [0:1] -> asetrate ... -> volume            (выход 1, без метки)
-    #   [0:1] -> amix                              (выход 2)  <-- сырое аудио!
-    # В файл уходили ДВА потока aac: обработанный и необработанный исходник
-    # поверх него. На слух — эхо и двойной звук. Заметно было только по
-    # `ffmpeg -i` (Stream #0:0 и #0:2, оба aac) и по «Stream mapping».
-    # Теперь основная ветка закрывается меткой [amain] и только она идёт
-    # в amix; шум — отдельной веткой-источником.
-    return (f"asetrate={rate},aresample=44100,atempo={tempo:.5f},{eq},"
-            f"volume={rng.uniform(0.97, 1.0):.3f}[amain];"
-            f"anoisesrc=c=pink:r=44100:a={rng.uniform(0.0006, 0.0012):.5f}[n];"
-            # normalize=0 обязателен: по умолчанию amix делит сумму на
-            # число входов и роняет голос на 6 дБ. Замерено: RMS
-            # 0.088 -> 0.031, это слышимая потеря громкости. С normalize=0
-            # основной звук идёт в полную силу, шум −60 дБ добавляется сверху.
+    # asetrate использует фактическую частоту ИСХОДНИКА. После этого
+    # ресемплируем к выбранной выходной частоте, компенсируем pitch-tempo,
+    # затем применяем ту же скорость, что и к video setpts.
+    return (f"[0:a]asetrate={shifted_rate},aresample={output_rate},"
+            f"atempo={pitch_tempo:.6f},{eq},"
+            f"volume={rng.uniform(0.97, 1.0):.3f},"
+            f"atempo={speed:.6f}[amain];"
+            f"anoisesrc=c=pink:r={output_rate}:a=0.001[n];"
             f"[amain][n]amix=inputs=2:duration=first:dropout_transition=0:"
-            f"normalize=0,"
-            f"asetpts=PTS-STARTPTS")
+            f"normalize=0,asetpts=PTS-STARTPTS")
 
 
 # ------------------------------------------------ слой 3: контейнер и теги
@@ -432,11 +422,12 @@ APPLE_META = [
 
 
 def build_container_args(rng: random.Random, *, with_audio: bool,
-                         date: str = "", opts: dict | None = None) -> list[str]:
-    """Параметры кодека, контейнера и метаданных."""
+                         date: str = "", opts: dict | None = None,
+                         audio_sample_rate: int | None = None,
+                         audio_bitrate_kbps: int | None = None) -> list[str]:
+    """Параметры кодека, контейнера и опциональной очистки метаданных."""
     o = dict(opts or {})
-    # качество из пресета: не ниже 18 и не выше 20 — ниже 18 ролик
-    # становится подозрительно «идеальным», выше 20 — мылится
+    meta_on = bool(int(o.get("meta", o.get("uniq_meta", 1)) or 0))
     lo = max(18, min(20, int(o.get("crf_min", 18) or 18)))
     hi = max(lo, min(20, int(o.get("crf_max", 20) or 20)))
     crf = rng.randint(lo, hi)
@@ -444,43 +435,35 @@ def build_container_args(rng: random.Random, *, with_audio: bool,
         "-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
         "-profile:v", "high", "-level", "4.1",
         "-pix_fmt", "yuv420p",
-        # --- ЦВЕТ: без этого ролик выходил ЯРЧЕ и краснее исходника ---
-        # ffmpeg сам решал, что диапазон — полный (PC), и писал
-        # yuvj420p(pc, bt470bg): красный 239 → 184, зелёный 246 → 208,
-        # то есть 23% сдвига, видного невооружённым глазом. Замерено
-        # SSIM-прогоном на реальном ролике. Причина — неявный разбор
-        # RGB→YUV от промежуточных кадров, где он подхватывает pc.
-        # Явные параметры ставят ограниченный диапазон (как у исходника)
-        # и коэффициенты BT.709, на которых сходятся Instagram и iOS.
         "-color_range", "tv", "-colorspace", "bt709",
         "-color_primaries", "bt709", "-color_trc", "bt709",
         "-x264-params", "aq-mode=3:psy-rd=1.0,0.15:deblock=-1,-1",
-        # ни одного тега исходника: в файле не должно остаться Lavf
-        "-map_metadata", "-1",
-        # ВАЖНО: здесь БЫЛ `-fflags +bitexact`. Он делает вывод
-        # «бит-в-бит детерминированным» и ПОПУТНО ВЫКИДЫВАЕТ ВСЕ
-        # метаданные, включая наши Apple-теги: файл выходил чистым, но
-        # без признаков экспорта iPhone. Проверено прогоном: тегов не
-        # было вовсе. Детерминизм нам не нужен, а нужен iOS-отпечаток.
-        # use_metadata_tags: разрешает произвольные ключи метаданных в
-        # MP4. Без него Apple-теги (make/model/software) молча теряются.
-        "-movflags", "+faststart+use_metadata_tags",
-        # +bitexact убирает строку контейнера «encoder: Lavf63.1.102» —
-        # главный признак пересборки ffmpeg. ВАЖНО: раньше он стоял в
-        # ДРУГОМ месте и вместе с -map_metadata -1 выкидывал вообще все
-        # метаданные. Здесь порядок правильный: Apple-теги задаются ПОСЛЕ
-        # bitexact и пишутся в атомы потока, поэтому остаются на месте.
-        # Проверено: в файле нет ни одного «Lavf», но есть make/model.
-        "-fflags", "+bitexact",
-        "-f", "mp4",
     ]
+    if meta_on:
+        # Удаляем глобальные, потоковые и chapter-теги до того, как
+        # записывать новый набор метаданных. -map_metadata без :s не
+        # гарантирует очистку тегов каждого аудио-/видеопотока.
+        args += ["-map_metadata", "-1", "-map_metadata:s", "-1",
+                 "-map_chapters", "-1",
+                 "-movflags", "+faststart+use_metadata_tags",
+                 "-fflags", "+bitexact"]
+    else:
+        args += ["-movflags", "+faststart"]
+
     if with_audio:
-        # рандомизация битрейта: 126..162 kbps
-        args += ["-c:a", "aac", "-b:a", f"{rng.randint(126, 162)}k",
-                 "-ar", "44100", "-ac", "2"]
-    # Apple-теги строго ПОСЛЕ -fflags +bitexact: иначе ffmpeg их
-    # выбросит вместе с прочими метаданными
-    if date:
+        sample_rate = (int(audio_sample_rate) if audio_sample_rate
+                       else rng.choice((44100, 48000)))
+        bitrate = (int(audio_bitrate_kbps) if audio_bitrate_kbps
+                   else rng.choice((128, 160, 192)))
+        if sample_rate not in (44100, 48000):
+            sample_rate = 44100
+        if bitrate not in (128, 160, 192):
+            bitrate = 160
+        args += ["-c:a", "aac", "-b:a", f"{bitrate}k",
+                 "-ar", str(sample_rate), "-ac", "2"]
+
+    args += ["-f", "mp4"]
+    if meta_on and date:
         for item in APPLE_META:
             args.append(item.format(date=date))
     return args
@@ -516,66 +499,73 @@ def process(src: Path, dst: Path, *, bg_image: Path | None = None,
 
     seed = seed if seed is not None else random.randint(1, 10 ** 9)
     rng = random.Random(seed)
-    w, h, _dur = probe_size(src)
-    with_audio = probe_audio(src)
+    source_info = probe_streams(src)
+    w = int(source_info.get("width") or 1080)
+    h = int(source_info.get("height") or 1920)
+    with_audio = bool(source_info.get("has_audio"))
+    audio_input_sample_rate = int(source_info.get("audio_sample_rate") or 44100)
 
-    # вход берётся, только если файл реально существует: пустая строка
-    # в настройке не должна ронять прогон
+    # Фильтры сами определяют, какие дополнительные входы действительно
+    # используются; выключенный слой не должен добавляться в команду.
     bg = str(bg_image) if bg_image and Path(bg_image).exists() else ""
-    ov = (str(overlay_file)
-          if overlay_file and Path(overlay_file).exists() else "")
-    if not on("bg_on", 1):
+    ov = str(overlay_file) if overlay_file and Path(overlay_file).exists() else ""
+    if not on("bg_on", 1 if bg else 0):
         bg = ""
+    if not on("overlay_on", 1):
+        ov = ""
 
     vf, mode, inputs = build_visual_filter(
-        rng, w=w, h=h, bg_image=bg, use_rotate=not bool(bg),
+        rng, w=w, h=h, bg_image=bg, use_rotate=True,
         overlay_file=ov, opts=o)
-
-    # скорость внутри process должна совпадать с той, что в графе:
-    # берём её из метки режима (там уже посчитано с тем же rng)
-    speed = float(mode.rsplit(" ", 1)[-1].rstrip("x") or 1.0)
+    inputs = inputs if isinstance(inputs, dict) else {}
+    speed = float(inputs.get("speed") or
+                  mode.rsplit(" ", 1)[-1].rstrip("x") or 1.0)
+    bg_used = inputs.get("bg") is not None
+    overlay_used = inputs.get("overlay") is not None
+    if not bg_used:
+        bg = ""
+    if not overlay_used:
+        ov = ""
 
     crf_date = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(
         time.time() - rng.randint(3600, 86400 * 30)))
+    audio_sample_rate = rng.choice((44100, 48000)) if with_audio else None
+    audio_bitrate_kbps = rng.choice((128, 160, 192)) if with_audio else None
 
     cmd = [ffmpeg_path() or "ffmpeg", "-y", "-i", str(src)]
-    # ПОРЯДОК ВХОДОВ ЖЁСТКИЙ: 0 — ролик, 1 — подложка, 2 — оверлей.
-    # build_visual_filter выдаёт именно эти индексы в inputs.
-    if bg:
+    # Порядок входов соответствует меткам, которые вернул визуальный граф.
+    if bg_used:
         cmd += ["-i", bg]
-    static_overlay = False
-    if ov:
-        # Статичная картинка должна ДЛИТЬСЯ столько же, сколько ролик.
-        # Без `-loop 1` она даёт ровно один кадр, и overlay заканчивается
-        # на первом кадре: оверлей виден мгновение и исчезает. С `-loop 1`
-        # поток бесконечный — тогда обязателен `-shortest`, иначе ffmpeg
-        # НИКОГДА не завершается (проверено: прогон висел до таймаута).
+    if overlay_used:
         if Path(ov).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
             cmd += ["-loop", "1", "-i", ov]
-            static_overlay = True
         else:
-            # видео-оверлей: поток уже конечный
+            # Видеофайл зацикливается; overlay=shortest и -shortest
+            # заканчивают рендер по длительности основного ролика.
             cmd += ["-stream_loop", "-1", "-i", ov]
     cmd += ["-filter_complex", vf]
 
     if with_audio:
-        audio_f = (build_audio_filter(rng, speed) if on("audio_on", 1)
-                   else "[0:a]anull")
+        if on("audio_on", 1):
+            audio_f = build_audio_filter(
+                rng, speed, sample_rate=audio_input_sample_rate,
+                output_sample_rate=audio_sample_rate or 44100)
+        elif abs(speed - 1.0) > 1e-9:
+            # Выключенный аудио-слой не должен нарушать синхронизацию,
+            # если пользователь оставил включённым сдвиг скорости видео.
+            audio_f = (f"[0:a]atempo={speed:.6f},"
+                       "asetpts=PTS-STARTPTS")
+        else:
+            audio_f = "[0:a]anull"
         cmd = _attach_audio(cmd, audio_f)
     else:
-        # КРИТИЧНО: видео-граф заканчивается меткой [vout], а без -map
-        # ffmpeg 9 не подключает её к выходу: «Filter 'format' has output
-        # 0 (vout) unconnected» → код 234 и ПУСТОЙ файл на выходе.
-        # Раньше -map добавлялся только в аудио-ветке, поэтому ролик
-        # БЕЗ звуковой дорожки (а таких в работе много: скринкасты,
-        # монтаж без аудио) давал 0 байт, а вызывающий код считал
-        # результат успешным. Здесь мапим видео явно.
         cmd += ["-map", "[vout]", "-an"]
 
-    cmd += build_container_args(rng, with_audio=with_audio, date=crf_date,
-                                opts=o)
-    if static_overlay or ov:
-        # обрезаем бесконечный поток оверлея по длине ролика
+    cmd += build_container_args(
+        rng, with_audio=with_audio, date=crf_date, opts=o,
+        audio_sample_rate=audio_sample_rate,
+        audio_bitrate_kbps=audio_bitrate_kbps)
+    if overlay_used:
         cmd += ["-shortest"]
     cmd.append(str(dst))
 
@@ -607,6 +597,8 @@ def process(src: Path, dst: Path, *, bg_image: Path | None = None,
         layers.append("цвет")
     if on("noise", 1):
         layers.append("шум")
+    if on("rgbshift", 1):
+        layers.append("RGB-сдвиг")
     if ov:
         layers.append("оверлей")
     if with_audio and on("audio_on", 1):
@@ -615,11 +607,15 @@ def process(src: Path, dst: Path, *, bg_image: Path | None = None,
     crf_val = next((int(a) for a in cmd
                     if a.isdigit() and 1 <= int(a) <= 51
                     and 18 <= int(a) <= 20), 0)
+    command_display = (subprocess.list2cmdline(cmd) if os.name == "nt"
+                       else shlex.join(cmd))
     return {"ok": True, "out": str(dst), "mode": mode, "crf": crf_val,
             "speed": round(speed, 4),
             "seconds": round(time.time() - started, 1),
             "audio": with_audio, "layers": layers,
-            "seed": seed}
+            "used_bg": bg_used, "used_overlay": overlay_used,
+            "seed": seed, "command": cmd,
+            "command_display": command_display}
 
 
 def measure_ssim(src: Path, out: Path, at: float = 0.5,
