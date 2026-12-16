@@ -1964,7 +1964,7 @@ class ApiEngine(BaseEngine):
 
     def _share_to_feed(self) -> bool:
         """Показывать превью Reels в сетке профиля."""
-        return str(self.settings.get("share_to_feed", "1")) == "1"
+        return self._flag_is_on(self.settings.get("share_to_feed", "1"))
 
     @staticmethod
     def _clean_caption(caption: str) -> str:
@@ -2103,39 +2103,57 @@ class ApiEngine(BaseEngine):
     # ================= упаковка и очистка профиля =================
 
     def change_avatar(self, path: Path) -> bool:
-        """
-        Сменить аватар НАТИВНЫМ iOS-протоколом.
-
-        Почему не cl.account_change_picture: внутри legacy client это
-        photo_rupload, который кладёт в X-Instagram-Rupload-Params
-        Android-поля (retry_context, xsharing_user_ids) — на iOS-сессии
-        они сразу выдают подмену. Плюс результат возвращался молча.
-
-        Результат всегда пишется в лог шагов: успех или точная причина.
-        """
+        """Set a profile photo through the native iOS upload protocol."""
         if not self._logged_in:
             self.login()
         path = Path(path)
-        if not path.exists():
-            self.step(f"⚠️ аватарка не установлена: нет файла {path.name}",
-                      stage="profile", level="warn")
-            return False
-        upload_id = str(int(time.time() * 1000))
-        self.cl.change_profile_picture(path.read_bytes(), upload_id)
+        if not path.is_file():
+            raise FileNotFoundError(f"файл аватарки не найден: {path}")
+
+        from .. import ios_avatar
+        if isinstance(self.cl, tls.NativeIosClient):
+            # This helper normalizes the source to JPEG and delegates both
+            # rupload_igphoto and change_profile_picture to the same native
+            # client, sharing the generated upload_id between the requests.
+            result = ios_avatar.set_profile_picture(
+                self.cl, path, dump=False)
+            if not result.get("ok"):
+                raise RuntimeError(
+                    result.get("error") or "Native iOS не подтвердил смену аватарки")
+        else:
+            # Keep the non-iOS API engine path working while applying the same
+            # JPEG normalization to its input image.
+            image_bytes, _mime = ios_avatar._image_bytes(path)
+            upload_id = str(int(time.time() * 1000))
+            result = self.cl.change_profile_picture(image_bytes, upload_id)
+            if (result is False
+                    or (isinstance(result, dict)
+                        and str(result.get("status") or "").lower()
+                        in {"fail", "error"})):
+                detail = (result.get("message") or result
+                          if isinstance(result, dict)
+                          else "клиент вернул отказ")
+                raise RuntimeError(
+                    "Instagram rejected avatar change: " + str(detail)[:200])
         self.save()
         return True
 
     def change_bio(self, bio: str) -> bool:
-        """Сменить описание профиля через подписанный Native iOS form."""
+        """Update biography with a signed Native iOS edit_profile form."""
         if not self._logged_in:
             self.login()
         bio = (bio or "")[:150]
         result = self.cl.account_edit(biography=bio)
+        if (isinstance(result, dict)
+                and str(result.get("status") or "").lower() in {"fail", "error"}):
+            raise RuntimeError(
+                "Instagram rejected bio update: "
+                + str(result.get("message") or result)[:200])
         self.save()
         if isinstance(result, dict) and result.get("skipped"):
-            self.step("описание не изменено · совпадает с текущим", "profile")
+            self.step("био уже совпадает с текущим", "profile")
             return True
-        self.step(f"описание обновлено · {len(bio)} симв.", "profile")
+        self.step(f"био обновлено · {len(bio)} симв.", "profile")
         return True
 
     def change_name(self, first_name: str) -> bool:

@@ -2514,7 +2514,7 @@ const PR_DEFAULTS = {
   delete_render_assets: 0,
   avatar_delete_used: 0,
   bg_on: 0, overlay_on: 0, deep_uniq: 0, uniq_on: 0, photo_uniq: 0,
-  story_uniq: 0, shuffle_files: 0, show_in_grid: 0, post_save: 0,
+  story_uniq: 0, shuffle_files: 0, show_in_grid: 1, post_save: 0,
   post_share: 0, cta_on: 0, clean_on: 0, clean_posts: 0, clean_stories: 0,
   profile_name_on: 0, bio_on: 0,
   warmup_on: 1, warmup_like: 50, farm_feed: 1, farm_reels: 1, farm_like: 0,
@@ -2797,8 +2797,8 @@ function renderPresetPanel(p){
       </label>
     </div>
     <div class="tgl-line">
-      <div><div class="tt">Показывать Reels в сетке профиля</div>
-        <div class="td">Выключено = скрыть из сетки (Reels только во вкладке Reels)</div></div>
+      <div><div class="tt">Показывать в общей сетке профиля</div>
+        <div class="td">Вкл — ролик появляется и в общей сетке профиля, и во вкладке Reels; Выкл — только во вкладке Reels</div></div>
       <label class="tgl">
         <input type="checkbox" ${p.show_in_grid?'checked':''} onchange="prSaveField(${p.id},'show_in_grid',this.checked?1:0)">
         <span class="track"></span>

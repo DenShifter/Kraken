@@ -43,47 +43,46 @@ IOS_PHOTO_ENTITY = "image/jpeg"
 
 
 def _image_bytes(path: Path) -> tuple[bytes, str]:
-    """
-    Готовит картинку к загрузке.
-
-    Аватарка Instagram — всегда JPEG 1:1 не больше 1080 по стороне.
-    Если файл уже подходит, отдаём как есть (без перекодирования, чтобы
-    не портить качество); иначе — мягкая уникализация размера и
-    метаданных без искажения картинки.
-    """
+    """Decode, center-crop and encode every avatar as a square JPEG ≤1080."""
     data = Path(path).read_bytes()
-    suffix = Path(path).suffix.lower()
     try:
-        from PIL import Image
-    except Exception:  # noqa: BLE001
-        return data, ("image/png" if suffix == ".png" else IOS_PHOTO_ENTITY)
+        from PIL import Image, ImageOps
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("для конвертации аватарки в JPEG нужен Pillow") from exc
 
     import io as _io
     try:
-        img = Image.open(_io.BytesIO(data))
-        img.load()
-    except Exception:  # noqa: BLE001
-        return data, IOS_PHOTO_ENTITY
+        with Image.open(_io.BytesIO(data)) as source:
+            source.load()
+            img = ImageOps.exif_transpose(source).copy()
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"не удалось прочитать изображение аватарки: {exc}") from exc
 
     w, h = img.size
-    changed = suffix not in (".jpg", ".jpeg")
-    # квадрат и 1080 — то, что ждёт профиль
-    if abs(w - h) > 2:
+    if w <= 0 or h <= 0:
+        raise ValueError("у изображения аватарки некорректный размер")
+    if w != h:
         side = min(w, h)
         left = (w - side) // 2
         top = (h - side) // 2
         img = img.crop((left, top, left + side, top + side))
-        changed = True
     if max(img.size) > 1080:
-        img = img.resize((1080, 1080), Image.LANCZOS)
-        changed = True
-    if not changed:
-        return data, IOS_PHOTO_ENTITY
+        img = img.resize((1080, 1080), Image.Resampling.LANCZOS)
+
+    # JPEG has no alpha channel; composite transparent PNG/WebP pixels on
+    # white instead of leaving implementation-dependent black transparency.
+    if img.mode in ("RGBA", "LA") or "transparency" in img.info:
+        rgba = img.convert("RGBA")
+        rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+        rgb.paste(rgba, mask=rgba.getchannel("A"))
+        img = rgb
+    else:
+        img = img.convert("RGB")
 
     buf = _io.BytesIO()
     quality = random.randint(92, 96)
-    img.convert("RGB").save(buf, format="JPEG", quality=quality,
-                            optimize=True, progressive=True)
+    img.save(buf, format="JPEG", quality=quality,
+             optimize=True, progressive=True)
     return buf.getvalue(), IOS_PHOTO_ENTITY
 
 
