@@ -6,6 +6,7 @@ import random
 import re
 import threading
 import time
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
@@ -52,6 +53,63 @@ def normalize_dsn(raw: str) -> str:
     if len(parts) == 2:
         return f"{scheme}://{parts[0]}:{parts[1]}"
     return s
+
+
+def proxy_identity_key(dsn: str) -> str:
+    """Return a canonical, credential-scoped key for one proxy DSN.
+
+    A proxy endpoint is not identified by host and port alone: providers
+    commonly route each username/session to a different exit IP. Keep the
+    scheme and the complete user/password pair in the key as well. The
+    returned string contains credentials, so callers must use it only for
+    comparisons/dictionaries and must never log or display it.
+    """
+    normalized = normalize_dsn(dsn or "")
+    if not normalized:
+        return ""
+    try:
+        parsed = urlsplit(normalized)
+        scheme = (parsed.scheme or "").lower()
+        hostname = (parsed.hostname or "").rstrip(".")
+        port = parsed.port
+    except ValueError:
+        # Preserve malformed legacy entries without accidentally making two
+        # different values collide on a partial host:port parse.
+        return normalized
+    if not scheme or not hostname:
+        return normalized
+    try:
+        hostname = hostname.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        hostname = hostname.lower()
+    host = f"[{hostname}]" if ":" in hostname else hostname
+
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = quote(unquote(parsed.username), safe="")
+        if parsed.password is not None:
+            userinfo += ":" + quote(unquote(parsed.password), safe="")
+        userinfo += "@"
+    port_text = str(port) if port is not None else ""
+    return f"{scheme}://{userinfo}{host}:{port_text}"
+
+
+def unique_proxy_pool(pool: list[dict]) -> list[dict]:
+    """Keep the first row for each full normalized proxy address.
+
+    Rows with a shared host:port but different scheme or credentials remain
+    separate entries. Duplicate database rows for the exact same endpoint do
+    not create artificial proxy capacity.
+    """
+    unique: list[dict] = []
+    seen: set[str] = set()
+    for proxy in pool or []:
+        key = proxy_identity_key(proxy.get("dsn") or "")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        unique.append(proxy)
+    return unique
 
 
 def to_requests_proxy(dsn: str) -> dict[str, str]:
@@ -164,7 +222,9 @@ def assign(stores_accounts: list[dict], pool: list[dict],
       rotate  — то же, но помечаем что нужна смена IP при старте
     """
     result: dict[int, int | None] = {}
-    available = [p["id"] for p in pool if p.get("enabled", 1)]
+    unique_pool = unique_proxy_pool(
+        [p for p in pool if p.get("enabled", 1)])
+    available = [p["id"] for p in unique_pool]
     if not available:
         return {a["id"]: a.get("proxy_id") for a in stores_accounts}
 
@@ -188,8 +248,9 @@ class ProxyLeaseRegistry:
     повторно выдали после смены списка. Два входа в Instagram с одного
     IP в одну секунду — самый заметный признак фермы.
 
-    Что делает. Держит в памяти {proxy_id: account_id} под блокировкой.
-    Поток берёт прокси на всё время работы аккаунта (вход, уникализация,
+    Что делает. Держит лизинги по полному нормализованному DSN под
+    блокировкой, сохраняя proxy_id для совместимых логов/вызовов. Поток
+    берёт прокси на всё время работы аккаунта (вход, уникализация,
     публикация) и отпускает в finally.
 
     Отличие от пула соединений: lease — это ПРАВО работать через адрес,
@@ -205,20 +266,20 @@ class ProxyLeaseRegistry:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        # account_id -> proxy_id. Один прокси может держать несколько
-        # аккаунтов при per_proxy > 1, поэтому счёт ведём по значениям.
+        # Keep the database row ID for compatibility and the full DSN key for
+        # capacity/exclusion checks across aliases or duplicate rows.
         self._by_acc: dict[int, int] = {}
+        self._key_by_acc: dict[int, str] = {}
         self._rr = 0
         self._failed_until: dict[str, float] = {}
 
     @staticmethod
     def _endpoint_key(dsn: str) -> str:
-        from urllib.parse import urlsplit
-        parsed = urlsplit(normalize_dsn(dsn))
-        return f"{(parsed.hostname or '').lower()}:{parsed.port or ''}"
+        """Compatibility name for the full credential-scoped proxy key."""
+        return proxy_identity_key(dsn)
 
     def exclude_temporarily(self, dsn: str, seconds: float = 900) -> None:
-        """Exclude a failed host:port for the duration of the retry window."""
+        """Exclude one full proxy identity for the duration of the retry window."""
         key = self._endpoint_key(dsn)
         if key and not key.endswith(":"):
             with self._lock:
@@ -249,59 +310,84 @@ class ProxyLeaseRegistry:
         """
         now = time.time()
         with self._lock:
-            avail = [p for p in pool if p.get("enabled", 1)
-                     and (p.get("dsn") or "").strip()
-                     and not self._is_temporarily_failed(p.get("dsn") or "", now)]
+            avail = unique_proxy_pool([
+                p for p in pool if p.get("enabled", 1)
+                and (p.get("dsn") or "").strip()
+                and not self._is_temporarily_failed(p.get("dsn") or "", now)
+            ])
         if not avail:
             return None
         per_proxy = max(1, int(per_proxy or 1))
         by_id = {int(p["id"]): p for p in avail}
+        by_key = {proxy_identity_key(p.get("dsn") or ""): p for p in avail}
 
         with self._lock:
-            # аккаунт уже держит прокси — второй не выдаём
-            held = self._by_acc.get(account_id)
-            if held is not None and held in by_id:
-                return by_id[held]
+            # A repeated claim for this account returns its same identity,
+            # even if a duplicate database row or refreshed pool is supplied.
+            held_id = self._by_acc.get(account_id)
+            held_key = self._key_by_acc.get(account_id, "")
+            if held_id is not None:
+                held_proxy = by_id.get(held_id)
+                if (held_proxy is not None
+                        and proxy_identity_key(held_proxy.get("dsn") or "")
+                        == held_key):
+                    return held_proxy
+                matching = by_key.get(held_key) if held_key else None
+                if matching is not None:
+                    self._by_acc[account_id] = int(matching["id"])
+                    return matching
+                self._by_acc.pop(account_id, None)
+                self._key_by_acc.pop(account_id, None)
 
             # 1) закреплённый за аккаунтом адрес, если он свободен
             if prefer is not None and prefer in by_id:
-                if self._usage_locked(prefer) < per_proxy:
-                    return self._take(account_id, by_id[prefer])
+                preferred = by_id[prefer]
+                key = proxy_identity_key(preferred.get("dsn") or "")
+                if self._usage_locked(key) < per_proxy:
+                    return self._take(account_id, preferred)
 
             # 2) полностью свободный адрес — строго без пересечений
-            free = [p for pid, p in by_id.items() if self._usage_locked(pid) == 0]
+            free = [p for p in avail
+                    if self._usage_locked(
+                        proxy_identity_key(p.get("dsn") or "")) == 0]
             if free:
-                # round-robin по пулу: берём следующий свободный по кругу
+                # round-robin over distinct full DSNs, not database row IDs.
                 ids = [int(p["id"]) for p in avail]
+                free_ids = {int(p["id"]) for p in free}
                 start = self._rr % len(ids)
                 for k in range(len(ids)):
                     pid = ids[(start + k) % len(ids)]
-                    if pid in {int(p["id"]) for p in free}:
+                    if pid in free_ids:
                         self._rr = (start + k + 1) % len(ids)
                         return self._take(account_id, by_id[pid])
                 return self._take(account_id, free[0])
 
             # 3) все заняты: делим, только если разрешено
             if per_proxy > 1:
-                cand = sorted(by_id.values(),
-                              key=lambda p: self._usage_locked(int(p["id"])))
+                cand = sorted(
+                    avail,
+                    key=lambda p: self._usage_locked(
+                        proxy_identity_key(p.get("dsn") or "")))
                 for p in cand:
-                    if self._usage_locked(int(p["id"])) < per_proxy:
+                    key = proxy_identity_key(p.get("dsn") or "")
+                    if self._usage_locked(key) < per_proxy:
                         log.warning("прокси: все адреса заняты, делю %s "
                                     "между аккаунтами (%s/%s)",
                                     p.get("name") or p["id"],
-                                    self._usage_locked(int(p["id"])) + 1,
+                                    self._usage_locked(key) + 1,
                                     per_proxy)
                         return self._take(account_id, p)
             return None
 
-    def _usage_locked(self, proxy_id: int) -> int:
-        """Сколько аккаунтов сейчас на прокси (вызывать под блокировкой)."""
-        return sum(1 for v in self._by_acc.values() if v == proxy_id)
+    def _usage_locked(self, proxy_key: str) -> int:
+        """Сколько аккаунтов держит полный DSN (вызывать под блокировкой)."""
+        return sum(1 for key in self._key_by_acc.values() if key == proxy_key)
 
     def _take(self, account_id: int, proxy: dict) -> dict:
         pid = int(proxy["id"])
         self._by_acc[account_id] = pid
+        self._key_by_acc[account_id] = proxy_identity_key(
+            proxy.get("dsn") or "")
         return proxy
 
     # ---------- освобождение ----------
@@ -309,6 +395,7 @@ class ProxyLeaseRegistry:
     def release(self, account_id: int) -> None:
         with self._lock:
             self._by_acc.pop(account_id, None)
+            self._key_by_acc.pop(account_id, None)
 
     # ---------- наблюдение ----------
 
@@ -324,9 +411,15 @@ class ProxyLeaseRegistry:
         with self._lock:
             return set(self._by_acc.values())
 
+    def busy_proxy_keys(self) -> set[str]:
+        """Return active full DSN identities; do not log or display these."""
+        with self._lock:
+            return set(self._key_by_acc.values())
+
     def clear(self) -> None:
         with self._lock:
             self._by_acc.clear()
+            self._key_by_acc.clear()
 
 
 # Один реестр на процесс: воркер и API видят одно состояние.

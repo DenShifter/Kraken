@@ -26,6 +26,11 @@ from .warmup import IosWarmupEngine
 log = logging.getLogger("kraken.worker")
 
 
+def _should_persist_worker_step(verbose: bool, stage: str = "") -> bool:
+    """Keep warmup and account-network diagnostics even in quiet task logs."""
+    return bool(verbose) or str(stage or "") in {"warmup", "network"}
+
+
 def interruptible_wait(seconds: float, should_stop) -> bool:
     """Wait in short slices; return False as soon as cancellation is requested."""
     deadline = time.monotonic() + max(0.0, float(seconds))
@@ -1061,6 +1066,7 @@ class Runner:
         pool = [p for p in self.store.proxies(only_enabled=True)
                 if int(p.get("list_id") or 0) == plist_id
                 and (p.get("dsn") or "").strip()]
+        pool = proxies.unique_proxy_pool(pool)
         if not pool:
             return {"ok": False, "assigned": 0,
                     "reason": f"в пуле прокси #{plist_id} нет ни одного "
@@ -1081,6 +1087,7 @@ class Runner:
             acc["proxy_id"] = px["id"]
             acc["proxy_dsn"] = px["dsn"]
             acc["proxy_name"] = px.get("name") or ""
+            acc["proxy_ip"] = px.get("last_ip") or ""
 
         self.store.log(None, "info",
                        f"прокси: выдано {len(assigned)} аккаунтам из пула "
@@ -1699,6 +1706,7 @@ class Runner:
             acc["proxy_dsn"] = leased["dsn"]
             acc["proxy_id"] = leased["id"]
             acc["proxy_name"] = leased.get("name") or ""
+            acc["proxy_ip"] = leased.get("last_ip") or ""
         elif leased is None and acc.get("proxy_dsn"):
             # все адреса заняты и делить нельзя — ждём, а не дублируем IP
             self.store.step(acc["id"],
@@ -1735,7 +1743,7 @@ class Runner:
             return []
         if plist_id:
             pool = [p for p in pool if int(p.get("list_id") or 0) == plist_id]
-        return pool
+        return proxies.unique_proxy_pool(pool)
 
     def _lease_per_proxy(self, config: dict | None = None) -> int:
         """Сколько аккаунтов разрешено на один адрес в этой конфигурации."""
@@ -1829,10 +1837,8 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                # Шаги прогрева пишем ВСЕГДА, даже при verbose_steps=0:
-                # иначе включённый тумблер не оставляет в логе задания
-                # ни одной строки, и непонятно, прогрелся аккаунт или нет.
-                if verbose or stage == "warmup":
+                # Прогрев и сетевую диагностику пишем даже в тихом логе.
+                if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, level=level,
                                     job_id=jid)
                 self.store.update_account(aid,
@@ -1931,6 +1937,10 @@ class Runner:
                     self.store.update_proxy(
                         acc["proxy_id"], last_ip=res["new_ip"], status="ok",
                         last_check=time.time())
+                    # Engine/client construction happens from this in-memory
+                    # account row before the next DB reload; keep the known
+                    # egress IP in sync with the rotated proxy.
+                    acc["proxy_ip"] = res["new_ip"]
                     self.store.log(aid, "info",
                                    f"IP: {res['old_ip']} → {res['new_ip']}")
                     if not interruptible_wait(random.uniform(3, 8), lambda: not self.store.sbool("running")):
@@ -1946,7 +1956,7 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                if verbose or stage == "warmup":
+                if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, level=level)
                 self.store.update_account(aid, status_detail=f"{stage}: {msg}"[:300])
 
@@ -2270,7 +2280,7 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                if verbose or stage == "warmup":
+                if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, job_id=jid, level=level)
                 self.store.update_account(aid, status_detail=f"{stage}: {msg}"[:300])
 
@@ -3912,14 +3922,15 @@ class Runner:
             return None
 
         cur_dsn = (acc.get("proxy_dsn") or "").strip()
+        cur_key = proxies.proxy_identity_key(cur_dsn)
         if cur_dsn:
-            # Do not pick the same SOCKS host:port during retries even if a
-            # pool refresh or sticky preference presents it again.
+            # Exclude only this full credential/session identity. Providers
+            # may reuse host:port while routing distinct usernames separately.
             proxies.LEASES.exclude_temporarily(cur_dsn, seconds=1800)
         cur_id = int(acc.get("proxy_id") or 0)
         others = [p for p in pool
                   if int(p.get("id") or 0) != cur_id
-                  and (p.get("dsn") or "").strip() != cur_dsn
+                  and proxies.proxy_identity_key(p.get("dsn") or "") != cur_key
                   and not proxies.LEASES.is_temporarily_excluded(
                       p.get("dsn") or "")]
 
@@ -3939,12 +3950,28 @@ class Runner:
         # адресе в одну секунду — заметный признак фермы
         try:
             busy = proxies.LEASES.busy_proxy_ids()
+            busy_keys = proxies.LEASES.busy_proxy_keys()
         except Exception as exc:  # noqa: BLE001
             log.warning("не удалось проверить занятые прокси при переключении: %s",
                         exc)
             busy = set()
-        free = [p for p in others if int(p.get("id") or 0) not in busy]
-        cand = free or others
+            busy_keys = set()
+        free = [p for p in others
+                if int(p.get("id") or 0) not in busy
+                and proxies.proxy_identity_key(p.get("dsn") or "")
+                not in busy_keys]
+        if not free:
+            self.store.step(
+                acc["id"],
+                "прокси отказал, альтернативные адреса заняты другими "
+                "потоками — задание остаётся в очереди",
+                stage="proxy", level="warn")
+            self.store.log(
+                acc["id"], "warn",
+                "переключение прокси: все альтернативные адреса "
+                "заняты другими потоками")
+            return None
+        cand = free
         if self.store.sbool("proxy_shuffle"):
             cand = list(cand)
             random.shuffle(cand)
@@ -3954,6 +3981,7 @@ class Runner:
         acc["proxy_id"] = int(new["id"])
         acc["proxy_dsn"] = new["dsn"]
         acc["proxy_name"] = new.get("name") or ""
+        acc["proxy_ip"] = new.get("last_ip") or ""
         try:
             self.store.update_account(acc["id"], proxy_id=int(new["id"]))
         except Exception as exc:  # noqa: BLE001
@@ -4017,10 +4045,13 @@ class Runner:
         self.store.update_account(aid, proxy_id=acc.get("proxy_id"))
         pid = acc.get("proxy_id")
         if pid:
-            self.store.update_proxy(pid, dsn=new_dsn,
-                                    name=f"9proxy-{res.get('ip') or res['new_port']}",
+            proxy_name = f"9proxy-{res.get('ip') or res['new_port']}"
+            self.store.update_proxy(pid, dsn=new_dsn, name=proxy_name,
                                     last_ip=res.get("ip", ""), status="ok",
                                     last_check=time.time())
+            acc["proxy_dsn"] = new_dsn
+            acc["proxy_name"] = proxy_name
+            acc["proxy_ip"] = res.get("ip", "")
         self.store.step(
             aid, f"9proxy: порт {res['old_port']} → {res['new_port']}"
                  f" (IP {res.get('ip') or '?'})", stage="proxy")

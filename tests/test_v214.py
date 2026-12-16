@@ -215,7 +215,8 @@ class _Resp:
     text = '{"status":"ok"}'
 
     def json(self):
-        return {"status": "ok"}
+        return {"status": "ok", "user": {"pk": "5522113344",
+                                               "username": "account"}}
 
 
 def capture(cl, call):

@@ -93,6 +93,8 @@ def make_client(responder=None, cookies=None):
         "phone_id": "phone-uuid",
     }
     client.user_id = "123456"
+    # These API form tests model a client after its startup current_user GET.
+    client._kraken_current_user_live = True
     client.headers = tls.CaseInsensitiveDict({
         "Authorization": "Bearer IGT:2:test",
         "X-IG-App-ID": tls.NativeIosClient.APP_ID,
@@ -237,7 +239,14 @@ class Step7IosApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kraken-native-avatar-") as td:
             source = Path(td) / "profile.png"
             Image.new("RGBA", (1600, 1200), (20, 80, 140, 180)).save(source)
-            client = make_client()
+            def responder(method, url, _kwargs):
+                if method == "GET" and "/accounts/current_user/" in url:
+                    return FakeResponse(
+                        {"user": {"pk": "123456", "username": "ada_ios"}},
+                        headers={"ig-set-www-claim": "hmac.avatar-init"})
+                return FakeResponse({"status": "ok"})
+
+            client = make_client(responder=responder)
             engine = ApiEngine.__new__(ApiEngine)
             engine._logged_in = True
             engine.cl = client
@@ -245,8 +254,10 @@ class Step7IosApiTests(unittest.TestCase):
 
             self.assertTrue(engine.change_avatar(source))
             calls = client.private.calls
-            self.assertEqual(len(calls), 2, calls)
-            rupload, change = calls
+            self.assertEqual(len(calls), 3, calls)
+            init_get, rupload, change = calls
+            self.assertEqual(init_get["method"], "GET")
+            self.assertIn("/accounts/current_user/", init_get["url"])
             self.assertEqual(rupload["method"], "POST")
             self.assertIn("/rupload_igphoto/", rupload["url"])
             params = json.loads(rupload["headers"]["X-Instagram-Rupload-Params"])

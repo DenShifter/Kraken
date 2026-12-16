@@ -11,6 +11,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from ..session_files import account_session_dir
+
 log = logging.getLogger("kraken.engine")
 
 
@@ -110,7 +112,7 @@ class BaseEngine(abc.ABC):
         self.sessions_dir = Path(sessions_dir)
         self.proxy_dsn = proxy_dsn
         self.settings = settings or {}
-        self.dir = self.sessions_dir / self.account_name
+        self.dir = account_session_dir(self.sessions_dir, account)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.on_step = None          # callback(message, stage, level)
         self.job_id = None

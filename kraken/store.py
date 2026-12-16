@@ -2073,6 +2073,21 @@ class Store:
         sets = {k: v for k, v in fields.items() if k in allowed}
         if not sets:
             return
+        if "dsn" in sets:
+            current = self._one("SELECT dsn FROM proxies WHERE id = ?", (pid,))
+            if current:
+                from .proxies import proxy_identity_key
+                if (proxy_identity_key(current.get("dsn") or "")
+                        != proxy_identity_key(sets.get("dsn") or "")):
+                    # last_ip is a cache for this exact endpoint identity. A
+                    # changed username/password/scheme must not inherit the
+                    # old route's IP; explicit new check results in this same
+                    # update call still take precedence over the reset.
+                    sets = {
+                        "last_ip": "", "last_check": None,
+                        "status": "unknown", "latency_ms": None,
+                        **sets,
+                    }
         clause = ", ".join(f"{k} = ?" for k in sets)
         self._exec(f"UPDATE proxies SET {clause} WHERE id = ?",
                    (*sets.values(), pid))

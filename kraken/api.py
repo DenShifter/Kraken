@@ -562,8 +562,11 @@ def _save_imported_account(raw_line: str, *, list_id: int, platform: str,
     if proxy_dsn:
         dsn = proxies.normalize_dsn(proxy_dsn)
         if dsn:
+            identity = proxies.proxy_identity_key(dsn)
             existing_proxy = next(
-                (p for p in store.proxies() if p.get("dsn") == dsn), None)
+                (p for p in store.proxies()
+                 if proxies.proxy_identity_key(p.get("dsn") or "") == identity),
+                None)
             if existing_proxy:
                 proxy_id = int(existing_proxy["id"])
                 if rotate_url and not existing_proxy.get("rotate_url"):
@@ -719,7 +722,16 @@ def _save_imported_account(raw_line: str, *, list_id: int, platform: str,
             log.warning("UUID импортированного аккаунта %s не сохранены: %s",
                         login, exc)
     if (not created) or ios_token or fields.get("cookies"):
-        _purge_sessions_for(login)
+        # Each row now has an id-scoped directory. Clear only this account's
+        # cache; purging by login used to erase a same-name account stored in
+        # another list (and could erase a neighboring user's cache).
+        try:
+            from .session_files import purge_account_sessions
+            purge_account_sessions(store.account(aid) or {
+                "id": aid, "name": login, "username": login},
+                remove_root=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("кэш сессии аккаунта %s не очищен: %s", aid, exc)
     return {"ok": True, "id": aid, "username": login,
             "platform": platform, "created": bool(created),
             "refreshed": not bool(created),
@@ -2387,7 +2399,8 @@ def proxy_list_bulk(lid: int, body: ProxyBulkIn):
     if not lst:
         raise HTTPException(404, "список не найден")
     scheme = body.default_scheme or lst.get("default_scheme") or "http"
-    existing = {p["dsn"] for p in store.proxies()}
+    existing = {proxies.proxy_identity_key(p.get("dsn") or "")
+                for p in store.proxies()}
     added, skipped = 0, 0
     for raw in (body.text or "").splitlines():
         line = raw.strip()
@@ -2399,10 +2412,11 @@ def proxy_list_bulk(lid: int, body: ProxyBulkIn):
             skipped += 1
             continue
         dsn = proxies.normalize_dsn(_apply_default_scheme(dsn_raw, scheme))
-        if dsn in existing:
+        identity = proxies.proxy_identity_key(dsn)
+        if identity in existing:
             skipped += 1
             continue
-        existing.add(dsn)
+        existing.add(identity)
         port = dsn.rsplit(":", 1)[-1]
         store.add_proxy(f"proxy-{port}", dsn, rotate_url=rotate_url,
                         list_id=lid)
@@ -2825,8 +2839,10 @@ def proxy9_generate(body: Proxy9GenIn):
                 info["error"] = str(exc)[:120]
         if body.add_to_list:
             name = f"9proxy-{info['ip'] or i}"
-            existing = {p["dsn"] for p in store.proxies()}
-            if dsn not in existing:
+            identity = proxies.proxy_identity_key(dsn)
+            existing = {proxies.proxy_identity_key(p.get("dsn") or "")
+                        for p in store.proxies()}
+            if identity not in existing:
                 store.add_proxy(name, dsn)
         results.append(info)
     store.step(None, f"9proxy: заказано {len(dsns)} прокси, рабочих "
@@ -2837,8 +2853,15 @@ def proxy9_generate(body: Proxy9GenIn):
 @app.post("/api/proxy9/assign")
 def proxy9_assign():
     """Раздать свободные прокси аккаунтам без прокси (по одному)."""
+    proxies_all = store.proxies()
     taken = {a["proxy_id"] for a in store.accounts() if a.get("proxy_id")}
-    free = [p for p in store.proxies() if p["id"] not in taken]
+    taken_keys = {proxies.proxy_identity_key(p.get("dsn") or "")
+                  for p in proxies_all if p.get("id") in taken}
+    free = proxies.unique_proxy_pool([
+        p for p in proxies_all
+        if p.get("id") not in taken
+        and proxies.proxy_identity_key(p.get("dsn") or "") not in taken_keys
+    ])
     accs = [a for a in store.accounts(only_enabled=True) if not a.get("proxy_id")]
     if not free:
         return {"assigned": 0, "reason": "нет свободных прокси"}

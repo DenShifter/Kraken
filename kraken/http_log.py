@@ -30,6 +30,7 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import socket
@@ -84,15 +85,14 @@ _SECRET_VALUE = re.compile(
 _MAX_BODY = 500
 _MAX_HEADER = 160
 
-# Кэш «хост прокси → IP»: резолвинг в фоновом потоке, чтобы не держать
-# сетевой поток на неизвестном DNS. Подробные логи — режим отладки, здесь
-# задержка в пару секунд на первом запросе некритична.
+# Необязательный кэш DNS входного gateway. Это не Exit IP; HTTP-логи не
+# вызывают этот резолвер и показывают gateway только как endpoint.
 _RESOLVE_CACHE: dict[str, str] = {}
 _RESOLVE_SEEN: set[str] = set()
 
 
 def _resolve_ip(host: str) -> str:
-    """IP прокси по имени хоста (best effort, никогда не бросает)."""
+    """Resolve the proxy gateway hostname, not its public Exit IP."""
     host = str(host or "").strip("[]")
     if not host:
         return ""
@@ -134,6 +134,23 @@ def _clean_proxy(proxy: str) -> str:
         tail = text.rsplit("@", 1)[-1]
         return tail.split("/")[0]
     return text.split("/")[0][:_MAX_HEADER]
+
+
+def _normalize_exit_ip(value) -> str:
+    """Return a canonical public-IP candidate, never a proxy hostname."""
+    try:
+        return ipaddress.ip_address(str(value or "").strip()).compressed
+    except ValueError:
+        return ""
+
+
+def _proxy_label(proxy: str, exit_ip: str = "") -> str:
+    """Display the gateway endpoint separately from a known egress IP."""
+    label = _clean_proxy(proxy)
+    normalized_exit_ip = _normalize_exit_ip(exit_ip)
+    if normalized_exit_ip:
+        return f"{label} (Exit IP {normalized_exit_ip})"
+    return label
 
 
 def _headers_line(headers) -> str:
@@ -256,7 +273,7 @@ def auth_scheme(value: str) -> str:
 
 def request_line(method: str, url: str, headers=None,
                  proxy: str = "", status: int = 0,
-                 cookie_jar=None) -> str:
+                 cookie_jar=None, exit_ip: str = "") -> str:
     """
     Строка диагностики ИСХОДЯЩЕГО запроса — то, что реально ушло в сеть.
 
@@ -268,7 +285,9 @@ def request_line(method: str, url: str, headers=None,
     `X-Mid` и `Accept-Language`.
 
     Секреты не печатаются: Bearer и Cookie только признаками наличия,
-    WWW-Claim — только masked/present с длиной, без значения claim.
+    WWW-Claim — только masked/present с длиной, без значения claim. DNS
+    gateway остаётся endpoint-меткой; Exit IP добавляется только когда
+    известен из checker/session, без подмены его DNS-адресом шлюза.
     """
     method = str(method or "").upper()
     path = str(url or "").split("?")[0]
@@ -277,7 +296,7 @@ def request_line(method: str, url: str, headers=None,
     scheme = auth_scheme(auth)
     out = [f"ИСХОДЯЩИЙ {method} {path}"]
     if proxy:
-        out.append(f"прокси {_clean_proxy(proxy)}")
+        out.append(f"прокси {_proxy_label(proxy, exit_ip)}")
     if status:
         out.append(f"HTTP {status}")
     out.append(f"req_auth={bool(auth)}")
@@ -331,7 +350,8 @@ def set_sink(callback) -> None:
 
 def record(method: str, url: str, proxy: str = "", status: int = 0,
            headers=None, body=None, error: str = "",
-           force: bool = False, context: dict | None = None) -> str:
+           force: bool = False, context: dict | None = None,
+           exit_ip: str = "") -> str:
     """
     Собрать и отправить одну строку подробного HTTP-лога.
 
@@ -344,9 +364,10 @@ def record(method: str, url: str, proxy: str = "", status: int = 0,
              str(url or "").split("?")[0]]
     line = " ".join(parts)
     if proxy:
-        label = _clean_proxy(proxy)
-        ip = _resolve_ip(label.rsplit(":", 1)[0] if ":" in label else label)
-        line += f" · прокси {label}" + (f" (IP {ip})" if ip else "")
+        # Resolving this hostname gives the gateway's DNS address, not the
+        # public egress IP. Label it as an exit IP only when a checker/session
+        # has already supplied that actual address.
+        line += f" · прокси {_proxy_label(proxy, exit_ip)}"
     if status:
         line += f" · HTTP {status}"
     # v2.1.8: признак авторизации — прямо в строке события. Раньше флаг
