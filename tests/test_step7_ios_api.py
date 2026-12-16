@@ -1,0 +1,265 @@
+"""Offline regression tests for Step 7 native iOS transport/profile behavior."""
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs
+from unittest.mock import Mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from kraken import ios_session, tls  # noqa: E402
+from kraken.engines.api_engine import ApiEngine  # noqa: E402
+from kraken.warmup import IosWarmupEngine  # noqa: E402
+
+
+class FakeResponse:
+    def __init__(self, payload=None, headers=None, status=200, url=""):
+        self.status_code = status
+        self.headers = dict(headers or {})
+        self._payload = payload if payload is not None else {"status": "ok"}
+        self.text = json.dumps(self._payload)
+        self.url = url
+        self.http_version = 2
+
+    def json(self):
+        return self._payload
+
+
+class FakeCookies:
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+
+    def get_dict(self):
+        return dict(self.values)
+
+    def set(self, name, value, **kwargs):
+        self.values[name] = value
+
+    def delete(self, name, **kwargs):
+        self.values.pop(name, None)
+
+    def __iter__(self):
+        return iter(())
+
+
+class FakeHttpSession:
+    """Minimal transport stand-in; never constructs curl_cffi."""
+
+    def __init__(self, responder=None, cookies=None):
+        self.headers = tls.CaseInsensitiveDict()
+        self.cookies = FakeCookies(cookies)
+        self.calls = []
+        self.responder = responder or (lambda method, url, kwargs:
+                                       FakeResponse(url=url))
+
+    def request(self, method, url, **kwargs):
+        self.calls.append({"method": method.upper(), "url": url, **kwargs})
+        response = self.responder(method.upper(), url, kwargs)
+        response.url = url
+        return response
+
+    def get(self, url, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return self.request("POST", url, **kwargs)
+
+    def _remember(self, *args, **kwargs):
+        pass
+
+
+PROFILE = {
+    "first_name": "Ada",
+    "username": "ada_ios",
+    "email": "ada@example.test",
+    "phone_number": "+38160000000",
+    "biography": "old bio",
+    "external_url": "https://example.test/profile",
+}
+
+
+def make_client(responder=None, cookies=None):
+    client = tls.NativeIosClient.__new__(tls.NativeIosClient)
+    client.account = {}
+    client.state = {"authorization": "Bearer IGT:2:test", "cookies": {}}
+    client.uuids = {
+        "ds_user_id": "123456",
+        "device_id": "device-uuid",
+        "phone_id": "phone-uuid",
+    }
+    client.user_id = "123456"
+    client.headers = tls.CaseInsensitiveDict({
+        "Authorization": "Bearer IGT:2:test",
+        "X-IG-App-ID": tls.NativeIosClient.APP_ID,
+    })
+    client.private = FakeHttpSession(responder, cookies)
+    client.private.headers.update(client.headers)
+    client._on_state_update = Mock()
+    client._save_state = Mock()
+    return client
+
+
+class Step7IosApiTests(unittest.TestCase):
+    def test_url_normalization_for_native_api_rupload_and_warmup_paths(self):
+        client = make_client()
+        endpoints = {
+            "clips/discover/":
+                "https://i.instagram.com/api/v1/clips/discover/",
+            "/api/v1/clips/discover/":
+                "https://i.instagram.com/api/v1/clips/discover/",
+            "/rupload_igvideo/123?upload_id=123":
+                "https://i.instagram.com/rupload_igvideo/123?upload_id=123",
+            "/api/v1/feed/timeline/":
+                "https://i.instagram.com/api/v1/feed/timeline/",
+            "tags/example/sections/":
+                "https://i.instagram.com/api/v1/tags/example/sections/",
+            "media/456/like/":
+                "https://i.instagram.com/api/v1/media/456/like/",
+            "clips/write_seen_state/":
+                "https://i.instagram.com/api/v1/clips/write_seen_state/",
+        }
+        for path, expected in endpoints.items():
+            with self.subTest(path=path):
+                client.request("GET", path)
+                self.assertEqual(client.private.calls[-1]["url"], expected)
+
+        warmup = IosWarmupEngine(SimpleNamespace(BASE_URL="https://i.instagram.com"))
+        for path, expected in endpoints.items():
+            with self.subTest(warmup_path=path):
+                self.assertEqual(warmup._url(path), expected)
+
+        api_transport = FakeHttpSession()
+        engine = ApiEngine.__new__(ApiEngine)
+        engine.cl = SimpleNamespace(BASE_URL="https://i.instagram.com",
+                                    private=api_transport)
+        for path in ("feed/timeline/", "tags/example/sections/"):
+            engine._ios_native_get(path)
+            self.assertEqual(
+                api_transport.calls[-1]["url"],
+                tls.build_native_api_url("https://i.instagram.com", path))
+
+    def test_rur_decoding_from_response_set_cookie_cookie_jar_and_metadata(self):
+        raw_rur = r'"US\054EAST%2Fregion"'
+        expected = "US,EAST/region"
+
+        client = make_client(
+            responder=lambda method, url, kwargs: FakeResponse(
+                headers={"Set-Cookie": f"rur={raw_rur}; Path=/; Domain=.instagram.com"},
+                url=url))
+        client.request("GET", "clips/discover/")
+        self.assertEqual(client.headers.get("ig-u-rur"), expected)
+        self.assertEqual(client.private.headers.get("ig-u-rur"), expected)
+        self.assertEqual(client.state.get("ig-u-rur"), expected)
+
+        cookies = ios_session.native_cookies({"cookies": {"rur": raw_rur}})
+        self.assertEqual(cookies.get("rur"), expected)
+
+        session = ios_session.session_from_dump({"session": {"ig-u-rur": raw_rur}})
+        self.assertEqual(session.get("rur"), expected)
+        metadata = ios_session.state_headers_from_dump({
+            "ios_meta_json": json.dumps({"ig-u-rur": raw_rur})})
+        self.assertEqual(metadata.get("rur"), expected)
+
+    def test_form_post_scrubs_encodes_and_sets_required_content_type(self):
+        client = make_client()
+        bio = "A & B + 100% # café"
+        client._form("/api/v1/accounts/edit_profile/", {
+            "biography": bio,
+            "android_version": 17,
+            "nested": {"dpi": 320, "keep": "yes"},
+        })
+        call = client.private.calls[-1]
+        self.assertEqual(call["method"], "POST")
+        self.assertEqual(call["headers"]["Content-Type"], tls.FORM_CONTENT_TYPE)
+        self.assertIsInstance(call["data"], str)
+        self.assertNotIn("#", call["data"])
+        self.assertNotIn("& B", call["data"])
+
+        signed_body = parse_qs(call["data"], keep_blank_values=True)["signed_body"][0]
+        self.assertTrue(signed_body.startswith("SIGNATURE."))
+        payload = json.loads(signed_body[len("SIGNATURE."):])
+        self.assertEqual(payload["biography"], bio)
+        self.assertEqual(payload["nested"], {"keep": "yes"})
+        self.assertNotIn("android_version", payload)
+        self.assertEqual(payload["_uid"], "123456")
+
+    def test_warmup_fallback_posts_use_signed_urlencoded_forms(self):
+        transport = FakeHttpSession()
+        client = SimpleNamespace(
+            BASE_URL="https://i.instagram.com", private=transport,
+            _kraken_ios_uuids={"uuid": "uuid-1", "device_id": "device-1",
+                               "phone_id": "phone-1", "ds_user_id": "123456"},
+            user_id="123456")
+        warmup = IosWarmupEngine(client)
+        for endpoint in ("clips/discover/", "clips/write_seen_state/",
+                         "media/456/like/"):
+            with self.subTest(endpoint=endpoint):
+                warmup._post_form(endpoint, {"media_id": "456",
+                                             "android_version": 17})
+                call = transport.calls[-1]
+                self.assertEqual(call["url"],
+                                 "https://i.instagram.com/api/v1/" + endpoint)
+                self.assertEqual(call["headers"]["Content-Type"],
+                                 tls.FORM_CONTENT_TYPE)
+                body = parse_qs(call["data"])["signed_body"][0]
+                payload = json.loads(body[len("SIGNATURE."):])
+                self.assertEqual(payload["media_id"], "456")
+                self.assertNotIn("android_version", payload)
+                self.assertEqual(payload["_uid"], "123456")
+
+    def test_current_user_to_edit_profile_hydrates_all_fields(self):
+        def respond(method, url, kwargs):
+            if "/accounts/current_user/" in url:
+                return FakeResponse({"user": PROFILE})
+            return FakeResponse({"status": "ok"})
+
+        client = make_client(respond)
+        result = client.set_biography("updated bio")
+        self.assertEqual(result, {"status": "ok"})
+        calls = client.private.calls
+        self.assertEqual([call["method"] for call in calls], ["GET", "POST"])
+        self.assertEqual(calls[0]["url"],
+                         "https://i.instagram.com/api/v1/accounts/current_user/?edit=true")
+        self.assertEqual(calls[1]["url"],
+                         "https://i.instagram.com/api/v1/accounts/edit_profile/")
+        self.assertEqual(calls[1]["headers"]["Content-Type"], tls.FORM_CONTENT_TYPE)
+        signed = parse_qs(calls[1]["data"])["signed_body"][0]
+        payload = json.loads(signed[len("SIGNATURE."):])
+        for key, value in PROFILE.items():
+            self.assertEqual(payload[key], "updated bio" if key == "biography" else value)
+        self.assertEqual(payload["_uid"], "123456")
+        self.assertEqual(payload["_uuid"], "device-uuid")
+        self.assertEqual(payload["device_id"], "phone-uuid")
+
+    def test_api_engine_bio_update_uses_account_edit_profile(self):
+        engine = ApiEngine.__new__(ApiEngine)
+        engine._logged_in = True
+        engine.cl = SimpleNamespace(account_edit=Mock(
+            return_value={"status": "ok", "skipped": True}))
+        engine.save = Mock()
+        engine.step = Mock()
+        self.assertTrue(engine.change_bio("new bio"))
+        engine.cl.account_edit.assert_called_once_with(biography="new bio")
+        engine.save.assert_called_once_with()
+        self.assertIn("не изменено", engine.step.call_args.args[0])
+
+    def test_unchanged_biography_skips_edit_profile_post(self):
+        def respond(method, url, kwargs):
+            return FakeResponse({"user": PROFILE})
+
+        client = make_client(respond)
+        with self.assertLogs("kraken.tls", level="INFO") as logs:
+            result = client.set_biography("old bio")
+        self.assertTrue(result.get("skipped"))
+        self.assertEqual(len(client.private.calls), 1)
+        self.assertEqual(client.private.calls[0]["method"], "GET")
+        self.assertTrue(any("biography unchanged" in line for line in logs.output))
+
+
+if __name__ == "__main__":
+    unittest.main()
