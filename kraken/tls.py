@@ -3686,7 +3686,7 @@ class NativeIosClient:
         return accept_language_for(locale)
 
     def _prepare_avatar_upload(self) -> None:
-        """Refresh IGT:2 routing state and refuse a native-default claim."""
+        """Refresh IGT:2 routing state before native avatar uploads."""
         language = self._avatar_accept_language()
         self.headers["Accept-Language"] = language
         try:
@@ -3700,11 +3700,10 @@ class NativeIosClient:
         if not isinstance(user, dict) or not (user.get("pk") or user.get("username")):
             raise RuntimeError(
                 "avatar session preflight did not confirm current_user")
-        claim = self._current_www_claim()
-        if not claim or claim == "0":
-            raise RuntimeError(
-                "avatar upload stopped: current_user did not provide a real "
-                "X-IG-WWW-Claim (refusing native fallback 0)")
+        # Native IGT:2 sessions may legitimately receive no claim header from
+        # current_user. The native fallback "0" is acceptable once the live
+        # response has confirmed the account.
+        claim = str(self._current_www_claim() or "0").strip() or "0"
         self.headers["X-IG-WWW-Claim"] = claim
         self.state["www_claim"] = claim
         try:
@@ -4331,30 +4330,78 @@ class NativeIosClient:
         response = self.get_current_user()  # GET current_user/?edit=true
         user = response.get("user") if isinstance(response, dict) else {}
         user = user if isinstance(user, dict) else {}
-        return {key: str(user.get(key) or "")
-                for key in ("first_name", "username", "email", "phone_number",
-                            "biography", "external_url")
-                if key in user}
+        fields = ("username", "first_name", "biography", "external_url",
+                  "email", "phone_number", "gender")
+        missing = [key for key in fields if key not in user]
+        if missing:
+            # Never turn an omitted response field into an empty form value:
+            # edit_profile may interpret that as a request to erase it.
+            raise RuntimeError(
+                "current_user/?edit=true omitted required profile fields: "
+                + ", ".join(missing))
+        return {key: str(user[key] if user[key] is not None else "")
+                for key in fields}
+
+    def _account_edit_headers(self) -> dict[str, str]:
+        """Build the routing headers required by native edit_profile POSTs."""
+        sources = (
+            getattr(self, "headers", None),
+            getattr(self, "state", None),
+            getattr(self, "account", None),
+            getattr(self, "uuids", None),
+        )
+
+        def value_for(*names: str) -> str:
+            wanted = {str(name).strip().lower() for name in names}
+            for source in sources:
+                if not hasattr(source, "items"):
+                    continue
+                for key, value in source.items():
+                    if (str(key).strip().lower() in wanted
+                            and str(value or "").strip()):
+                        return str(value).strip()
+            return ""
+
+        ds_user_id = (value_for("ig-u-ds-user-id", "ds_user_id", "user_id")
+                      or str(getattr(self, "_kraken_current_user_id", "")
+                             or getattr(self, "user_id", "") or "").strip())
+        session_headers = {
+            "ig-u-rur": value_for("ig-u-rur", "rur"),
+            "ig-u-ds-user-id": ds_user_id,
+            "X-MID": value_for("X-MID", "mid"),
+            # Native IGT:2 sessions allow the protocol fallback "0" when the
+            # live current_user response did not issue a claim.
+            "X-IG-WWW-Claim": self._current_www_claim(),
+        }
+        missing = [name for name in ("ig-u-rur", "ig-u-ds-user-id", "X-MID")
+                   if not session_headers[name]]
+        if missing:
+            raise RuntimeError(
+                "Native iOS edit_profile blocked: missing required session "
+                "headers " + ", ".join(missing))
+        return session_headers
 
     def account_edit(self, **fields):
+        updates = dict(fields or {})
+        if not updates:
+            log.info("Native iOS profile edit skipped: no fields requested")
+            return {"status": "ok", "skipped": True}
+
         u = dict(self.uuids)
         payload = self._current_edit_fields()
-        updates = dict(fields or {})
-        biography_matches = (
-            "biography" in updates and "biography" in payload
-            and str(updates.get("biography") or "") == payload["biography"])
-        other_fields_match = all(
-            key == "biography" or
-            (key in payload and str(value or "") == payload[key])
-            for key, value in updates.items())
-        if biography_matches and other_fields_match:
-            log.info("Native iOS profile edit skipped: biography unchanged")
+        if all(
+                key in payload
+                and str(value if value is not None else "") == payload[key]
+                for key, value in updates.items()):
+            log.info("Native iOS profile edit skipped: requested values unchanged")
             return {"status": "ok", "skipped": True}
+
         payload.update(updates)
         payload.setdefault("_uid", str(self.user_id or u.get("ds_user_id") or ""))
         payload.setdefault("_uuid", str(u.get("device_id") or ""))
         payload.setdefault("device_id", str(u.get("phone_id") or u.get("device_id") or ""))
-        return self._form("/api/v1/accounts/edit_profile/", payload)
+        return self._form("/api/v1/accounts/edit_profile/", payload,
+                           headers=self._account_edit_headers())
 
     def set_biography(self, biography):
         """Compatibility alias for the native edit_profile biography update."""
@@ -4365,7 +4412,8 @@ class NativeIosClient:
         upload_id = str(upload_id or int(time.time() * 1000))
         # Refresh account-bound routing headers immediately before the first
         # upload POST. This GET captures x-ig-set-www-claim and ig-set-u-rur;
-        # an IGT:2 avatar must never be sent with the synthetic claim "0".
+        # when no fresh claim is returned, confirmed IGT:2 may use the native
+        # default claim "0".
         self._prepare_avatar_upload()
         entity_name = f"{upload_id}_0_{uuid.uuid4().hex[:12]}"
         params = {

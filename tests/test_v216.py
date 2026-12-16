@@ -360,8 +360,11 @@ cl2.headers["X-Bloks-Version-Id"] = "BLOKS-1"
 def profile_response(method, url, **kwargs):
     if "current_user" in url:
         return FakeResp(200, {"status": "ok", "user": {
-            "pk": 5522113344, "first_name": "Live Name", "username": "t",
+            "pk": 5522113344, "username": "t", "first_name": "Live Name",
+            "biography": "Live biography",
+            "external_url": "https://example.test/profile",
             "email": "t@example.test", "phone_number": "+38160000000",
+            "gender": "2",
         }})
     return FakeResp(200, {"status": "ok"})
 

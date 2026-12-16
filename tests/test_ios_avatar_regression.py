@@ -182,17 +182,34 @@ class IosAvatarRegressionTests(unittest.TestCase):
         self.assertEqual(header(changed, "X-IG-WWW-Claim"), fresh_claim)
         self.assertEqual(header(changed, "ig-u-rur"), fresh_rur)
 
-    def test_avatar_refuses_to_upload_if_preflight_has_no_real_claim(self):
+    def test_confirmed_igt2_avatar_uses_zero_claim_when_current_user_omits_it(self):
         def respond(method, url, kwargs):
-            return FakeResponse({"status": "ok",
-                                 "user": {"pk": "123456"}})
+            if method == "GET":
+                return FakeResponse({"status": "ok",
+                                     "user": {"pk": "123456"}})
+            return FakeResponse({"status": "ok"})
 
         client = make_client(respond, locale="en_US", claim="0")
-        with self.assertRaisesRegex(RuntimeError, "refusing native fallback 0"):
-            client.change_profile_picture(b"binary-jpeg", "NO-CLAIM")
+        result = client.change_profile_picture(b"binary-jpeg", "ZERO-CLAIM")
 
-        self.assertEqual(len(client.private.calls), 1)
-        self.assertEqual(client.private.calls[0]["method"], "GET")
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual([call["method"] for call in client.private.calls],
+                         ["GET", "POST", "POST"])
+        upload, change = client.private.calls[1:]
+        self.assertEqual(header(upload, "X-IG-WWW-Claim"), "0")
+        self.assertEqual(header(change, "X-IG-WWW-Claim"), "0")
+        self.assertIn("rupload_igphoto", upload["url"])
+        self.assertIn("change_profile_picture", change["url"])
+
+    def test_avatar_still_requires_confirmed_current_user(self):
+        client = make_client(
+            lambda *_: FakeResponse({"status": "ok", "user": {}}),
+            locale="en_US", claim="0")
+        with self.assertRaisesRegex(RuntimeError,
+                                    "avatar session preflight did not confirm"):
+            client.change_profile_picture(b"binary-jpeg", "UNCONFIRMED")
+
+        self.assertEqual([call["method"] for call in client.private.calls], ["GET"])
 
     def test_change_profile_picture_waits_for_http_200_rupload(self):
         def respond(method, url, kwargs):
