@@ -5612,7 +5612,7 @@ function cfFillSelects(){
   if (al && !busy){
     const ls = accLists();
     al.innerHTML = ls.length
-      ? ls.map(l => `<option value="${l.id}">${esc(l.name)} · ${l.total||0} шт (${l.live||0} живых)</option>`).join('')
+      ? ls.map(l => `<option value="${l.id}">${esc(l.name)} · ${l.total||0} шт (${l.live||0} готовы)</option>`).join('')
       : '<option value="0">— нет списков аккаунтов —</option>';
   }
   // пулы прокси
@@ -5817,7 +5817,7 @@ function cfAccListChange(){
   const ls = accLists();
   const l = ls.find(x => x.id === +$('cf-acclist').value);
   if (hint) hint.textContent = l
-    ? `В списке «${l.name}»: ${l.total||0} аккаунтов, ${l.live||0} живых.`
+    ? `В списке «${l.name}»: ${l.total||0} аккаунтов, ${l.live||0} готовы к запуску.`
     : 'Откуда брать аккаунты для залива.';
   cfRenderAccs([]);
 }
@@ -5845,7 +5845,9 @@ function cfRenderAccs(selected){
       <input type="checkbox" value="${a.id}" ${sel.has(String(a.id))?'checked':''}
              onchange="this.parentElement.classList.toggle('on',this.checked)">
       <span class="nm">${esc(a.username)}</span>
-      ${a.status === 'ok' ? '<span class="pill cook">живой</span>' : ''}
+      ${accountLaunchReady(a)
+        ? '<span class="pill cook">готов</span>'
+        : `<span class="pill bad" title="${esc(a.launch_reason || a.status_detail || '')}">${esc(accountLaunchLabel(a))}</span>`}
     </label>`).join('');
 }
 
@@ -6198,6 +6200,8 @@ async function tkStart(){
   const sel = $('tk-config');
   const c = CFS.find(x => String(x.id) === (sel ? sel.value : ''));
   const chk = $('tk-check');
+  const fwToggle = $('tk-force-now');
+  const forceNowRequested = !!(fwToggle && fwToggle.checked && TK_MODE === 'now');
 
   // проверки перед запуском
   const problems = [];
@@ -6207,7 +6211,7 @@ async function tkStart(){
     if (!c.account_list_id) problems.push('у конфигурации нет списка аккаунтов');
     if (c.proxy_source !== 'proxy9' && !c.proxy_list_id) problems.push('у конфигурации нет прокси');
     const list = accLists().find(l => l.id === c.account_list_id);
-    if (list && !(list.live > 0)) problems.push('в списке аккаунтов нет живых');
+    if (list && !(list.live > 0) && !forceNowRequested) problems.push('в списке нет аккаунтов, готовых к запуску');
   }
   if (TK_MODE === 'at' && !$('tk-date').value) problems.push('укажи дату');
   if (TK_MODE !== 'now' && !$('tk-time').value) problems.push('укажи время');
@@ -6228,7 +6232,7 @@ async function tkStart(){
   const ok = await showModal({
     title: 'Запустить задание?',
     description: `«${c.name}» · пресет «${c.preset_name||'—'}» · ` +
-      `${nAcc ? nAcc + ' аккаунтов' : (list ? 'все живые из «' + list.name + '»' : 'аккаунты из конфигурации')} · ` +
+      `${nAcc ? nAcc + ' аккаунтов' : (list ? 'все готовые к запуску из «' + list.name + '»' : 'аккаунты из конфигурации')} · ` +
       `запуск ${when}.`,
     confirmText: '► Запустить',
   });
@@ -6242,15 +6246,21 @@ async function tkStart(){
   }
 
   try{
-    const fw = $('tk-force-now');
-    const forceNow = !!(fw && fw.checked && TK_MODE === 'now');
+    const forceNow = forceNowRequested;
     const r = await api('/api/tasks/start', 'POST', {
       config_id: c.id, schedule_mode: TK_MODE, scheduled_at,
       force_now: forceNow,
     });
-    showToast(r.scheduled ? 'Задание поставлено в расписание'
-              : (forceNow ? 'Задание запущено без ожидания' : 'Задание запущено'),
-              'success');
+    const baseMessage = r.scheduled ? 'Задание поставлено в расписание'
+      : (forceNow ? 'Задание запущено без ожидания' : 'Задание запущено');
+    const skipped = Number(r.accounts_blocked || 0);
+    const issueSummary = (r.account_issues || []).slice(0, 3)
+      .map(a => `${a.username}: ${a.reason}`).join('; ');
+    const message = skipped
+      ? `${baseMessage} · готово ${r.accounts}, пропущено ${skipped}` +
+        (issueSummary ? `: ${issueSummary}` : '')
+      : baseMessage;
+    showToast(message, skipped ? 'warn' : 'success');
     await tkLoad();
     if (r.task_id && !r.scheduled){
       TK_OPEN[r.task_id] = true;
@@ -6554,6 +6564,17 @@ function accCurrentList(){
   return ls.find(l => l.id === ACC_LIST) || null;
 }
 
+function accountLaunchStatus(a){
+  return (a && (a.launch_status || a.status)) || '';
+}
+function accountLaunchReady(a){
+  return !!(a && (a.launch_ready !== undefined
+    ? a.launch_ready : a.status === 'ok'));
+}
+function accountLaunchLabel(a){
+  return (a && a.launch_label) || accountLaunchStatus(a) || '—';
+}
+
 /* ---- главный экран: карточки списков ---- */
 function renderAccLists(){
   const box = $('ac-cards');
@@ -6567,7 +6588,7 @@ function renderAccLists(){
   box.innerHTML = ls.map(l => {
     const rows = all.filter(a => a.list_id === l.id);
     const total = rows.length;
-    const live = rows.filter(a => a.status === 'ok').length;
+    const live = rows.filter(accountLaunchReady).length;
     const posted = rows.reduce((n, a) => n + (a.posted_total || 0), 0);
     const pct = total ? Math.round(live / total * 100) : 0;
     return `<div class="preset-card" onclick="accOpen(${l.id})">
@@ -6575,7 +6596,7 @@ function renderAccLists(){
       <div class="pc-folder">${l.note ? esc(l.note) : 'список аккаунтов'}</div>
       <div class="pc-meta">
         <span><b>${total}</b> аккаунтов</span>
-        <span style="color:${live ? 'var(--ok)' : 'var(--faint)'}"><b style="color:inherit">${pct}%</b> живых</span>
+        <span style="color:${live ? 'var(--ok)' : 'var(--faint)'}"><b style="color:inherit">${pct}%</b> готовы</span>
         <span><b>${posted}</b> залито</span>
       </div>
     </div>`;
@@ -6956,49 +6977,56 @@ function renderAccounts(){
   // сводка под названием списка
   const sum = $('ac-summary');
   if (sum){
-    const liveN = rows.filter(a => a.status === 'ok').length;
+    const readyN = rows.filter(accountLaunchReady).length;
     const postedN = rows.reduce((n, a) => n + (a.posted_total || 0), 0);
-    sum.textContent = `${rows.length} аккаунтов · ${liveN} живых · ${postedN} постов залито`;
+    sum.textContent = `${rows.length} аккаунтов · ${readyN} готовы к запуску · ${postedN} постов залито`;
   }
 
   const sub = $('acc-sub');
   if (sub){
-    const live = rows.filter(a => a.status === 'ok').length;
-    const bad = rows.filter(a => ['error','challenge','checkpoint','ban','banned','suspended'].includes(a.status)).length;
-    const unch = rows.filter(a => !a.status || a.status === 'new' || a.status === 'unchecked').length;
-    sub.textContent = `${live} живых · ${bad} с ошибками · ${unch} не проверено · ` +
+    const readyN = rows.filter(accountLaunchReady).length;
+    const bad = rows.filter(a => !accountLaunchReady(a)).length;
+    const unch = rows.filter(a => ['new','unchecked',''].includes(
+      String(accountLaunchStatus(a)).toLowerCase()) && accountLaunchReady(a)).length;
+    sub.textContent = `${readyN} готовы · ${bad} требуют внимания · ${unch} не проверено · ` +
                       `одновременно ${S.settings.concurrency}`;
   }
   const body = $('acc-body');
   if (!body) return;
 
   let view = rows;
-  if (ACC_FILTER === 'live') view = rows.filter(a => a.status === 'ok');
-  else if (ACC_FILTER === 'bad') view = rows.filter(a => ['error','challenge','checkpoint','ban','banned','suspended'].includes(a.status));
-  else if (ACC_FILTER === 'unchecked') view = rows.filter(a => !a.status || a.status === 'new' || a.status === 'unchecked');
+  if (ACC_FILTER === 'live') view = rows.filter(a =>
+    accountLaunchReady(a) && accountLaunchStatus(a) === 'ok');
+  else if (ACC_FILTER === 'bad') view = rows.filter(a => !accountLaunchReady(a));
+  else if (ACC_FILTER === 'unchecked') view = rows.filter(a =>
+    ['new','unchecked',''].includes(String(accountLaunchStatus(a)).toLowerCase()));
   // «Отработанные» — выполнившие план по пресету; их не запускаем повторно
   else if (ACC_FILTER === 'exhausted') view = rows.filter(a => a.exhausted);
   // фильтр платформы работает поверх статусного
   if (ACC_PLATFORM !== 'all') view = view.filter(a => accPlatformOf(a) === ACC_PLATFORM);
 
-  // checkpoint — отдельный статус: аккаунт ЖИВОЙ, Instagram просит
-  // подтвердить вход с телефона. Это НЕ «сессия истекла» и не ошибка.
-  // ban/banned — постоянная блокировка Instagram. Отделён от «Ошибка»:
-  // аккаунт не должен попадать в автозапуск и ретраи, пока оператор не
-  // заменит или не восстановит его.
+  // Статус и причина приходят с backend из общего account-readiness helper;
+  // сырое status=ok больше не делает зелёным аккаунт на cooldown или без IGT:2.
   const stName = {ok:'Живой', working:'В работе', cooldown:'Пауза', error:'Ошибка',
                   challenge:'Чекпоинт', checkpoint:'Чекпоинт', ban:'Бан',
                   banned:'Забанен', suspended:'Забанен',
-                  login_required:'Сессия истекла',
-                  new:'Не проверен', pause:'Пауза', unchecked:'Не проверен'};
+                  login_required:'Требуется перевход', disabled:'Выключен',
+                  exhausted:'Отработан', new:'Не проверен',
+                  pause:'Пауза', unchecked:'Не проверен'};
   const stCls = {ok:'b-ok', working:'b-info', cooldown:'b-warn', error:'b-err',
                  challenge:'b-warn', checkpoint:'b-warn', ban:'b-err',
                  banned:'b-err', suspended:'b-err',
-                 login_required:'b-warn',
-                 new:'b-mute', pause:'b-warn', unchecked:'b-mute'};
+                 login_required:'b-warn', disabled:'b-mute',
+                 exhausted:'b-mute', new:'b-mute', pause:'b-warn',
+                 unchecked:'b-mute'};
 
   body.innerHTML = view.map(a => {
-    const cls = stCls[a.status] || 'b-mute';
+    const state = accountLaunchStatus(a);
+    const stateLabel = a.launch_label || stName[state] || state || '—';
+    const expiredCooldown = state === 'new'
+      && ['cooldown','pause'].includes(String(a.status || '').toLowerCase());
+    const stateReason = a.launch_reason || (expiredCooldown ? '' : a.status_detail || '');
+    const cls = stCls[state] || 'b-mute';
     // ─── ПЛАТФОРМА И СПОСОБ ВХОДА ───
     // iOS: бейдж «iOS Сессия» + модель iPhone из токена (iPhone 16 Pro).
     // Если iOS-сессии нет — честный бейдж «Нужна iOS-сессия».
@@ -7011,7 +7039,7 @@ function renderAccounts(){
         auth = `<span class="pill ios" title="Нативный Apple iOS API: Authorization Bearer IGT:2">iOS Сессия</span>`;
         if (model) auth += ` <span class="pill ios-model">${esc(model)}</span>`;
       } else {
-        auth = `<span class="pill bad" title="Веб-куки и пароль для iPhone отключены">Нужна iOS-сессия</span>`;
+        auth = `<span class="pill bad" title="${esc(a.ios_session_reason || 'Веб-куки и пароль для iPhone отключены')}">Нужна iOS-сессия</span>`;
       }
     } else {
       const mode = (a.auth_mode || '').toLowerCase();
@@ -7030,9 +7058,9 @@ function renderAccounts(){
       </td>
       <td><div class="chips">${auth}</div></td>
       <td>
-        <span class="badge ${cls}">${stName[a.status] || a.status || '—'}</span>
-        ${a.exhausted ? `<span class="badge b-mut" title="Выполнил план публикаций по пресету — повторно не запускается">Отработан</span>` : ''}
-        ${a.status_detail ? `<div class="sub" style="margin:2px 0 0;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.status_detail)}">${esc((a.status_detail||'').slice(0,40))}</div>` : ''}
+        <span class="badge ${cls}" title="${esc(stateReason)}">${esc(stateLabel)}</span>
+        ${a.exhausted && state !== 'exhausted' ? `<span class="badge b-mut" title="Выполнил план публикаций по пресету — повторно не запускается">Отработан</span>` : ''}
+        ${stateReason ? `<div class="sub" style="margin:2px 0 0;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(stateReason)}">${esc(stateReason.slice(0,40))}</div>` : ''}
       </td>
       <td class="mono">${fmt(a.followers)}</td>
       <td class="mono">${fmt(posted)}</td>
@@ -7447,14 +7475,17 @@ async function saveBatchSettings(){
 async function batchPreview(){
   try{
     const r=await api('/api/batch/preview','POST',{size:+$('b-size').value});
-    const rows=r.accounts.map(a=>`<tr><td>${esc(a.account)}</td><td>${a.videos}</td><td><span class="pill">${esc(a.engine)}</span></td><td>${a.auth}${a.totp?' + 2FA':''}</td></tr>`).join('');
+    const rows=r.accounts.map(a=>`<tr><td>${esc(a.account)}</td><td>${a.videos}</td><td><span class="pill">${esc(a.engine)}</span></td><td>${esc(a.auth)}${a.totp?' + 2FA':''}</td></tr>`).join('');
+    const issues=(r.account_issues||[]).map(a=>`<div>${esc(a.username)}: ${esc(a.reason)}</div>`).join('');
     const mins=Math.round(r.estimate_sec/60);
     $('batch-plan').innerHTML=`
       <div class="note ${r.enough?'':'warn'}">
         ${r.enough?'✅':'⚠️'} Креативов: <b>${r.creatives_available}</b>, нужно <b>${r.creatives_needed}</b> (режим ${r.mode}).
+        Готовых аккаунтов: <b>${r.accounts_ready||0}</b>${r.accounts_total!==undefined?` из ${r.accounts_total}`:''}.
         Всего видео: <b>${r.total_videos}</b>, примерно <b>${mins} мин</b>.
       </div>
-      <table><thead><tr><th>Аккаунт</th><th>Видео</th><th>Движок</th><th>Вход</th></tr></thead><tbody>${rows||'<tr><td colspan=4 class="muted">Нет аккаунтов</td></tr>'}</tbody></table>`;
+      ${issues?`<div class="note warn">Аккаунты не готовы к запуску:<br>${issues}</div>`:''}
+      <table><thead><tr><th>Аккаунт</th><th>Видео</th><th>Движок</th><th>Вход</th></tr></thead><tbody>${rows||'<tr><td colspan=4 class="muted">Нет готовых аккаунтов</td></tr>'}</tbody></table>`;
   }catch(e){toast('Ошибка: '+e.message);}
 }
 async function batchRun(){
@@ -7465,6 +7496,7 @@ async function batchRun(){
     const r=await api('/api/batch/schedule','POST',{size:size,start:true});
     let msg=`Создано ${r.created} заданий`;
     if(r.warnings&&r.warnings.length)msg+='\n⚠️ '+r.warnings.join('\n');
+    if(r.account_issues&&r.account_issues.length)msg+='\nНе готовы: '+r.account_issues.map(a=>`${a.username}: ${a.reason}`).join('; ');
     toast(msg,7000);
     if(r.plan){
       $('batch-plan').innerHTML='<div class="note">План: '+r.plan.map(p=>`${esc(p.account)} — ${p.videos} видео`).join(' · ')+'</div>';
@@ -7978,7 +8010,9 @@ async function runBatchNow(){
     const accs=$('q-acc').value;
     const r=await api('/api/batch/run','POST',{size:n,account_ids:accs?[+accs]:[]});
     $('q-plan').style.display='block';
-    $('q-plan').innerHTML=`<b>Создано заданий: ${r.created}</b> · ${(r.plan||[]).map(p=>p.account+': '+p.videos).join(', ')||'ничего'}`;
+    const issues=(r.account_issues||[]).map(a=>`${esc(a.username)}: ${esc(a.reason)}`).join('<br>');
+    $('q-plan').innerHTML=`<b>Создано заданий: ${r.created}</b> · ${(r.plan||[]).map(p=>esc(p.account)+': '+p.videos).join(', ')||'ничего'}`+
+      (issues?`<br><span class="warn">Не готовы:<br>${issues}</span>`:'');
     refresh();
   }catch(e){toast(e.message,7000);}
 }
@@ -7988,9 +8022,11 @@ async function qPreview(){
   try{
     const r=await api('/api/batch/preview','POST',{account_ids:accs?[+accs]:[],size:n});
     $('q-plan').style.display='block';
+    const issues=(r.account_issues||[]).map(a=>`${esc(a.username)}: ${esc(a.reason)}`).join('<br>');
     $('q-plan').innerHTML='<b>План пачки</b><br>'+(r.accounts||[]).map(a=>`${esc(a.account)} — ${a.videos} видео (${esc(a.engine)}, ${esc(a.auth)})`).join('<br>')+
       `<br>В библиотеке креативов: <b>${r.creatives_available}</b>`+
-      (r.enough?` <span style="color:#7dffa0">✅ хватает</span>`:` <span style="color:#ffb454">⚠️ не хватает</span>`);
+      (r.enough?` <span style="color:#7dffa0">✅ хватает</span>`:` <span style="color:#ffb454">⚠️ не хватает</span>`)+
+      (issues?`<br><span class="warn">Не готовы к запуску:<br>${issues}</span>`:'');
   }catch(e){toast(e.message,7000);}
 }
 async function delJob(id){await api('/api/jobs/'+id,'DELETE');refresh();}

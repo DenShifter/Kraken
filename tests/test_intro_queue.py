@@ -23,7 +23,8 @@ class IntroQueueTests(unittest.TestCase):
         with patch.object(Runner, "_sweep_legacy_temp", return_value=0):
             self.runner = Runner(self.store, self.root / "runner")
 
-        self.account_id = self.store.add_account("intro-account", "intro-account")
+        self.account_id = self.store.add_account(
+            "intro-account", "intro-account", platform="android")
         self.preset_id = self.store.add_preset(
             "intro-preset", posts_per_acc=2, warmup_on=0,
             intro_on=1, intro_folder=str(self.root / "intro"))

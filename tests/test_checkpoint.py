@@ -96,8 +96,8 @@ html = open(os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "web", "index.html"), encoding="utf-8").read()
 check("UI знает статус checkpoint",
       "checkpoint:'Чекпоинт'" in html.replace(" ", ""))
-check("UI: login_required → «Сессия истекла»",
-      "login_required:'Сессия истекла'" in html.replace("\n", " "))
+check("UI: login_required → «Требуется перевход»",
+      "login_required:'Требуется перевход'" in html.replace("\n", " "))
 check("UI больше не пишет «Нужен вход» для challenge",
       "challenge:'Нуженвход'" not in html.replace(" ", ""))
 

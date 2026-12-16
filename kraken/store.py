@@ -2362,23 +2362,25 @@ class Store:
     # ================= списки аккаунтов =================
 
     def account_lists(self) -> list[dict]:
-        """Все списки аккаунтов + счётчики (сколько всего и сколько живых)."""
+        """All account lists with counts from the canonical readiness check."""
+        from .account_readiness import evaluate_account_readiness
+
         rows = [dict(r) for r in self.conn.execute(
             "SELECT * FROM account_lists ORDER BY id").fetchall()]
-        for r in rows:
-            stats = self.conn.execute(
-                "SELECT COUNT(*) AS total,"
-                " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS live,"
-                " SUM(CASE WHEN status IN ('error','challenge','checkpoint',"
-                "                           'ban','banned','suspended',"
-                "                           'login_required')"
-                "          THEN 1 ELSE 0 END) AS bad,"
-                " SUM(CASE WHEN status='new' THEN 1 ELSE 0 END) AS fresh "
-                "FROM accounts WHERE list_id = ?", (r["id"],)).fetchone()
-            r["total"] = int(stats["total"] or 0)
-            r["live"] = int(stats["live"] or 0)
-            r["bad"] = int(stats["bad"] or 0)
-            r["unchecked"] = int(stats["fresh"] or 0)
+        for row in rows:
+            accounts = self._all(
+                "SELECT * FROM accounts WHERE list_id = ?", (row["id"],))
+            readiness = [evaluate_account_readiness(account)
+                         for account in accounts]
+            row["total"] = len(accounts)
+            # The configuration picker uses `live` as its preflight count;
+            # include structurally valid, not-yet-checked sessions too.
+            row["live"] = sum(1 for result in readiness if result["ok"])
+            row["bad"] = sum(1 for result in readiness if not result["ok"])
+            row["unchecked"] = sum(
+                1 for result in readiness
+                if result["ok"]
+                and result["status"] in ("", "new", "unchecked"))
         return rows
 
     def add_account_list(self, name: str, note: str = "") -> int:
@@ -2689,10 +2691,22 @@ class Store:
         self.log(aid, "info" if status == "ok" else "warning",
                  f"{status}: {detail}" if detail else status)
 
-    def cooldown(self, aid: int, minutes: int) -> None:
+    def cooldown(self, aid: int, minutes: int, reason: str = "") -> None:
+        # Preserve the reason written immediately before the pause. Callers
+        # that know the classified cause can pass it explicitly so an old
+        # network detail can never turn a new Instagram throttle releasable.
+        current = self.account(aid) or {}
+        reason = str(reason or current.get("status_detail") or "").strip()
+        low = reason.lower()
+        if low.startswith("пауза "):
+            reason = reason.partition(" · ")[2].strip()
+        elif low.startswith("пауза снята"):
+            reason = ""
+        detail = f"пауза {minutes} мин"
+        if reason:
+            detail += f" · {reason}"
         self.update_account(aid, cooldown_until=time.time() + minutes * 60,
-                            status="cooldown",
-                            status_detail=f"пауза {minutes} мин")
+                            status="cooldown", status_detail=detail[:500])
 
     # ═══════════════════════════════════════════════════════════════
     #  Ручной запуск: снятие сетевых пауз
@@ -2720,7 +2734,7 @@ class Store:
         "сеть", "прокси", "proxy", "network", "таймаут", "timeout",
         "curl:", "connect", "туннел", "tunnel", "dns", "resolve",
         "обрыв", "соединен", "ssl", "tls", "html-заглушк", "заглушка",
-        "429", "parse", "разбор", "unknown", "неизвестн",
+        "parse", "разбор",
     )
 
     # Признаки антиспама Instagram — такие паузы НЕ снимаем.
@@ -3202,9 +3216,10 @@ class Store:
                " AND (COALESCE(j.task_id, 0) = 0"
                "      OR t.status IN ('running', 'scheduled'))"
                " AND (j.scheduled_at <= ? OR COALESCE(j.force_now, 0) = 1)"
-               " AND a.enabled = 1 AND a.cooldown_until <= ?"
+               " AND a.enabled = 1 AND COALESCE(a.exhausted,0) = 0"
+               " AND a.cooldown_until <= ?"
                " AND LOWER(COALESCE(a.status,'')) NOT IN"
-               " ('challenge','checkpoint','ban','banned','suspended',"
+               " ('error','challenge','checkpoint','ban','banned','suspended',"
                "  'login_required')")
         params: list = [time.time(), time.time()]
         if exclude_accounts:

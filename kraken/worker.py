@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import (captions, media, photos, presets, proxies, scenarios, stories,
                tagbank, uniqueizer)
 from . import scenarios as scenes
+from .account_readiness import (evaluate_account_readiness,
+                                partition_runnable_accounts)
 from .engines import (EngineError, ErrorKind, classify_exception, make_engine)
 from .media_types import IMAGE_EXT, VIDEO_EXT
 from .paths import TMP_DIR
@@ -45,14 +47,6 @@ def interruptible_wait(seconds: float, should_stop) -> bool:
 # Нейтральные эмодзи для макроса {emoji} в описании профиля.
 # Набор намеренно безобидный: без флагов, без символов рекламы.
 EMOJI_POOL = ("✨", "🔥", "🌿", "⚡", "💫", "🎯", "📌", "🌙", "🩶", "🎬")
-
-# These account states require an operator or Instagram-side recovery; jobs
-# must not be auto-created or retried until the account is explicitly fixed.
-NON_RUNNABLE_ACCOUNT_STATUSES = frozenset({
-    "challenge", "checkpoint", "ban", "banned", "suspended",
-    "login_required",
-})
-
 
 # Часовые пояса. На Windows у Python нет системной базы tzdata, поэтому
 # ZoneInfo("Europe/Kyiv") падает с ZoneInfoNotFoundError, если пакет tzdata
@@ -460,23 +454,9 @@ class Runner:
 
     def can_post(self, account: dict,
                  job: dict | None = None) -> tuple[bool, str]:
-        if not account["enabled"]:
-            return False, "выключен"
-        status = str(account.get("status") or "").strip().lower()
-        if status in NON_RUNNABLE_ACCOUNT_STATUSES:
-            reason = ("аккаунт забанен" if status in
-                      {"ban", "banned", "suspended"}
-                      else "требуется подтвердить вход" if status in
-                      {"challenge", "checkpoint"}
-                      else "нужна новая сессия")
-            return False, reason
-        # «Отработан» — аккаунт выполнил план по пресету. Повторно не берём:
-        # случайный второй прогон по тому же аккаунту — прямой риск бана.
-        if account.get("exhausted"):
-            return False, "отработан"
-        if account["cooldown_until"] > time.time():
-            left = int((account["cooldown_until"] - time.time()) / 60)
-            return False, f"пауза ещё {left} мин"
+        readiness = evaluate_account_readiness(account)
+        if not readiness["ok"]:
+            return False, readiness["reason"] or readiness["label"]
 
         batch = self.is_batch()
         # в режиме пачки дневные лимиты и активные часы не мешают:
@@ -728,10 +708,10 @@ class Runner:
         pid = int(preset_id or (cfg or {}).get("preset_id") or 0)
         pr = self.store.preset(pid) if pid else None
 
-        accounts = [a for a in self.store.accounts(only_enabled=True)
-                    if (not account_ids or a["id"] in account_ids)
-                    and str(a.get("status") or "").strip().lower()
-                    not in NON_RUNNABLE_ACCOUNT_STATUSES]
+        candidates = [a for a in self.store.accounts()
+                      if (not account_ids or a["id"] in account_ids)]
+        accounts, blocked_accounts = partition_runnable_accounts(
+            candidates, allow_network_cooldown=force_now, store=self.store)
         pool = [c for c in self.store.creatives() if c["enabled"]]
         if creative_ids:
             pool = [c for c in pool if c["id"] in creative_ids]
@@ -764,7 +744,9 @@ class Runner:
                     continue
 
         if not accounts:
-            return {"created": 0, "reason": "нет активных аккаунтов"}
+            return {"created": 0,
+                    "reason": "нет аккаунтов, готовых к запуску",
+                    "account_issues": blocked_accounts[:20]}
         if not pool:
             return {"created": 0, "reason": "нет креативов"}
 
@@ -822,12 +804,20 @@ class Runner:
         # Не удаляем чужие ожидающие задания: у каждого аккаунта должна
         # оставаться одна очередь/одна batch-job, а повторы блокирует add_job.
         created, total_posts, plan, warnings = 0, 0, [], []
+        if force_now:
+            kept_pauses = [item.get("username") or f"#{item.get('id')}"
+                           for item in blocked_accounts
+                           if item.get("status") == "cooldown"]
+            if kept_pauses:
+                warnings.append(
+                    "оставлены паузы Instagram/неизвестной природы: "
+                    + ", ".join(kept_pauses[:8]))
         # ═══ РУЧНОЙ ЗАПУСК: СНЯТЬ СЕТЕВЫЕ ПАУЗЫ ═══
         # force_now = «Запустить сейчас (без ожидания)». Пользователь
         # нажал кнопку — значит ждать назначенное время и отсиживать
         # паузу после вчерашнего отказа прокси ему не нужно.
         #
-        # Снимаем ТОЛЬКО сетевые паузы (NETWORK/PROXY/PARSE/UNKNOWN).
+        # Снимаем только паузы с явными сетевыми/прокси/parse-признаками.
         # Паузы после THROTTLE/LOGIN_DELAY/CHALLENGE — решение Instagram,
         # их обход кнопкой был бы прямым путём к бану; такие аккаунты
         # остаются в паузе, и это видно в ответе (kept) и в логе.
@@ -1027,6 +1017,7 @@ class Runner:
 
         return {"created": created, "total_posts": total_posts,
                 "jobs_per_account": 1, "mode": mode, "plan": plan,
+                "account_issues": blocked_accounts[:20],
                 "warnings": warnings, "parallel": parallel,
                 "waves": wave, "finish_estimate": cursor,
                 "needed_creatives": (len(accounts) * (size or self.store.sint("batch_size", 20))
@@ -1108,9 +1099,8 @@ class Runner:
         pid = int(preset_id or (cfg or {}).get("preset_id") or 0)
         preset = self.store.preset(pid) if pid else None
         tid = int(task_id or 0)
-        accounts = [a for a in self.store.accounts(only_enabled=True)
-                    if str(a.get("status") or "").strip().lower()
-                    not in NON_RUNNABLE_ACCOUNT_STATUSES]
+        accounts, _blocked_accounts = partition_runnable_accounts(
+            self.store.accounts(), store=self.store)
         creatives = [c for c in self.store.creatives() if c["enabled"]]
         if not accounts or not creatives:
             return {"created": 0, "reason": "нет аккаунтов или креативов"}
@@ -3885,7 +3875,8 @@ class Runner:
 
         if ekind == ErrorKind.THROTTLE:
             mins = self.store.sint("cooldown_minutes", 180)
-            self.store.cooldown(acc["id"], mins)
+            self.store.cooldown(
+                acc["id"], mins, reason=f"Instagram throttle: {text}")
             if self.notifier:
                 self.notifier.send(f"🟡 *{acc['username']}* пауза {mins} мин")
 
@@ -4267,7 +4258,8 @@ class Runner:
             if status == "failed":
                 self.store.finish_job(job["id"], "failed", error=text, engine=kind)
             mins = self.store.sint("cooldown_minutes", 180)
-            self.store.cooldown(acc["id"], mins)
+            self.store.cooldown(
+                acc["id"], mins, reason=f"Instagram throttle: {text}")
             self._task_mark("limit", acc, text)
             if self.notifier:
                 self.notifier.send(f"🟡 *{acc['username']}* пауза {mins} мин")

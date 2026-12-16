@@ -51,7 +51,9 @@ def build(name: str, n_accounts: int = 1, n_creatives: int = 3):
 
     accs = []
     for i in range(n_accounts):
-        aid = st.add_account(f"acc{i + 1}", f"acc{i + 1}", password="x")
+        # Queue sizing is under test here; legacy auth remains engine-owned.
+        aid = st.add_account(f"acc{i + 1}", f"acc{i + 1}", password="x",
+                             platform="android")
         st.update_account(aid, posts_per_day=25, enabled=1)
         accs.append(aid)
     creds = []

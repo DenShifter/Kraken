@@ -32,6 +32,10 @@ from .paths import DATA_DIR, PROG_DIR, TMP_DIR, ensure_dirs, migrate_legacy_data
 from .stats import StatsCollector
 from .store import Store
 from .telegram_bot import TelegramNotifier, TelegramPoller
+from .account_readiness import (account_session_fields,
+                                evaluate_account_readiness,
+                                partition_runnable_accounts,
+                                record_successful_account_check)
 from .worker import Runner
 
 # Код и данные разделены: в сборке KRAKEN.exe программа лежит в папке
@@ -863,6 +867,9 @@ def _sync_test_account(aid: int, engine: str = ""):
     if not acc:
         raise HTTPException(404, "нет аккаунта")
     kind = engine or acc.get("engine") or "api"
+    session_failure = _session_fields_check_failure(acc)
+    if session_failure:
+        return {**session_failure, "engine": kind}
     eng = make_engine(kind, acc, DATA_DIR / "sessions", acc.get("proxy_dsn"),
                       store.settings())
     try:
@@ -874,18 +881,32 @@ def _sync_test_account(aid: int, engine: str = ""):
         except Exception as exc:  # noqa: BLE001
             log.debug("account_info при проверке аккаунта #%s недоступен: %s",
                       aid, exc)
-        store.update_account(aid, status="ok", last_login=time.time(),
-                             status_detail=f"{kind}: сессия жива",
-                             **( {"ig_user_id": info.user_id,
-                                  "followers": info.followers} if info else {}))
+        saved = record_successful_account_check(
+            store, acc, detail=f"{kind}: сессия жива",
+            extra=({"ig_user_id": info.user_id,
+                    "followers": info.followers} if info else {}))
         return {"ok": True, "engine": kind, "message": health.message,
                 "followers": info.followers if info else 0,
-                "username": info.username if info else acc["username"]}
+                "username": info.username if info else acc["username"],
+                "readiness": evaluate_account_readiness(saved)}
     except Exception as exc:  # noqa: BLE001
-        short = getattr(exc, "short", "") or str(exc).split("\n")[0]
-        store.set_status(aid, "error", f"{kind}: {short}"[:250])
+        from .engines import ErrorKind
+        from .engines.base import classify_exception
+        classified = classify_exception(exc)
+        short = classified.short or str(classified).split("\n")[0]
+        if classified.kind == ErrorKind.SESSION:
+            state, label = "login_required", "Требуется перевход"
+        elif classified.kind == ErrorKind.CHALLENGE:
+            state, label = "checkpoint", "Чекпоинт"
+        elif classified.kind == ErrorKind.BANNED:
+            state, label = "banned", "Забанен"
+        else:
+            state, label = "error", "Ошибка"
+        store.set_status(aid, state, f"{kind}: {short}"[:250])
         return {"ok": False, "engine": kind, "error": str(exc)[:600],
-                "short": short}
+                "short": short, "status_label": label,
+                "readiness": evaluate_account_readiness(
+                    store.account(aid) or acc)}
     finally:
         eng.close()
 
@@ -1380,7 +1401,7 @@ class TaskStartIn(BaseModel):
     force_now: bool = False
 
 
-def _config_readiness(cfg: dict) -> dict:
+def _config_readiness(cfg: dict, *, allow_network_cooldown: bool = False) -> dict:
     """
     Проверяет, готова ли конфигурация к запуску.
 
@@ -1401,32 +1422,27 @@ def _config_readiness(cfg: dict) -> dict:
     if alist_id:
         accounts = [a for a in store.accounts()
                     if a.get("list_id") == alist_id]
-    # конкретный выбор аккаунтов внутри списка
+    # Конкретный выбор аккаунтов внутри списка — не расширяем молча до всего
+    # списка, если выбранный набор сейчас пуст или не найден.
     pick = (cfg.get("account_ids") or "").strip()
     if pick:
         wanted = {int(x) for x in pick.split(",") if x.strip().isdigit()}
-        accounts = [a for a in accounts if a["id"] in wanted] or accounts
-    # живой для залива: чекпоинт сюда НЕ входит — пока вход не подтверждён
-    # с телефона, публиковать нельзя. Но и «мёртвым» аккаунт не считается.
-    from . import ios_session as iossess
-    live = []
-    for account in accounts:
-        if (not account.get("enabled") or
-                str(account.get("status") or "").strip().lower() in (
-                    "error", "challenge", "checkpoint", "ban", "banned",
-                    "suspended", "login_required")):
-            continue
-        platform = str(account.get("platform") or "ios").lower()
-        if platform == "ios" and not iossess.extract_token(
-                str(account.get("ios_token") or "")):
-            # iOS-движок никогда не переключается на пароль/веб-куки.
-            # Сессия обязана быть именно в accounts.ios_token.
-            continue
-        live.append(account)
+        accounts = [a for a in accounts if a["id"] in wanted]
+
+    # Таблица, preflight и Runner читают одну офлайн-оценку: статус,
+    # полноценность IGT:2, включённость и активную защитную паузу.
+    live, blocked = partition_runnable_accounts(
+        accounts, allow_network_cooldown=allow_network_cooldown,
+        store=store)
     if not alist_id:
         problems.append("не выбран список аккаунтов")
     elif not live:
-        problems.append("в списке нет живых аккаунтов с пригодной сессией")
+        message = "в списке нет аккаунтов, готовых к запуску"
+        details = [f"{item['username']}: {item['reason']}"
+                   for item in blocked[:5] if item.get("reason")]
+        if details:
+            message += " — " + "; ".join(details)
+        problems.append(message)
 
     proxies_count = 0
     if source == "proxy9":
@@ -1448,6 +1464,8 @@ def _config_readiness(cfg: dict) -> dict:
             "preset": pr.get("name") if pr else "",
             "preset_id": preset_id,
             "accounts_total": len(accounts), "accounts_live": len(live),
+            "accounts_blocked": len(blocked),
+            "account_issues": blocked[:20],
             "accounts": live,
             "proxies": proxies_count,
             "proxy_source": source,
@@ -1502,13 +1520,14 @@ def task_start(body: TaskStartIn):
     if not cfg:
         raise HTTPException(400, "конфигурация не найдена — выбери её из списка")
 
-    ready = _config_readiness(cfg)
+    mode = body.schedule_mode if body.schedule_mode in (
+        "now", "at", "daily") else "now"
+    ready = _config_readiness(
+        cfg, allow_network_cooldown=bool(body.force_now and mode == "now"))
     if not ready["ok"]:
         raise HTTPException(400, "Конфигурацию нельзя запустить: "
                             + "; ".join(ready["problems"]))
 
-    mode = body.schedule_mode if body.schedule_mode in (
-        "now", "at", "daily") else "now"
     if mode in ("at", "daily") and not (body.scheduled_at or "").strip():
         raise HTTPException(400, "укажи дату и время запуска")
 
@@ -1525,14 +1544,26 @@ def task_start(body: TaskStartIn):
                        is_detail=0)
         store.log(None, "info", f"задание #{tid} поставлено в расписание "
                                 f"({mode})")
+        if ready["account_issues"]:
+            details = "; ".join(
+                f"{item['username']}: {item['reason']}"
+                for item in ready["account_issues"][:5])
+            store.task_log(
+                tid, "warn",
+                f"не готовы и пропущены аккаунты ({ready['accounts_blocked']}): "
+                f"{details}", is_detail=0)
         return {"ok": True, "task_id": tid, "scheduled": True,
                 "mode": mode, "at": body.scheduled_at,
-                "accounts": ready["accounts_live"]}
+                "accounts": ready["accounts_live"],
+                "accounts_blocked": ready["accounts_blocked"],
+                "account_issues": ready["account_issues"]}
 
     # --- запуск сейчас ---
     tid = _launch_config(cfg, ready, mode="now", force_now=body.force_now)
     return {"ok": True, "task_id": tid, "scheduled": False,
             "accounts": ready["accounts_live"],
+            "accounts_blocked": ready["accounts_blocked"],
+            "account_issues": ready["account_issues"],
             "force_now": bool(body.force_now)}
 
 
@@ -1566,6 +1597,14 @@ def _launch_config(cfg: dict, ready: dict | None = None,
                    f"прокси: {ready['proxy_list'] or '9proxy'}")
     store.task_log(tid, "info",
                    "1 задание на 1 аккаунт (прогрев + профиль + N публикаций)")
+    if ready.get("account_issues"):
+        details = "; ".join(
+            f"{item['username']}: {item['reason']}"
+            for item in ready["account_issues"][:5])
+        store.task_log(
+            tid, "warn",
+            f"не готовы и пропущены аккаунты ({ready.get('accounts_blocked', 0)}): "
+            f"{details}", is_detail=0)
     store.log(None, "info", f"задание #{tid} запущено")
 
     # ставим в очередь аккаунты из списка конфигурации
@@ -1902,7 +1941,7 @@ def task_force_resume(tid: int, body: ForceResumeIn | None = None):
         cfg = store.config(task.get("config_id") or 0)
         if not cfg:
             raise HTTPException(409, "конфигурация задачи удалена")
-        ready = _config_readiness(cfg)
+        ready = _config_readiness(cfg, allow_network_cooldown=True)
         if not ready["ok"]:
             raise HTTPException(409, "не готово к запуску: "
                                 + "; ".join(ready["problems"]))
@@ -2035,13 +2074,16 @@ def account_list_accounts(lid: int, status: str = ""):
     """Аккаунты конкретного списка + фильтр по статусу."""
     rows = [a for a in store.accounts() if a.get("list_id") == lid]
     if status == "live":
-        rows = [a for a in rows if a.get("status") == "ok"]
+        rows = [a for a in rows
+                if (ready := evaluate_account_readiness(a))["ok"]
+                and ready["status"] == "ok"]
     elif status == "errors":
-        rows = [a for a in rows if a.get("status") in
-                ("error", "challenge", "checkpoint", "ban", "banned",
-                 "suspended", "login_required", "pause")]
+        rows = [a for a in rows
+                if not evaluate_account_readiness(a)["ok"]]
     elif status == "new":
-        rows = [a for a in rows if a.get("status") in ("new", "")]
+        rows = [a for a in rows
+                if evaluate_account_readiness(a)["status"]
+                in ("new", "unchecked", "")]
     out = []
     for a in rows:
         pub = _public_account(a)
@@ -3022,11 +3064,23 @@ def _public_account(a: dict) -> dict:
     if platform not in ("ios", "android"):
         platform = "ios"
     out["platform"] = platform
+    # Длина/отпечаток токена полезны для диагностики, но бейдж «iOS-сессия»
+    # означает именно пригодный IGT:2 с обязательными полями, а не просто
+    # строку, в которой нашёлся префикс токена.
     token = iossess.extract_token(
         str(a.get("ios_token") or a.get("cookies") or ""))
+    session_ok, session_reason = account_session_fields(a)
+    readiness = evaluate_account_readiness(a)
     description = iossess.describe_account(a)
-    out["has_ios_session"] = bool(token)
+    out["has_ios_session"] = (bool(session_ok) if platform == "ios"
+                              else bool(token))
+    out["has_ios_token"] = bool(token)
+    out["ios_session_reason"] = session_reason if platform == "ios" else ""
     out["ios_session_len"] = len(token)
+    out["launch_ready"] = bool(readiness["ok"])
+    out["launch_status"] = readiness["status"]
+    out["launch_label"] = readiness["label"]
+    out["launch_reason"] = readiness["reason"]
     device = description.get("device") or {}
     model = str(device.get("model") or a.get("ios_model") or "")
     out["ios_model"] = model
@@ -3059,8 +3113,10 @@ def _public_account(a: dict) -> dict:
 @app.post("/api/batch/preview")
 def batch_preview(body: BatchIn):
     """Показывает план пачки, ничего не создавая."""
-    accounts = [a for a in store.accounts(only_enabled=True)
-                if not body.account_ids or a["id"] in body.account_ids]
+    candidates = [a for a in store.accounts()
+                  if not body.account_ids or a["id"] in body.account_ids]
+    accounts, account_issues = partition_runnable_accounts(
+        candidates, store=store)
     pool = [c for c in store.creatives() if c["enabled"]]
     if body.creative_ids:
         pool = [c for c in pool if c["id"] in body.creative_ids]
@@ -3071,12 +3127,17 @@ def batch_preview(body: BatchIn):
     for a in accounts:
         n = size if body.size else runner.batch_size(a)
         need += n
+        platform = str(a.get("platform") or "ios").lower()
+        auth = ("iOS IGT:2" if platform == "ios" else
+                "куки" if a.get("cookies") else
+                "пароль" if a.get("password") else "нет учётных данных")
         per.append({"account": a["username"], "videos": n,
-                    "engine": a.get("engine", "api"),
-                    "auth": ("куки" if a.get("cookies") else "пароль"),
+                    "engine": a.get("engine", "api"), "auth": auth,
                     "totp": bool(a.get("totp_secret"))})
     enough = len(pool) >= need if mode == "unique" else len(pool) >= size
-    return {"accounts": per, "creatives_available": len(pool),
+    return {"accounts": per, "account_issues": account_issues[:20],
+            "accounts_total": len(candidates), "accounts_ready": len(accounts),
+            "creatives_available": len(pool),
             "creatives_needed": need if mode == "unique" else size,
             "mode": mode, "enough": enough,
             "total_videos": sum(p["videos"] for p in per),
@@ -3388,8 +3449,11 @@ async def batch_run(body: BatchRunIn | None = None, size: int | None = None):
     intro_key = ""
     preset = store.preset(int(preset_id)) if preset_id else {}
     preset = preset or {}
-    selected = [account for account in store.accounts(only_enabled=True)
-                if not ids or account["id"] in ids]
+    selected_candidates = [account for account in store.accounts()
+                           if not ids or account["id"] in ids]
+    selected, selected_issues = partition_runnable_accounts(
+        selected_candidates, store=store)
+    extra["account_issues"] = selected_issues[:20]
 
     # Create the run/task before touching preset folders. task_log() ignores
     # unknown IDs, so registration diagnostics would otherwise disappear.
@@ -4201,6 +4265,9 @@ async def check_one_account(aid: int, body: AccCheckIn | None = None):
     acc = store.account(aid)
     if not acc:
         raise HTTPException(404, "нет аккаунта")
+    session_failure = _session_fields_check_failure(acc)
+    if session_failure:
+        return session_failure
     proxies_dsn = _proxies_for_check(body)
     if not proxies_dsn:
         raise HTTPException(
@@ -4225,7 +4292,23 @@ def _short_ck(text: str) -> str:
     return out[:200]
 
 
+def _session_fields_check_failure(acc: dict) -> dict | None:
+    """Return/persist a clear local failure before a network check starts."""
+    valid, reason = account_session_fields(acc)
+    if valid:
+        return None
+    detail = reason or "Нужна полная iOS-сессия (Base64 / Bearer IGT:2)."
+    store.set_status(int(acc["id"]), "login_required", detail[:250])
+    readiness = evaluate_account_readiness(store.account(int(acc["id"])) or acc)
+    return {"ok": False, "error": detail, "kind": "session_fields",
+            "status_label": "Требуется перевход", "cookies_valid": False,
+            "readiness": readiness}
+
+
 def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
+    session_failure = _session_fields_check_failure(acc)
+    if session_failure:
+        return session_failure
     eng = make_engine(acc.get("engine", "api"), acc, DATA_DIR / "sessions",
                       proxy_dsn, _check_settings())
     # без колбэка шаги движка (TLS, устройство, прокси) в лог не попадают
@@ -4246,19 +4329,20 @@ def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
         except Exception as exc:  # noqa: BLE001
             log.debug("account_info при проверке аккаунта #%s недоступен: %s",
                       acc["id"], exc)
-        store.update_account(
-            acc["id"], status="ok", last_login=time.time(),
-            status_detail=f"проверка пройдена · {out['device']} · "
-                          f"tls_applied: {out['tls']}",
-            **({"followers": info.followers, "ig_user_id": info.user_id}
-               if info else {}))
+        saved = record_successful_account_check(
+            store, acc,
+            detail=f"проверка пройдена · {out['device']} · "
+                   f"tls_applied: {out['tls']}",
+            extra=({"followers": info.followers, "ig_user_id": info.user_id}
+                   if info else {}))
         store.step(acc["id"],
                    f"проверка: устройство {out['device']} · "
                    f"прокси {out['proxy']} · tls_applied: {out['tls']}",
                    stage="check")
         out.update({"ok": True,
                     "username": getattr(info, "username", "") or acc["username"],
-                    "followers": getattr(info, "followers", 0) if info else 0})
+                    "followers": getattr(info, "followers", 0) if info else 0,
+                    "readiness": evaluate_account_readiness(saved)})
         return out
     except Exception as exc:  # noqa: BLE001
         from .engines import ErrorKind
@@ -4357,8 +4441,10 @@ def _sync_check_one(acc: dict, proxy_dsn: str) -> dict:
             store.set_status(acc["id"], "login_required",
                              f"Сессия истекла: {short}"[:250])
             out.update({"ok": False, "error": short, "kind": "session",
-                        "status_label": "Сессия истекла",
-                        "cookies_valid": False})
+                        "status_label": "Требуется перевход",
+                        "cookies_valid": False,
+                        "readiness": evaluate_account_readiness(
+                            store.account(acc["id"]) or acc)})
             return out
 
         if kind == ErrorKind.UNKNOWN and re.search(r"\b400\b", str(exc)):
@@ -4397,6 +4483,8 @@ def _sync_check_all_accounts(body: AccCheckIn | None = None):
     def _run():
         proxies_dsn = _proxies_for_check(body)
         for i, acc in enumerate(store.accounts(only_enabled=True)):
+            if _session_fields_check_failure(acc):
+                continue
             # прокси по кругу: аккаунт никогда не выходит с IP машины
             px = proxies_dsn[i % len(proxies_dsn)] if proxies_dsn else ""
             eng = make_engine(acc.get("engine", "api"), acc, DATA_DIR / "sessions",
@@ -4411,12 +4499,11 @@ def _sync_check_all_accounts(body: AccCheckIn | None = None):
                               acc["id"], exc)
                 dev = getattr(eng, "device_label", "")
                 tls = getattr(eng, "tls_applied", "")
-                store.update_account(
-                    acc["id"], status="ok", last_login=time.time(),
-                    status_detail=f"проверка пройдена · {dev} · "
-                                  f"tls_applied: {tls}",
-                    **({"followers": info.followers,
-                        "ig_user_id": info.user_id} if info else {}))
+                record_successful_account_check(
+                    store, acc,
+                    detail=f"проверка пройдена · {dev} · tls_applied: {tls}",
+                    extra=({"followers": info.followers,
+                            "ig_user_id": info.user_id} if info else {}))
             except Exception as exc:  # noqa: BLE001
                 from .engines import ErrorKind as _EK
                 from .engines.api_engine import _is_checkpoint as _is_ck
@@ -4433,6 +4520,12 @@ def _sync_check_all_accounts(body: AccCheckIn | None = None):
                     except Exception as mark_exc:  # noqa: BLE001
                         log.debug("сброс бейджа «отработан» у забаненного "
                                   "аккаунта: %s", mark_exc)
+                    continue
+
+                if kind == _EK.SESSION:
+                    store.set_status(
+                        acc["id"], "login_required",
+                        f"Сессия истекла (login_required): {short}"[:250])
                     continue
 
                 # ЧЕКПОИНТ ≠ поломка: аккаунт живой, нужен вход с телефона.

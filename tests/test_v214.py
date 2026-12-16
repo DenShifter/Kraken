@@ -448,8 +448,9 @@ throttle_branch = ws.split("if ekind == ErrorKind.THROTTLE:", 1)[1].split(
     "if ekind == ErrorKind.MEDIA:", 1)[0]
 run_session = ws.split("def _run_session(", 1)[1].split(
     "def _run_single(", 1)[0]
-chk("429 ставит cooldown и помечает лимит",
-    "self.store.cooldown(acc[\"id\"], mins)" in throttle_branch
+chk("429 ставит cooldown с причиной throttle и помечает лимит",
+    "self.store.cooldown(" in throttle_branch
+    and 'reason=f"Instagram throttle: {text}"' in throttle_branch
     and 'self._task_mark("limit"' in throttle_branch)
 chk("ошибка публикации останавливает текущую пачку до повтора",
     "retry_wait = True" in run_session and "break" in run_session)
