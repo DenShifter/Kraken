@@ -929,6 +929,9 @@ class IosSession:
                 co.PROXY_SSL_VERIFYPEER: 0, co.PROXY_SSL_VERIFYHOST: 0,
             })
 
+        # Keep curl handles and TLS/session caches private to this account.
+        # curl_cffi has a thread-local handle by default; state it explicitly
+        # and never attach CurlShare, which shares DNS/TLS caches.
         self._session = Session(
             impersonate=self.profile,
             http_version=self._http_version,
@@ -936,6 +939,8 @@ class IosSession:
             trust_env=False,
             default_headers=False,   # заголовки ставим сами, iOS-набором
             discard_cookies=False,   # куки ведёт legacy client
+            use_thread_local_curl=True,
+            curl_share=None,
         )
         self._session.verify = verify
         self._lock_h2()
@@ -1063,6 +1068,8 @@ class IosSession:
                 trust_env=False,
                 default_headers=False,
                 discard_cookies=False,
+                use_thread_local_curl=True,
+                curl_share=None,
             )
             replacement.verify = self._verify
             replacement.headers.update(headers)
@@ -2751,6 +2758,9 @@ class NativeIosClient:
             if str(key).strip().lower() in _FORBIDDEN_HEADER_NAMES:
                 headers.pop(key, None)
         if is_rupload_post:
+            # Enforce account locale/timezone at the final wire boundary too;
+            # callers may have supplied host-OS defaults in request headers.
+            self._apply_rupload_locale_context(headers)
             # Native binary rupload contract. Never send Expect (including
             # `100-continue` or an empty value): curl_cffi/proxies can reject
             # it on this endpoint, and rupload does not need an expect handshake.
@@ -3541,6 +3551,46 @@ class NativeIosClient:
     # current_user до первого POST; GET на rupload остаётся только resume
     # fallback после сетевого обрыва.
 
+    def _apply_rupload_locale_context(self, headers) -> None:
+        """Pin every rupload locale/timezone field to this account's profile."""
+        base = CaseInsensitiveDict(getattr(self, "headers", {}) or {})
+        locale = self._account_device_locale()
+        try:
+            country = _proxy_country(getattr(self, "account", {}) or {})
+            locale_values = locale_headers(locale, country)
+        except Exception:  # noqa: BLE001
+            locale_values = {"X-IG-Timezone-Offset": "0"}
+        state = getattr(self, "state", {}) or {}
+        account = getattr(self, "account", {}) or {}
+        saved_timezone = ""
+        try:
+            from . import ios_session as _ios_session
+            saved_timezone = str(
+                _ios_session.state_headers_from_dump(account).get(
+                    "timezone_offset") or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+        timezone_offset = next((str(value).strip() for value in (
+            saved_timezone,
+            state.get("timezone_offset"),
+            base.get("X-IG-Timezone-Offset"),
+        ) if value is not None and str(value).strip()), "")
+        if not timezone_offset:
+            timezone_offset = locale_values.get("X-IG-Timezone-Offset", "0")
+        context = {
+            "Accept-Language": self._avatar_accept_language(),
+            "X-IG-App-Locale": locale,
+            "X-IG-Device-Locale": locale,
+            "X-IG-Mapped-Locale": locale,
+            "X-IG-Timezone-Offset": str(timezone_offset),
+        }
+        for name, value in context.items():
+            for key in tuple(headers):
+                if str(key).strip().lower() == name.lower():
+                    headers.pop(key, None)
+            if value:
+                headers[name] = value
+
     def _rupload_headers(self, extra: dict | None = None, *,
                          account_locale: bool = False) -> dict:
         """
@@ -3621,10 +3671,9 @@ class NativeIosClient:
                     value = "Bearer " + value
                 headers[dest] = value
         headers.update(extra or {})
-        if account_locale:
-            # Account/device locale has precedence over a stale saved header;
-            # the host OS locale is never consulted on this upload path.
-            headers["Accept-Language"] = self._avatar_accept_language()
+        # This is now an invariant for all ruploads, not only avatars. Keep
+        # the old keyword for callers from earlier releases.
+        self._apply_rupload_locale_context(headers)
         try:
             from . import ios_session as _ios_session
             claim = _ios_session.www_claim_from_sources(
@@ -3653,37 +3702,50 @@ class NativeIosClient:
         return json.dumps({"lib_name": "ios", "lib_version": "1.0",
                            "quality": "90"}, separators=(",", ":"))
 
-    def _avatar_accept_language(self) -> str:
-        """Build avatar Accept-Language from this account's iOS locale only."""
+    def _account_device_locale(self) -> str:
+        """Resolve account locale first, then the assigned proxy's GEO locale."""
         headers = getattr(self, "headers", {}) or {}
         state = getattr(self, "state", {}) or {}
+        account = getattr(self, "account", {}) or {}
         device_settings = state.get("device_settings")
-        device_settings = device_settings if isinstance(device_settings, dict) else {}
+        device_settings = (device_settings if isinstance(device_settings, dict)
+                           else {})
+        try:
+            from . import ios_session as _ios_session
+            dump = _ios_session.dump_from_account(account)
+            dump_device = _ios_session.device_from_dump(dump)
+            dump_ua = _ios_session.ua_from_dump(dump)
+            dump_locale = dump_device.get("locale") or dump_ua.get("locale")
+        except Exception:  # noqa: BLE001
+            dump_locale = ""
         ua_locale = _ios_user_agent_parts(
             headers.get("User-Agent") or state.get("user_agent")
             or state.get("ua") or "").get("locale", "")
+        state_locale = (state.get("locale")
+                        if str(state.get("locale_source") or "").lower()
+                        not in {"proxy", "default"} else "")
         candidates = (
-            headers.get("X-IG-Device-Locale"),
-            ua_locale,
+            dump_locale,
+            account.get("locale"), account.get("device_locale"),
+            device_settings.get("locale"), state_locale,
+            headers.get("X-IG-Device-Locale"), ua_locale,
             headers.get("X-IG-App-Locale"),
-            device_settings.get("locale"),
-            state.get("locale"),
         )
         locale = next((norm_locale(value) for value in candidates
                        if norm_locale(value)), "")
         if not locale:
             try:
-                from . import ios_session as _ios_session
-                dump = _ios_session.dump_from_account(
-                    getattr(self, "account", {}) or {})
-                locale = (_ios_session.locale_from_dump(dump)
-                          or _ios_session.ua_from_dump(dump).get("locale")
-                          or "")
+                from .geo_locale import DEFAULT_LOCALE, locale_for_country
+                locale = (locale_for_country(_proxy_country(account))
+                          or DEFAULT_LOCALE)
             except Exception:  # noqa: BLE001
-                locale = ""
-        locale = norm_locale(locale) or "en_US"
+                locale = "en_US"
+        return norm_locale(locale) or "en_US"
+
+    def _avatar_accept_language(self) -> str:
+        """Compatibility wrapper; every rupload uses the account device locale."""
         from .geo_locale import accept_language_for
-        return accept_language_for(locale)
+        return accept_language_for(self._account_device_locale())
 
     def _prepare_avatar_upload(self) -> None:
         """Refresh IGT:2 routing state before native avatar uploads."""
@@ -3817,7 +3879,9 @@ class NativeIosClient:
         else:
             raise TypeError("rupload body must be bytes-like, not a stream")
 
-        request_headers = dict(headers or {})
+        # Header-name updates on a resume must be case-insensitive; these
+        # dicts can contain lowercase `offset` from the native base headers.
+        request_headers = CaseInsensitiveDict(headers or {})
 
         def header_value(name):
             return next((value for key, value in request_headers.items()
@@ -3884,7 +3948,7 @@ class NativeIosClient:
 
         # No preflight on a new upload. This GET is solely a resume probe after
         # a failed POST, so the server can tell us how many bytes it committed.
-        probe_headers = dict(request_headers)
+        probe_headers = request_headers.copy()
         probe_headers.pop("Content-Type", None)
         probe_headers.pop("Content-Length", None)
         probe_headers["Offset"] = "0"
@@ -3913,7 +3977,7 @@ class NativeIosClient:
                 pass
             raise upload_error
 
-        resume_headers = dict(request_headers)
+        resume_headers = request_headers.copy()
         resume_headers["Offset"] = str(offset)
         resume_headers["Content-Length"] = str(len(body) - offset)
         if segmented:

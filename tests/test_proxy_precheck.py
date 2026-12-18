@@ -51,6 +51,10 @@ class ProxyPrecheckTests(unittest.TestCase):
             proxy_precheck._requests_proxy_map("socks5://user:pass@proxy.test:1080")["https"],
             "socks5h://user:pass@proxy.test:1080",
         )
+        self.assertEqual(
+            proxy_precheck._requests_proxy_map("socks5h://user:pass@proxy.test:1080")["https"],
+            "socks5h://user:pass@proxy.test:1080",
+        )
 
     def test_rejects_unsupported_or_invalid_proxy_urls(self):
         for value in ("", "not-a-proxy", "ftp://proxy.example:21",

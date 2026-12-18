@@ -931,6 +931,70 @@ class Step8ReelsPipelineTests(unittest.TestCase):
             }.items():
                 self.assertEqual(header(call, name), value, name)
 
+    def test_rupload_locale_and_timezone_override_caller_defaults(self):
+        client = make_client()
+        client.state.update({"locale": "en_GB", "locale_source": "dump",
+                             "timezone_offset": "3600"})
+        client.headers.update({
+            "Accept-Language": "uk-UA,uk;q=0.9",
+            "X-IG-App-Locale": "uk_UA",
+            "X-IG-Device-Locale": "uk_UA",
+            "X-IG-Mapped-Locale": "uk_UA",
+            "X-IG-Timezone-Offset": "0",
+        })
+
+        headers = client._rupload_headers({
+            "Offset": "0",
+            "Accept-Language": "uk-UA,uk;q=0.9",
+            "X-IG-Device-Locale": "uk_UA",
+            "X-IG-Timezone-Offset": "0",
+        })
+
+        self.assertEqual(header({"kwargs": {"headers": headers}},
+                                "Accept-Language"), "en-GB,en;q=0.9")
+        for name in ("X-IG-App-Locale", "X-IG-Device-Locale",
+                     "X-IG-Mapped-Locale"):
+            self.assertEqual(header({"kwargs": {"headers": headers}}, name),
+                             "en_GB")
+        self.assertEqual(header({"kwargs": {"headers": headers}},
+                                "X-IG-Timezone-Offset"), "3600")
+
+    def test_resume_replaces_case_variant_offset_and_length_headers(self):
+        calls = []
+
+        def respond(method, _url, _kwargs):
+            calls.append((method, _kwargs))
+            if method == "POST" and sum(m == "POST" for m, _ in calls) == 1:
+                raise ConnectionError("connection reset")
+            if method == "GET":
+                return FakeResponse(headers={"Offset": "4"})
+            return FakeResponse({"status": "ok"})
+
+        client = make_client(responder=respond)
+        headers = client._rupload_headers({
+            "offset": "0",
+            "content-length": "8",
+            "x-entity-length": "8",
+            "segment-start-offset": "0",
+        })
+        result = client._rupload_post_with_resume(
+            "/rupload_igvideo/ENTITY", b"12345678", headers,
+            segmented=True)
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual([method for method, _ in calls],
+                         ["POST", "GET", "POST"])
+        resumed_headers = calls[-1][1]["headers"]
+        offset_items = [(key, value) for key, value in resumed_headers.items()
+                        if str(key).lower() == "offset"]
+        length_items = [(key, value) for key, value in resumed_headers.items()
+                        if str(key).lower() == "content-length"]
+        self.assertEqual(offset_items, [("offset", "4")])
+        self.assertEqual(length_items, [("content-length", "4")])
+        self.assertEqual(header({"kwargs": {"headers": resumed_headers}},
+                                "Segment-Start-Offset"), "4")
+        self.assertEqual(calls[-1][1]["data"], b"5678")
+
     def test_standalone_photo_keeps_photo_rupload_schema(self):
         client = make_client()
         client.upload_photo("PHOTO-ENTITY", bytearray(b"jpeg"), "PHOTO-1")

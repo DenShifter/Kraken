@@ -119,7 +119,17 @@ class Recorder:
 
     def __init__(self, respond=None):
         self.calls = []
-        self._respond = respond or (lambda method, url, **kw: FakeResp())
+        self._respond = respond or self._default_response
+
+    @staticmethod
+    def _default_response(method, url, **_kw):
+        if method.upper() == "GET" and "current_user" in url:
+            return FakeResp(payload={"user": {
+                "pk": "5522113344", "username": "ios-user",
+                "first_name": "", "biography": "", "external_url": "",
+                "email": "", "phone_number": "", "gender": 0}},
+                headers={"ig-set-ig-u-rur": "RVA,1"})
+        return FakeResp()
 
     def __call__(self, method, url, **kw):
         self.calls.append({"method": method, "url": url, "kw": kw})
@@ -332,15 +342,16 @@ res = ios_upload.upload_reel(
 chk("upload_reel: ответ configure возвращён", isinstance(res, dict),
     str(res)[:60])
 
-urls = [c["url"] for c in rec3.calls]
-methods = [c["method"] for c in rec3.calls]
+post_calls = [c for c in rec3.calls if c["method"].upper() == "POST"]
+urls = [c["url"] for c in post_calls]
+methods = [c["method"] for c in post_calls]
 chk("цепочка: видео POST → обложка POST → configure",
     methods == ["POST", "POST", "POST"]
     and "rupload_igvideo/" in urls[0]
     and "rupload_igphoto/" in urls[1]
     and "configure_to_clips" in urls[2],
-    str([f"{m} {u.split('i.instagram.com')[-1][:40]}"
-         for m, u in zip(methods, urls)]))
+    str([f"{c['method']} {c['url'].split('i.instagram.com')[-1][:40]}"
+         for c in rec3.calls]))
 chk("цепочка: JSON-инициализации загрузки НЕТ",
     not any("upload_settings" in u for u in urls), str(urls)[:90])
 chk("цепочка: ни одного JSON-тела на rupload",

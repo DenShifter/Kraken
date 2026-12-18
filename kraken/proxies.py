@@ -114,8 +114,11 @@ def unique_proxy_pool(pool: list[dict]) -> list[dict]:
 
 def to_requests_proxy(dsn: str) -> dict[str, str]:
     d = normalize_dsn(dsn)
-    if d.startswith("socks5://"):
-        d = d.replace("socks5://", "socks5h://", 1)
+    scheme = urlsplit(d).scheme.lower()
+    if scheme in {"socks5", "socks5h"}:
+        # Requests/PySocks needs socks5h for target-name DNS at the proxy.
+        rest = d.split("://", 1)[1] if "://" in d else d
+        d = "socks5h://" + rest
     return {"http": d, "https": d}
 
 

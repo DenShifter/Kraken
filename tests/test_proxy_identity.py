@@ -157,6 +157,14 @@ class ProxyIdentityTests(unittest.TestCase):
         self.assertEqual(mapped["http"],
                          "socks5h://session_a:pw-A@relay.example:1080")
         self.assertEqual(mapped["https"], mapped["http"])
+        self.assertEqual(
+            proxies.to_requests_proxy(
+                "SOCKS5://session_a:pw-A@relay.example:1080")["https"],
+            "socks5h://session_a:pw-A@relay.example:1080")
+        self.assertEqual(
+            proxies.to_requests_proxy(
+                "socks5h://session_a:pw-A@relay.example:1080")["https"],
+            "socks5h://session_a:pw-A@relay.example:1080")
         self.assertEqual(tls.to_curl_proxy(self.proxy_b),
                          "socks5h://session_b:pw-B@relay.example:1080")
 
@@ -167,6 +175,10 @@ class ProxyIdentityTests(unittest.TestCase):
         try:
             self.assertIsNot(first, second)
             self.assertIsNot(first._session, second._session)
+            self.assertIs(first._session._use_thread_local_curl, True)
+            self.assertIs(second._session._use_thread_local_curl, True)
+            self.assertIsNone(first._session._share)
+            self.assertIsNone(second._session._share)
             self.assertEqual(
                 first.proxy, "socks5h://session_a:pw-A@relay.example:1080")
             self.assertEqual(
