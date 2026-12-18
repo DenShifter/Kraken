@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import (captions, media, photos, presets, proxies, scenarios, stories,
                tagbank, uniqueizer)
 from . import scenarios as scenes
+from .account_readiness import (evaluate_account_readiness,
+                                partition_runnable_accounts)
 from .engines import (EngineError, ErrorKind, classify_exception, make_engine)
 from .media_types import IMAGE_EXT, VIDEO_EXT
 from .paths import TMP_DIR
@@ -24,6 +26,11 @@ from .store import Store
 from .warmup import IosWarmupEngine
 
 log = logging.getLogger("kraken.worker")
+
+
+def _should_persist_worker_step(verbose: bool, stage: str = "") -> bool:
+    """Keep warmup and account-network diagnostics even in quiet task logs."""
+    return bool(verbose) or str(stage or "") in {"warmup", "network"}
 
 
 def interruptible_wait(seconds: float, should_stop) -> bool:
@@ -40,14 +47,6 @@ def interruptible_wait(seconds: float, should_stop) -> bool:
 # Нейтральные эмодзи для макроса {emoji} в описании профиля.
 # Набор намеренно безобидный: без флагов, без символов рекламы.
 EMOJI_POOL = ("✨", "🔥", "🌿", "⚡", "💫", "🎯", "📌", "🌙", "🩶", "🎬")
-
-# These account states require an operator or Instagram-side recovery; jobs
-# must not be auto-created or retried until the account is explicitly fixed.
-NON_RUNNABLE_ACCOUNT_STATUSES = frozenset({
-    "challenge", "checkpoint", "ban", "banned", "suspended",
-    "login_required",
-})
-
 
 # Часовые пояса. На Windows у Python нет системной базы tzdata, поэтому
 # ZoneInfo("Europe/Kyiv") падает с ZoneInfoNotFoundError, если пакет tzdata
@@ -455,23 +454,9 @@ class Runner:
 
     def can_post(self, account: dict,
                  job: dict | None = None) -> tuple[bool, str]:
-        if not account["enabled"]:
-            return False, "выключен"
-        status = str(account.get("status") or "").strip().lower()
-        if status in NON_RUNNABLE_ACCOUNT_STATUSES:
-            reason = ("аккаунт забанен" if status in
-                      {"ban", "banned", "suspended"}
-                      else "требуется подтвердить вход" if status in
-                      {"challenge", "checkpoint"}
-                      else "нужна новая сессия")
-            return False, reason
-        # «Отработан» — аккаунт выполнил план по пресету. Повторно не берём:
-        # случайный второй прогон по тому же аккаунту — прямой риск бана.
-        if account.get("exhausted"):
-            return False, "отработан"
-        if account["cooldown_until"] > time.time():
-            left = int((account["cooldown_until"] - time.time()) / 60)
-            return False, f"пауза ещё {left} мин"
+        readiness = evaluate_account_readiness(account)
+        if not readiness["ok"]:
+            return False, readiness["reason"] or readiness["label"]
 
         batch = self.is_batch()
         # в режиме пачки дневные лимиты и активные часы не мешают:
@@ -702,7 +687,9 @@ class Runner:
                        preset_id: int | None = None,
                        force_now: bool = False,
                        task_id: int | None = None,
-                       config_id: int | None = None) -> dict:
+                       config_id: int | None = None,
+                       intro_creative_ids: list[int] | None = None,
+                       intro_key: str = "") -> dict:
         """
         Пачка: каждому аккаунту по N видиков, аккаунты идут по очереди.
 
@@ -721,17 +708,45 @@ class Runner:
         pid = int(preset_id or (cfg or {}).get("preset_id") or 0)
         pr = self.store.preset(pid) if pid else None
 
-        accounts = [a for a in self.store.accounts(only_enabled=True)
-                    if (not account_ids or a["id"] in account_ids)
-                    and str(a.get("status") or "").strip().lower()
-                    not in NON_RUNNABLE_ACCOUNT_STATUSES]
+        candidates = [a for a in self.store.accounts()
+                      if (not account_ids or a["id"] in account_ids)]
+        accounts, blocked_accounts = partition_runnable_accounts(
+            candidates, allow_network_cooldown=force_now, store=self.store)
         pool = [c for c in self.store.creatives() if c["enabled"]]
         if creative_ids:
             pool = [c for c in pool if c["id"] in creative_ids]
         pool.sort(key=lambda c: c["created_at"])
 
+        # Intro creatives are kept outside the ordinary enabled pool and are
+        # explicitly passed by a preset launch. Empty/invalid intro input is
+        # deliberately a no-op: the main media plan remains unchanged.
+        intro_pool: list[dict] = []
+        if (pr and int(pid or 0) > 0 and intro_key and intro_creative_ids
+                and presets.flag_is_on(pr.get("intro_on"))
+                and presets.publication_format(pr) == "reels"):
+            intro_seen: set[int] = set()
+            for raw_id in intro_creative_ids:
+                try:
+                    intro_id = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if intro_id <= 0 or intro_id in intro_seen:
+                    continue
+                intro_seen.add(intro_id)
+                creative = self.store.creative(intro_id)
+                if not creative:
+                    continue
+                try:
+                    source = Path(str(creative.get("path") or "")).expanduser()
+                    if source.is_file() and source.suffix.lower() in VIDEO_EXT:
+                        intro_pool.append(creative)
+                except OSError:
+                    continue
+
         if not accounts:
-            return {"created": 0, "reason": "нет активных аккаунтов"}
+            return {"created": 0,
+                    "reason": "нет аккаунтов, готовых к запуску",
+                    "account_issues": blocked_accounts[:20]}
         if not pool:
             return {"created": 0, "reason": "нет креативов"}
 
@@ -789,12 +804,20 @@ class Runner:
         # Не удаляем чужие ожидающие задания: у каждого аккаунта должна
         # оставаться одна очередь/одна batch-job, а повторы блокирует add_job.
         created, total_posts, plan, warnings = 0, 0, [], []
+        if force_now:
+            kept_pauses = [item.get("username") or f"#{item.get('id')}"
+                           for item in blocked_accounts
+                           if item.get("status") == "cooldown"]
+            if kept_pauses:
+                warnings.append(
+                    "оставлены паузы Instagram/неизвестной природы: "
+                    + ", ".join(kept_pauses[:8]))
         # ═══ РУЧНОЙ ЗАПУСК: СНЯТЬ СЕТЕВЫЕ ПАУЗЫ ═══
         # force_now = «Запустить сейчас (без ожидания)». Пользователь
         # нажал кнопку — значит ждать назначенное время и отсиживать
         # паузу после вчерашнего отказа прокси ему не нужно.
         #
-        # Снимаем ТОЛЬКО сетевые паузы (NETWORK/PROXY/PARSE/UNKNOWN).
+        # Снимаем только паузы с явными сетевыми/прокси/parse-признаками.
         # Паузы после THROTTLE/LOGIN_DELAY/CHALLENGE — решение Instagram,
         # их обход кнопкой был бы прямым путём к бану; такие аккаунты
         # остаются в паузе, и это видно в ответе (kept) и в логе.
@@ -833,6 +856,7 @@ class Runner:
 
         for pos, acc in enumerate(accounts):
             n = size if size else self.batch_size(acc)
+            intro_creative_id = 0
 
             # что уже залито на этот аккаунт — не повторяем
             done_ids = set()
@@ -896,11 +920,43 @@ class Runner:
                         f"на {n} публикаций — добираю с возвратом, "
                         f"уникальность даст FFmpeg")
 
+            if intro_pool and pid and intro_key:
+                try:
+                    intro_done = self.store.preset_intro_published(
+                        int(acc["id"]), int(pid), intro_key)
+                except Exception as exc:  # noqa: BLE001
+                    # Fail closed: if profile history cannot be read, don't
+                    # risk publishing a duplicate intro.
+                    intro_done = True
+                    log.warning("не прочитана отметка интро для аккаунта %s: %s",
+                                acc.get("username") or acc["id"], exc)
+                if intro_done:
+                    warnings.append(
+                        f"{acc['username']}: интро уже опубликовано — пропускаю")
+                else:
+                    main_ids = {int(c["id"]) for c in picks}
+                    intro_candidates = [
+                        c for c in intro_pool
+                        if int(c["id"]) not in main_ids
+                        and int(c["id"]) not in done_ids]
+                    if not intro_candidates:
+                        intro_candidates = [c for c in intro_pool
+                                            if int(c["id"]) not in main_ids]
+                    if not intro_candidates:
+                        intro_candidates = list(intro_pool)
+                    intro = random.choice(intro_candidates)
+                    intro_creative_id = int(intro["id"])
+                    picks = [intro] + picks
+
             # ГЛАВНАЯ ЗАЩИТА ОТ БАНА: дневной лимит.
             # Раньше пачка лила сколько задано, лимит игнорировался —
             # аккаунты и улетали в бан на 2-3 десятке за день.
             limit = self._daily_limit(
                 acc, preset=pr, requested_posts=requested_posts)
+            # The configured count describes the main folder; a requested
+            # intro is one additional publication before those main items.
+            if intro_creative_id:
+                limit += 1
             done_today = self.store.published_since(
                 acc["id"], self._day_start())
             left_today = max(0, limit - done_today)
@@ -930,7 +986,9 @@ class Runner:
                 acc["id"], ids[0], when, preset_id=pid,
                 task_id=int(task_id or 0), config_id=cid,
                 force_now=force_now, creative_ids=ids,
-                total_count=len(ids))
+                total_count=len(ids),
+                intro_creative_id=intro_creative_id,
+                intro_key=intro_key if intro_creative_id else "")
             if jid:
                 created += 1
                 total_posts += len(ids)
@@ -959,6 +1017,7 @@ class Runner:
 
         return {"created": created, "total_posts": total_posts,
                 "jobs_per_account": 1, "mode": mode, "plan": plan,
+                "account_issues": blocked_accounts[:20],
                 "warnings": warnings, "parallel": parallel,
                 "waves": wave, "finish_estimate": cursor,
                 "needed_creatives": (len(accounts) * (size or self.store.sint("batch_size", 20))
@@ -998,6 +1057,7 @@ class Runner:
         pool = [p for p in self.store.proxies(only_enabled=True)
                 if int(p.get("list_id") or 0) == plist_id
                 and (p.get("dsn") or "").strip()]
+        pool = proxies.unique_proxy_pool(pool)
         if not pool:
             return {"ok": False, "assigned": 0,
                     "reason": f"в пуле прокси #{plist_id} нет ни одного "
@@ -1018,6 +1078,7 @@ class Runner:
             acc["proxy_id"] = px["id"]
             acc["proxy_dsn"] = px["dsn"]
             acc["proxy_name"] = px.get("name") or ""
+            acc["proxy_ip"] = px.get("last_ip") or ""
 
         self.store.log(None, "info",
                        f"прокси: выдано {len(assigned)} аккаунтам из пула "
@@ -1038,9 +1099,8 @@ class Runner:
         pid = int(preset_id or (cfg or {}).get("preset_id") or 0)
         preset = self.store.preset(pid) if pid else None
         tid = int(task_id or 0)
-        accounts = [a for a in self.store.accounts(only_enabled=True)
-                    if str(a.get("status") or "").strip().lower()
-                    not in NON_RUNNABLE_ACCOUNT_STATUSES]
+        accounts, _blocked_accounts = partition_runnable_accounts(
+            self.store.accounts(), store=self.store)
         creatives = [c for c in self.store.creatives() if c["enabled"]]
         if not accounts or not creatives:
             return {"created": 0, "reason": "нет аккаунтов или креативов"}
@@ -1288,48 +1348,51 @@ class Runner:
         else:
             out_name = f"{src.stem}.mp4"
 
-        # --- ГЛУБОКИЙ 4-СЛОЙНЫЙ КОНВЕЙЕР (если включён в пресете) ---
-        # Даёт разный pHash и разный ритм кадров, а не только новые байты.
-        # Старый режим остаётся как откат: если глубокий не собрался
-        # (нет ffmpeg, битый граф), публикуем через прежний путь, а
-        # причину пишем в лог задачи — падать всем заданием нельзя.
-        deep_on = bool(preset and _int_flag(preset.get("deep_uniq")))
+        # --- FFmpeg-пайплайн под единым переключателем uniq_on ---
+        # При ошибке рендера сохраняем прежний uniqueizer как безопасный
+        # fallback и пишем причину в лог, не останавливая всё задание.
+        # Все слои FFmpeg подчиняются единому видимому master-тумблеру
+        # uniq_on. deep_uniq оставлен только для совместимости данных.
+        deep_on = bool(preset is not None and uniq_on and
+                       uniq_mode == "builtin")
         video = None
         status = ""
-        # подложка выбирается ОДИН раз на весь ролик: при повторной
-        # уникализации берём ту же, иначе копии отличаются ещё и фоном
+        # Подложка/оверлей выбираются один раз на ролик. Их удаление
+        # откладывается до завершения возможных повторных рендеров.
         bg_path = None
+        ov_path = None
+        deep_result = None
         if deep_on:
             from . import deep_unique as dq
             bg_folder = str((preset or {}).get("bg_folder") or "").strip()
-            if bg_folder:
+            bg_on = bool(_int_flag((preset or {}).get("bg_on")))
+            if bg_folder and bg_on:
                 bg_dir = Path(bg_folder).expanduser()
                 if bg_dir.is_dir():
-                    cands = sorted(bg_dir.glob("*.jpg")) + \
-                        sorted(bg_dir.glob("*.png"))
+                    cands = sorted(
+                        p for p in bg_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() in IMAGE_EXT)
                     if cands:
                         bg_path = random.choice(cands)
             out = self.work_dir / f"{stamp}{out_name}"
             # оверлей: случайный файл из папки (статические параметры
             # берутся из пресета и НЕ рандомизируются)
-            ov_path = None
             ov_folder = str((preset or {}).get("overlay_folder") or "").strip()
             ov_on = bool(_int_flag((preset or {}).get("overlay_on")))
             if ov_folder and ov_on:
                 ov_dir = Path(ov_folder).expanduser()
                 if ov_dir.is_dir():
-                    # .webp тоже картинка с альфой — раньше он молча
-                    # не попадал в список, и папка считалась пустой
-                    cands = []
-                    for ext in ("*.png", "*.webp", "*.mp4", "*.mov",
-                                "*.jpg", "*.jpeg"):
-                        cands += sorted(ov_dir.glob(ext))
-                    cands = [c for c in cands if c.is_file()]
+                    # Поддерживаем регистр расширения, весь набор картинок
+                    # и видео; выбор делается из файлов, не каталогов.
+                    cands = sorted(
+                        p for p in ov_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() in
+                        (IMAGE_EXT | VIDEO_EXT))
                     if cands:
                         ov_path = random.choice(cands)
                     else:
-                        self.step(f"оверлей включён, но в папке нет файлов "
-                                  f"(.png/.webp/.mp4/.mov): {ov_dir}", "uniq",
+                        self.step(f"оверлей включён, но в папке нет "
+                                  f"картинок или видео: {ov_dir}", "uniq",
                                   "warn")
                 else:
                     self.step(f"папка оверлеев не найдена: {ov_dir}",
@@ -1341,21 +1404,10 @@ class Runner:
                 res = dq.process(src, out, bg_image=bg_path,
                                  overlay_file=ov_path,
                                  opts=_deep_opts(preset))
+                if not isinstance(res, dict) or not res.get("ok"):
+                    raise dq.DeepUniqError("FFmpeg не подтвердил успешный рендер")
                 video, status = out, "deep"
-                # По умолчанию исходные фоны/оверлеи сохраняются.
-                # При явном чекбоксе удаляем только файлы, реально
-                # использованные этим успешным рендером.
-                if _int_flag((preset or {}).get("delete_render_assets")):
-                    for asset in (ov_path, bg_path):
-                        if asset and Path(asset).is_file():
-                            try:
-                                Path(asset).unlink()
-                                self.step(f"удалён использованный ресурс: "
-                                          f"{Path(asset).name}", "uniq")
-                            except OSError as del_exc:
-                                self.step(f"не удалось удалить ресурс "
-                                          f"{Path(asset).name}: {del_exc}",
-                                          "uniq", "warn")
+                deep_result = res
                 # в лог — какой именно файл лёг поверх и с какой
                 # прозрачностью: иначе «оверлей исчез» не отличить от
                 # «оверлей не выбрался»
@@ -1533,10 +1585,15 @@ class Runner:
                     from . import deep_unique as dq
                     out2 = self.work_dir / f"{stamp}{_retry_name(out_name)}"
                     try:
-                        dq.process(src, out2, bg_image=bg_path,
-                                   overlay_file=ov_path,
-                                   opts=_deep_opts(preset),
-                                   seed=int(time.time() * 1000) % 100000)
+                        retry_result = dq.process(
+                            src, out2, bg_image=bg_path, overlay_file=ov_path,
+                            opts=_deep_opts(preset),
+                            seed=int(time.time() * 1000) % 100000)
+                        if not isinstance(retry_result, dict) or not \
+                                retry_result.get("ok"):
+                            raise dq.DeepUniqError(
+                                "FFmpeg не подтвердил успешный повторный рендер")
+                        deep_result = retry_result
                         video, status = out2, "deep"
                     except Exception as exc:  # noqa: BLE001
                         self.step(f"повторный глубокий прогон не собрался "
@@ -1559,6 +1616,17 @@ class Runner:
             # проверка хэшей — вспомогательная: если она упала, залив
             # продолжается, иначе одно исключение стопорило всю пачку
             self.step(f"проверка дублей пропущена: {exc}", "uniq")
+
+        # Ресурсы чистятся только после того, как FFmpeg вернул код 0,
+        # а возможные повторные уникализации уже завершились. Каждый флаг
+        # и каждый реально подключённый файл обрабатываются независимо.
+        removed_assets, failed_assets = _cleanup_used_render_assets(
+            preset, deep_result, bg_path, ov_path)
+        for label, filename in removed_assets:
+            self.step(f"удалён использованный {label}: {filename}", "uniq")
+        for label, filename, error in failed_assets:
+            self.step(f"не удалось удалить {label} {filename}: {error}",
+                      "uniq", "warn")
 
         if ready_hash:
             self._ready_hash = ready_hash
@@ -1628,6 +1696,7 @@ class Runner:
             acc["proxy_dsn"] = leased["dsn"]
             acc["proxy_id"] = leased["id"]
             acc["proxy_name"] = leased.get("name") or ""
+            acc["proxy_ip"] = leased.get("last_ip") or ""
         elif leased is None and acc.get("proxy_dsn"):
             # все адреса заняты и делить нельзя — ждём, а не дублируем IP
             self.store.step(acc["id"],
@@ -1664,7 +1733,7 @@ class Runner:
             return []
         if plist_id:
             pool = [p for p in pool if int(p.get("list_id") or 0) == plist_id]
-        return pool
+        return proxies.unique_proxy_pool(pool)
 
     def _lease_per_proxy(self, config: dict | None = None) -> int:
         """Сколько аккаунтов разрешено на один адрес в этой конфигурации."""
@@ -1758,10 +1827,8 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                # Шаги прогрева пишем ВСЕГДА, даже при verbose_steps=0:
-                # иначе включённый тумблер не оставляет в логе задания
-                # ни одной строки, и непонятно, прогрелся аккаунт или нет.
-                if verbose or stage == "warmup":
+                # Прогрев и сетевую диагностику пишем даже в тихом логе.
+                if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, level=level,
                                     job_id=jid)
                 self.store.update_account(aid,
@@ -1860,6 +1927,10 @@ class Runner:
                     self.store.update_proxy(
                         acc["proxy_id"], last_ip=res["new_ip"], status="ok",
                         last_check=time.time())
+                    # Engine/client construction happens from this in-memory
+                    # account row before the next DB reload; keep the known
+                    # egress IP in sync with the rotated proxy.
+                    acc["proxy_ip"] = res["new_ip"]
                     self.store.log(aid, "info",
                                    f"IP: {res['old_ip']} → {res['new_ip']}")
                     if not interruptible_wait(random.uniform(3, 8), lambda: not self.store.sbool("running")):
@@ -1875,7 +1946,7 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                if verbose or stage == "warmup":
+                if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, level=level)
                 self.store.update_account(aid, status_detail=f"{stage}: {msg}"[:300])
 
@@ -2199,7 +2270,7 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                if verbose or stage == "warmup":
+                if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, job_id=jid, level=level)
                 self.store.update_account(aid, status_detail=f"{stage}: {msg}"[:300])
 
@@ -2261,7 +2332,9 @@ class Runner:
                                       media_pk="", media_code="", upload_sec=0,
                                       verified=1)
             else:
-                self.store.record_job_post(jid, engine=kind, verified=1)
+                self.store.record_job_post(
+                    jid, engine=kind, verified=1,
+                    creative_id=int(creative.get("id") or 0))
             self.store.set_status(aid, "ok", "сторис опубликованы")
             return True
 
@@ -2331,7 +2404,8 @@ class Runner:
                     jid, media_pk=result.media_pk, media_code=result.media_code,
                     engine=result.engine or kind,
                     upload_sec=result.duration_sec,
-                    verified=int(result.verified))
+                    verified=int(result.verified),
+                    creative_id=int(creative.get("id") or 0))
             # запоминаем SHA-256 ГОТОВОГО файла: по нему не дадим залить
             # эту же копию на этот же аккаунт второй раз
             try:
@@ -3801,7 +3875,8 @@ class Runner:
 
         if ekind == ErrorKind.THROTTLE:
             mins = self.store.sint("cooldown_minutes", 180)
-            self.store.cooldown(acc["id"], mins)
+            self.store.cooldown(
+                acc["id"], mins, reason=f"Instagram throttle: {text}")
             if self.notifier:
                 self.notifier.send(f"🟡 *{acc['username']}* пауза {mins} мин")
 
@@ -3838,14 +3913,15 @@ class Runner:
             return None
 
         cur_dsn = (acc.get("proxy_dsn") or "").strip()
+        cur_key = proxies.proxy_identity_key(cur_dsn)
         if cur_dsn:
-            # Do not pick the same SOCKS host:port during retries even if a
-            # pool refresh or sticky preference presents it again.
+            # Exclude only this full credential/session identity. Providers
+            # may reuse host:port while routing distinct usernames separately.
             proxies.LEASES.exclude_temporarily(cur_dsn, seconds=1800)
         cur_id = int(acc.get("proxy_id") or 0)
         others = [p for p in pool
                   if int(p.get("id") or 0) != cur_id
-                  and (p.get("dsn") or "").strip() != cur_dsn
+                  and proxies.proxy_identity_key(p.get("dsn") or "") != cur_key
                   and not proxies.LEASES.is_temporarily_excluded(
                       p.get("dsn") or "")]
 
@@ -3865,12 +3941,28 @@ class Runner:
         # адресе в одну секунду — заметный признак фермы
         try:
             busy = proxies.LEASES.busy_proxy_ids()
+            busy_keys = proxies.LEASES.busy_proxy_keys()
         except Exception as exc:  # noqa: BLE001
             log.warning("не удалось проверить занятые прокси при переключении: %s",
                         exc)
             busy = set()
-        free = [p for p in others if int(p.get("id") or 0) not in busy]
-        cand = free or others
+            busy_keys = set()
+        free = [p for p in others
+                if int(p.get("id") or 0) not in busy
+                and proxies.proxy_identity_key(p.get("dsn") or "")
+                not in busy_keys]
+        if not free:
+            self.store.step(
+                acc["id"],
+                "прокси отказал, альтернативные адреса заняты другими "
+                "потоками — задание остаётся в очереди",
+                stage="proxy", level="warn")
+            self.store.log(
+                acc["id"], "warn",
+                "переключение прокси: все альтернативные адреса "
+                "заняты другими потоками")
+            return None
+        cand = free
         if self.store.sbool("proxy_shuffle"):
             cand = list(cand)
             random.shuffle(cand)
@@ -3880,6 +3972,7 @@ class Runner:
         acc["proxy_id"] = int(new["id"])
         acc["proxy_dsn"] = new["dsn"]
         acc["proxy_name"] = new.get("name") or ""
+        acc["proxy_ip"] = new.get("last_ip") or ""
         try:
             self.store.update_account(acc["id"], proxy_id=int(new["id"]))
         except Exception as exc:  # noqa: BLE001
@@ -3943,10 +4036,13 @@ class Runner:
         self.store.update_account(aid, proxy_id=acc.get("proxy_id"))
         pid = acc.get("proxy_id")
         if pid:
-            self.store.update_proxy(pid, dsn=new_dsn,
-                                    name=f"9proxy-{res.get('ip') or res['new_port']}",
+            proxy_name = f"9proxy-{res.get('ip') or res['new_port']}"
+            self.store.update_proxy(pid, dsn=new_dsn, name=proxy_name,
                                     last_ip=res.get("ip", ""), status="ok",
                                     last_check=time.time())
+            acc["proxy_dsn"] = new_dsn
+            acc["proxy_name"] = proxy_name
+            acc["proxy_ip"] = res.get("ip", "")
         self.store.step(
             aid, f"9proxy: порт {res['old_port']} → {res['new_port']}"
                  f" (IP {res.get('ip') or '?'})", stage="proxy")
@@ -4162,7 +4258,8 @@ class Runner:
             if status == "failed":
                 self.store.finish_job(job["id"], "failed", error=text, engine=kind)
             mins = self.store.sint("cooldown_minutes", 180)
-            self.store.cooldown(acc["id"], mins)
+            self.store.cooldown(
+                acc["id"], mins, reason=f"Instagram throttle: {text}")
             self._task_mark("limit", acc, text)
             if self.notifier:
                 self.notifier.send(f"🟡 *{acc['username']}* пауза {mins} мин")
@@ -4796,15 +4893,17 @@ def _deep_opts(preset: dict | None) -> dict:
         "speed": flag("uniq_speed", 1),
         "color": flag("uniq_color", 1),
         "noise": flag("uniq_noise", 1),
+        "rgbshift": flag("uniq_rgbshift", 1),
+        "meta": flag("uniq_meta", 1),
         "audio_on": flag("uniq_audio", 1),
         # подложка
-        "bg_on": flag("bg_on", 1 if p.get("bg_folder") else 0),
+        "bg_on": flag("bg_on", 0),
         "bg_scale": num("bg_scale", 90),
         "bg_blur": num("bg_blur", 26),
         "bg_dark": num("bg_dark", 10),
         # оверлей
-        "overlay_on": flag("overlay_on", 0),
-        "overlay_opacity": num("overlay_opacity", 100),
+        "overlay_on": flag("overlay_on", 1),
+        "overlay_opacity": num("overlay_opacity", 25),
         "overlay_scale": num("overlay_scale", 100),
         "overlay_pos": str(p.get("overlay_pos") or "center"),
         "overlay_x": int(num("overlay_x", 0)),
@@ -4819,6 +4918,34 @@ def _deep_opts(preset: dict | None) -> dict:
     if not str(p.get("overlay_folder") or "").strip():
         opts["overlay_on"] = 0
     return opts
+
+
+def _cleanup_used_render_assets(
+        preset: dict | None, result: dict | None,
+        bg_path: str | Path | None = None,
+        overlay_path: str | Path | None = None
+        ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
+    """Delete only selected, actually-used assets after a successful render."""
+    if not isinstance(result, dict) or not result.get("ok"):
+        return [], []
+    p = dict(preset or {})
+    removed: list[tuple[str, str]] = []
+    failed: list[tuple[str, str, str]] = []
+    candidates = (
+        ("delete_bg_used", "used_bg", bg_path, "фон"),
+        ("delete_overlay_used", "used_overlay", overlay_path, "оверлей"),
+    )
+    for flag_key, used_key, asset, label in candidates:
+        if not asset or not _int_flag(p.get(flag_key)) or not result.get(used_key):
+            continue
+        path = Path(asset)
+        try:
+            if path.is_file():
+                path.unlink()
+                removed.append((label, path.name))
+        except OSError as exc:
+            failed.append((label, path.name, str(exc)))
+    return removed, failed
 
 
 def _photo_sig(path) -> str:

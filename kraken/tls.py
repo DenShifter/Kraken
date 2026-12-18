@@ -419,6 +419,8 @@ _SET_HEADER_MAP = {
     "x-ig-set-ig-u-ds-user-id": "ig-u-ds-user-id",
     "ig-set-ig-u-rur": "ig-u-rur",
     "x-ig-set-ig-u-rur": "ig-u-rur",
+    "ig-set-u-rur": "ig-u-rur",
+    "x-ig-set-u-rur": "ig-u-rur",
     "ig-set-ig-u-shbid": "ig-u-shbid",
     "x-ig-set-ig-u-shbid": "ig-u-shbid",
     "ig-set-ig-u-shbts": "ig-u-shbts",
@@ -958,8 +960,8 @@ class IosSession:
         if not self._proxy or not self._proxies:
             raise TransportUnavailable("прокси не применился — прямой выход запрещён")
         log.info("TLS: proxy=%s · direct egress=blocked", self._proxy.rsplit("@", 1)[-1])
-        # IP выхода: запоминаем после первого успешного запроса — в
-        # диагностике 4xx/5xx мы называем IP прокси, а не только его адрес.
+        # Реальный Exit IP заполняется из результата чекера на уровне
+        # NativeIosClient, если он известен. DNS gateway не является Exit IP.
         self.last_ip = ""
 
     def _lock_h2(self) -> None:
@@ -1246,7 +1248,7 @@ class IosSession:
             from . import http_log
             if http_log.is_enabled():
                 http_log.record(
-                    method, url, proxy=self._proxy,
+                    method, url, proxy=self._proxy, exit_ip=self.last_ip,
                     status=resp.status_code,
                     headers=dict(resp.headers or {}),
                     body=(resp.text[:1000]
@@ -1469,6 +1471,9 @@ class NativeIosClient:
         self._build_headers()
         self.private = IosSession(proxy=proxy,
                                  on_state_update=self._on_state_update)
+        known_exit_ip = self._known_proxy_exit_ip()
+        if known_exit_ip:
+            self.private.last_ip = known_exit_ip
         self.private.headers.update(self.headers)
         # Вход идёт через NativeIosClient; `_login_ios` — только совместимый
         # алиас этого же пути. Гидрируем allowlist из IGT/KODA-сессии и
@@ -2289,37 +2294,73 @@ class NativeIosClient:
         auth = str(patch.get("Authorization") or "").strip()
         if auth:
             fields["ios_token"] = auth
+
+        # Device/session identifiers belong to the account record as well as
+        # its private session.json. Persist them with every response-state
+        # callback so a cache reset cannot make the account look like a new
+        # handset or borrow another account's values.
+        try:
+            from . import device as _device
+            from . import ios_session as _ios_session
+            normalized = _ios_session.normalize_uuids(
+                getattr(self, "uuids", {}) or {})
+            keep = set(_ios_session.UUID_KEYS) | {"ds_user_id"}
+            uuid_state = {key: str(value) for key, value in normalized.items()
+                          if key in keep and value}
+            if uuid_state:
+                fields["uuids"] = _device.dump(uuid_state)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("UUID аккаунта %s не подготовлены для сохранения: %s",
+                      aid, exc)
+
         meta = {}
         for header, key in self._STATE_TO_META:
             value = str(patch.get(header) or "").strip()
             if value:
                 meta[key] = value
         native_cookie_patch = patch.get("native_cookies")
-        if meta or isinstance(native_cookie_patch, dict):
-            try:
-                raw = self.account.get("ios_meta_json") or ""
-                old = json.loads(raw) if raw else {}
-                if not isinstance(old, dict):
-                    old = {}
-            except Exception:  # noqa: BLE001
-                old = {}
-            old.update(meta)
-            try:
-                from . import ios_session as _ios_session
-                cookie_source = (native_cookie_patch
-                                 if isinstance(native_cookie_patch, dict)
-                                 else old.get("_dump_cookies"))
-                if isinstance(native_cookie_patch, dict) or "_dump_cookies" in old:
-                    old["_dump_cookies"] = _ios_session.native_cookies(
-                        {"cookies": cookie_source or {}})
-            except Exception:  # noqa: BLE001
-                old["_dump_cookies"] = {}
-            fields["ios_meta_json"] = json.dumps(old, ensure_ascii=False)
-        if not fields:
-            return
+
+        # Serialise read/merge/write against the Store lock and start from the
+        # latest row, not this client's possibly stale account snapshot. Two
+        # response callbacks for the same account can then update different
+        # routing headers without losing each other's metadata.
+        lock = getattr(store, "_lock", None)
+        manager = (lock if callable(getattr(lock, "__enter__", None))
+                   and callable(getattr(lock, "__exit__", None))
+                   else nullcontext())
         try:
-            store.update_account(aid, **fields)
-            self.account.update(fields)
+            with manager:
+                getter = getattr(store, "account", None)
+                current = (getter(aid) if callable(getter) else None) or self.account
+                current = current if isinstance(current, dict) else {}
+                if meta or isinstance(native_cookie_patch, dict):
+                    try:
+                        raw = (current.get("ios_meta_json")
+                               or self.account.get("ios_meta_json") or "")
+                        old = json.loads(raw) if raw else {}
+                        if not isinstance(old, dict):
+                            old = {}
+                    except Exception:  # noqa: BLE001
+                        old = {}
+                    old.update(meta)
+                    try:
+                        from . import ios_session as _ios_session
+                        cookie_source = (
+                            native_cookie_patch
+                            if isinstance(native_cookie_patch, dict)
+                            else old.get("_dump_cookies"))
+                        if (isinstance(native_cookie_patch, dict)
+                                or "_dump_cookies" in old):
+                            old["_dump_cookies"] = _ios_session.native_cookies(
+                                {"cookies": cookie_source or {}})
+                    except Exception:  # noqa: BLE001
+                        old["_dump_cookies"] = {}
+                    fields["ios_meta_json"] = json.dumps(
+                        old, ensure_ascii=False)
+                if not fields:
+                    return
+                store.update_account(aid, **fields)
+                self.account.update(fields)
         except Exception as exc:  # noqa: BLE001
             log.debug("состояние аккаунта %s не сохранено: %s", aid, exc)
 
@@ -2649,6 +2690,16 @@ class NativeIosClient:
 
     def request(self, method, path, **kwargs):
         method = str(method or "GET").upper()
+        if (method == "POST"
+                and not getattr(self, "_kraken_current_user_live", False)):
+            # Every Native iOS client must receive a lightweight account-bound
+            # routing refresh before its first POST, including direct upload
+            # and warmup callers that bypass ApiEngine.login().
+            self.get_current_user()
+            if not getattr(self, "_kraken_current_user_live", False):
+                raise RuntimeError(
+                    "Native iOS POST blocked: current_user preflight did not "
+                    "confirm this account")
         url = self.build_url(path)
         cookie_auth_override = kwargs.pop("_kraken_cookie_auth", None)
         forced_cookie_values = kwargs.pop("_kraken_cookie_values", None)
@@ -3082,6 +3133,34 @@ class NativeIosClient:
             raise NativeHttpError(response)
         return response
 
+    def _known_proxy_exit_ip(self) -> str:
+        """Return a known egress IP from this transport or proxy check cache."""
+        try:
+            from . import http_log
+            account = getattr(self, "account", {}) or {}
+            state = getattr(self, "state", {}) or {}
+            account = account if isinstance(account, dict) else {}
+            state = state if isinstance(state, dict) else {}
+            private = getattr(self, "private", None)
+            candidates = (
+                getattr(private, "exit_ip", ""),
+                getattr(private, "last_ip", ""),
+                account.get("proxy_exit_ip"),
+                account.get("exit_ip"),
+                account.get("proxy_ip"),
+                account.get("last_ip"),
+                state.get("proxy_exit_ip"),
+                state.get("exit_ip"),
+                state.get("proxy_ip"),
+            )
+            for candidate in candidates:
+                exit_ip = http_log._normalize_exit_ip(candidate)
+                if exit_ip:
+                    return exit_ip
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
     def _diag_line(self, method: str, path: str, headers, response,
                    *, body_size: int | None = None) -> str:
         """
@@ -3098,14 +3177,13 @@ class NativeIosClient:
         """
         url = self.build_url(path)
         proxy = getattr(self.private, "proxy", "") or ""
-        ip = str(getattr(self.private, "last_ip", "") or "")
-        if not ip and proxy:
-            try:
-                from . import http_log
-                ip = http_log._resolve_ip(
-                    http_log._clean_proxy(proxy).rsplit(":", 1)[0])
-            except Exception:  # noqa: BLE001
-                ip = ""
+        try:
+            from . import http_log
+            exit_ip = self._known_proxy_exit_ip()
+            proxy_address = http_log._clean_proxy(proxy) if proxy else "—"
+        except Exception:  # noqa: BLE001
+            exit_ip = ""
+            proxy_address = "—"
         auth = str(headers.get("Authorization") or
                    self.headers.get("Authorization") or "")
         # Исходящие заголовки — отдельной строкой и в лог, и в диагностике:
@@ -3229,7 +3307,8 @@ class NativeIosClient:
             from . import http_log
             outgoing = http_log.request_line(
                 method, url, headers, proxy=proxy,
-                status=int(response.status_code), cookie_jar=request_cookie_jar)
+                status=int(response.status_code), cookie_jar=request_cookie_jar,
+                exit_ip=exit_ip)
         except Exception:  # noqa: BLE001
             outgoing = ""
         line = (
@@ -3247,7 +3326,8 @@ class NativeIosClient:
             f"X-MID={'есть' if headers.get('X-MID') else 'НЕТ'} · "
             f"ig-u-ds-user-id={'есть' if headers.get('ig-u-ds-user-id') else 'НЕТ'} · "
             f"ig-u-rur={'есть' if headers.get('ig-u-rur') else 'НЕТ'} · "
-            f"IP прокси={ip or http_log._clean_proxy(proxy) if proxy else '—'} · "
+            f"IP прокси={exit_ip or '—'} · "
+            f"шлюз прокси={proxy_address} · "
             f"cookies={sorted(self.private.cookies.get_dict())} · "
             f"тело={str(response.text or '')[:400]}"
         )
@@ -3256,7 +3336,7 @@ class NativeIosClient:
             from . import http_log
             # В подробный лог идут ОБА набора: исходящие заголовки (что ушло)
             # и ответ при 4xx/5xx. Раньше записывался только ответ.
-            http_log.record(method, url, proxy=proxy,
+            http_log.record(method, url, proxy=proxy, exit_ip=exit_ip,
                             status=int(response.status_code),
                             headers=dict(headers or {}),
                             body=str(response.text or "")[:1000], force=True,
@@ -3279,6 +3359,8 @@ class NativeIosClient:
         ("x-ig-set-ig-u-ds-user-id", "ds_user_id", "ig-u-ds-user-id"),
         ("ig-set-ig-u-rur", "rur", "ig-u-rur"),
         ("x-ig-set-ig-u-rur", "rur", "ig-u-rur"),
+        ("ig-set-u-rur", "rur", "ig-u-rur"),
+        ("x-ig-set-u-rur", "rur", "ig-u-rur"),
         ("ig-set-ig-u-shbid", "shbid", "ig-u-shbid"),
         ("x-ig-set-ig-u-shbid", "shbid", "ig-u-shbid"),
         ("ig-set-ig-u-shbts", "shbts", "ig-u-shbts"),
@@ -3455,10 +3537,12 @@ class NativeIosClient:
     # `x-entity-type=application/json`, `x-entity-length=949` и ПУСТОЙ
     # `x-instagram-rupload-params` → HTTP 403 login_required на каждом POST.
     # Три этапа публикации: бинарный POST видео, бинарный POST обложки,
-    # затем POST configure. GET на rupload — только resume fallback после
-    # сетевого обрыва, не часть новой загрузки.
+    # затем POST configure. NativeIosClient отдельно делает лёгкий GET
+    # current_user до первого POST; GET на rupload остаётся только resume
+    # fallback после сетевого обрыва.
 
-    def _rupload_headers(self, extra: dict | None = None) -> dict:
+    def _rupload_headers(self, extra: dict | None = None, *,
+                         account_locale: bool = False) -> dict:
         """
         Заголовки бинарной загрузки: авторизация и состояние — гарантированы.
 
@@ -3537,6 +3621,10 @@ class NativeIosClient:
                     value = "Bearer " + value
                 headers[dest] = value
         headers.update(extra or {})
+        if account_locale:
+            # Account/device locale has precedence over a stale saved header;
+            # the host OS locale is never consulted on this upload path.
+            headers["Accept-Language"] = self._avatar_accept_language()
         try:
             from . import ios_session as _ios_session
             claim = _ios_session.www_claim_from_sources(
@@ -3564,6 +3652,64 @@ class NativeIosClient:
         """Нативное iOS-описание JPEG-кодека для rupload-параметров."""
         return json.dumps({"lib_name": "ios", "lib_version": "1.0",
                            "quality": "90"}, separators=(",", ":"))
+
+    def _avatar_accept_language(self) -> str:
+        """Build avatar Accept-Language from this account's iOS locale only."""
+        headers = getattr(self, "headers", {}) or {}
+        state = getattr(self, "state", {}) or {}
+        device_settings = state.get("device_settings")
+        device_settings = device_settings if isinstance(device_settings, dict) else {}
+        ua_locale = _ios_user_agent_parts(
+            headers.get("User-Agent") or state.get("user_agent")
+            or state.get("ua") or "").get("locale", "")
+        candidates = (
+            headers.get("X-IG-Device-Locale"),
+            ua_locale,
+            headers.get("X-IG-App-Locale"),
+            device_settings.get("locale"),
+            state.get("locale"),
+        )
+        locale = next((norm_locale(value) for value in candidates
+                       if norm_locale(value)), "")
+        if not locale:
+            try:
+                from . import ios_session as _ios_session
+                dump = _ios_session.dump_from_account(
+                    getattr(self, "account", {}) or {})
+                locale = (_ios_session.locale_from_dump(dump)
+                          or _ios_session.ua_from_dump(dump).get("locale")
+                          or "")
+            except Exception:  # noqa: BLE001
+                locale = ""
+        locale = norm_locale(locale) or "en_US"
+        from .geo_locale import accept_language_for
+        return accept_language_for(locale)
+
+    def _prepare_avatar_upload(self) -> None:
+        """Refresh IGT:2 routing state before native avatar uploads."""
+        language = self._avatar_accept_language()
+        self.headers["Accept-Language"] = language
+        try:
+            self.private.headers["Accept-Language"] = language
+        except Exception:  # noqa: BLE001
+            pass
+        if not self._has_active_igt2_authorization():
+            return
+        payload = self.get_current_user()
+        user = payload.get("user") if isinstance(payload, dict) else None
+        if not isinstance(user, dict) or not (user.get("pk") or user.get("username")):
+            raise RuntimeError(
+                "avatar session preflight did not confirm current_user")
+        # Native IGT:2 sessions may legitimately receive no claim header from
+        # current_user. The native fallback "0" is acceptable once the live
+        # response has confirmed the account.
+        claim = str(self._current_www_claim() or "0").strip() or "0"
+        self.headers["X-IG-WWW-Claim"] = claim
+        self.state["www_claim"] = claim
+        try:
+            self.private.headers["X-IG-WWW-Claim"] = claim
+        except Exception:  # noqa: BLE001
+            pass
 
     @staticmethod
     def _retry_context_params(num_step_manual_retry: int = 0) -> str:
@@ -3661,7 +3807,8 @@ class NativeIosClient:
     def _rupload_post_with_resume(self, url: str, media_bytes: bytes,
                                   headers: dict, *, segmented: bool = False,
                                   cookie_auth: bool = False,
-                                  cookie_values: dict | None = None):
+                                  cookie_values: dict | None = None,
+                                  require_http_200: bool = False):
         """POST a validated bytes entity; GET only after transport break."""
         if isinstance(media_bytes, bytes):
             body = media_bytes
@@ -3708,11 +3855,28 @@ class NativeIosClient:
                 request_kwargs["_kraken_cookie_values"] = cookie_values or {}
             return self.request(method, request_url, **request_kwargs)
 
+        def decode_upload_post(response):
+            if require_http_200:
+                try:
+                    status = int(getattr(response, "status_code", 0) or 0)
+                except (TypeError, ValueError):
+                    status = 0
+                if status != 200:
+                    error = NativeHttpError(
+                        response,
+                        f"rupload expected HTTP 200, received HTTP {status}")
+                    try:
+                        error._kraken_rupload_endpoint = str(url)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise error
+            return self._rupload_response_json(response, url)
+
         upload_error = None
         try:
             response = send("POST", url, data=body,
                             headers=request_headers)
-            return self._rupload_response_json(response, url)
+            return decode_upload_post(response)
         except Exception as exc:  # noqa: BLE001
             if not self._is_upload_network_interruption(exc):
                 raise
@@ -3732,6 +3896,11 @@ class NativeIosClient:
         if offset is None:
             raise upload_error
         if offset == len(body):
+            # Avatar profile changes require a successful rupload POST response
+            # (HTTP 200) before the binding POST is sent. A resume GET cannot
+            # substitute for that acknowledgement.
+            if require_http_200:
+                raise upload_error
             # The original response may have been lost after the final byte.
             # Accept a completed GET payload only when it explicitly confirms
             # success; otherwise preserve the original transport exception.
@@ -3756,7 +3925,7 @@ class NativeIosClient:
         response = send("POST", url,
                         data=body[offset:],
                         headers=resume_headers)
-        return self._rupload_response_json(response, url)
+        return decode_upload_post(response)
 
     @staticmethod
     def _is_login_required_video_rupload(exc: BaseException) -> bool:
@@ -4161,30 +4330,78 @@ class NativeIosClient:
         response = self.get_current_user()  # GET current_user/?edit=true
         user = response.get("user") if isinstance(response, dict) else {}
         user = user if isinstance(user, dict) else {}
-        return {key: str(user.get(key) or "")
-                for key in ("first_name", "username", "email", "phone_number",
-                            "biography", "external_url")
-                if key in user}
+        fields = ("username", "first_name", "biography", "external_url",
+                  "email", "phone_number", "gender")
+        missing = [key for key in fields if key not in user]
+        if missing:
+            # Never turn an omitted response field into an empty form value:
+            # edit_profile may interpret that as a request to erase it.
+            raise RuntimeError(
+                "current_user/?edit=true omitted required profile fields: "
+                + ", ".join(missing))
+        return {key: str(user[key] if user[key] is not None else "")
+                for key in fields}
+
+    def _account_edit_headers(self) -> dict[str, str]:
+        """Build the routing headers required by native edit_profile POSTs."""
+        sources = (
+            getattr(self, "headers", None),
+            getattr(self, "state", None),
+            getattr(self, "account", None),
+            getattr(self, "uuids", None),
+        )
+
+        def value_for(*names: str) -> str:
+            wanted = {str(name).strip().lower() for name in names}
+            for source in sources:
+                if not hasattr(source, "items"):
+                    continue
+                for key, value in source.items():
+                    if (str(key).strip().lower() in wanted
+                            and str(value or "").strip()):
+                        return str(value).strip()
+            return ""
+
+        ds_user_id = (value_for("ig-u-ds-user-id", "ds_user_id", "user_id")
+                      or str(getattr(self, "_kraken_current_user_id", "")
+                             or getattr(self, "user_id", "") or "").strip())
+        session_headers = {
+            "ig-u-rur": value_for("ig-u-rur", "rur"),
+            "ig-u-ds-user-id": ds_user_id,
+            "X-MID": value_for("X-MID", "mid"),
+            # Native IGT:2 sessions allow the protocol fallback "0" when the
+            # live current_user response did not issue a claim.
+            "X-IG-WWW-Claim": self._current_www_claim(),
+        }
+        missing = [name for name in ("ig-u-rur", "ig-u-ds-user-id", "X-MID")
+                   if not session_headers[name]]
+        if missing:
+            raise RuntimeError(
+                "Native iOS edit_profile blocked: missing required session "
+                "headers " + ", ".join(missing))
+        return session_headers
 
     def account_edit(self, **fields):
+        updates = dict(fields or {})
+        if not updates:
+            log.info("Native iOS profile edit skipped: no fields requested")
+            return {"status": "ok", "skipped": True}
+
         u = dict(self.uuids)
         payload = self._current_edit_fields()
-        updates = dict(fields or {})
-        biography_matches = (
-            "biography" in updates and "biography" in payload
-            and str(updates.get("biography") or "") == payload["biography"])
-        other_fields_match = all(
-            key == "biography" or
-            (key in payload and str(value or "") == payload[key])
-            for key, value in updates.items())
-        if biography_matches and other_fields_match:
-            log.info("Native iOS profile edit skipped: biography unchanged")
+        if all(
+                key in payload
+                and str(value if value is not None else "") == payload[key]
+                for key, value in updates.items()):
+            log.info("Native iOS profile edit skipped: requested values unchanged")
             return {"status": "ok", "skipped": True}
+
         payload.update(updates)
         payload.setdefault("_uid", str(self.user_id or u.get("ds_user_id") or ""))
         payload.setdefault("_uuid", str(u.get("device_id") or ""))
         payload.setdefault("device_id", str(u.get("phone_id") or u.get("device_id") or ""))
-        return self._form("/api/v1/accounts/edit_profile/", payload)
+        return self._form("/api/v1/accounts/edit_profile/", payload,
+                           headers=self._account_edit_headers())
 
     def set_biography(self, biography):
         """Compatibility alias for the native edit_profile biography update."""
@@ -4193,6 +4410,11 @@ class NativeIosClient:
     def upload_avatar(self, image_bytes, upload_id, *, width=0, height=0):
         """Upload one profile photo with the native iOS media_type=1 flow."""
         upload_id = str(upload_id or int(time.time() * 1000))
+        # Refresh account-bound routing headers immediately before the first
+        # upload POST. This GET captures x-ig-set-www-claim and ig-set-u-rur;
+        # when no fresh claim is returned, confirmed IGT:2 may use the native
+        # default claim "0".
+        self._prepare_avatar_upload()
         entity_name = f"{upload_id}_0_{uuid.uuid4().hex[:12]}"
         params = {
             "media_type": "1",
@@ -4212,9 +4434,10 @@ class NativeIosClient:
                 params, separators=(",", ":")),
             "Content-Type": "application/octet-stream",
             "Content-Length": str(len(image_bytes)),
-        })
+        }, account_locale=True)
         return self._rupload_post_with_resume(
-            url, image_bytes, headers, segmented=False)
+            url, image_bytes, headers, segmented=False,
+            require_http_200=True)
 
     def change_profile_picture(self, image_bytes, upload_id):
         """Upload the avatar, then bind the same upload_id to the profile."""

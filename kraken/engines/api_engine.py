@@ -883,6 +883,66 @@ class ApiEngine(BaseEngine):
 
     # ---------------- клиент ----------------
 
+    def _log_startup_network_profile(self, client) -> None:
+        """Log this account's live proxy egress and wire language on startup.
+
+        The check is opt-in with the detailed HTTP log toggle. It uses the
+        exact account DSN through the standalone proxy checker (never the host
+        route and never Instagram credentials/cookies), then updates this
+        client's diagnostic Exit-IP cache for subsequent HTTP log lines.
+        """
+        try:
+            from .. import http_log
+            if not http_log.is_enabled():
+                return
+        except Exception:  # noqa: BLE001
+            return
+
+        headers = getattr(client, "headers", {}) or {}
+        language = str(headers.get("Accept-Language") or "").strip()
+        exit_ip = ""
+        check_error = ""
+        try:
+            from ..proxy_precheck import check_proxy
+            result = check_proxy(self.proxy_dsn or "", timeout_seconds=5)
+            exit_ip = http_log._normalize_exit_ip(result.get("exit_ip"))
+            check_error = str(result.get("error") or "").strip()
+        except Exception:  # noqa: BLE001
+            # Don't expose a transport exception that may include user:pass.
+            check_error = "проверка через прокси завершилась ошибкой"
+
+        client_account = getattr(client, "account", None)
+        private = getattr(client, "private", None)
+        if exit_ip:
+            self.account["proxy_ip"] = exit_ip
+            if isinstance(client_account, dict):
+                client_account["proxy_ip"] = exit_ip
+            if private is not None:
+                try:
+                    private.last_ip = exit_ip
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
+            # The old proxy-row value is only a cache. Don't let later error
+            # diagnostics label it as a live Exit IP after this tunnel check
+            # failed.
+            self.account["proxy_ip"] = ""
+            if isinstance(client_account, dict):
+                for key in ("proxy_ip", "proxy_exit_ip", "exit_ip", "last_ip"):
+                    client_account[key] = ""
+            if private is not None:
+                try:
+                    private.last_ip = ""
+                except Exception:  # noqa: BLE001
+                    pass
+
+        message = ("Профиль сети аккаунта: Exit IP через прокси "
+                   f"{exit_ip or 'не определён'} · "
+                   f"Accept-Language={language or 'не задан'}")
+        if not exit_ip and check_error:
+            message += f" · проверка IP: {check_error}"
+        self.step(message, "network", "info" if exit_ip else "warn")
+
     def _build(self, for_login: bool = False):
         # Re-check at each client construction: a DB row may have been updated
         # or may have been imported before the runtime repair existed.
@@ -1317,6 +1377,7 @@ class ApiEngine(BaseEngine):
             self.save()
             return True
         cl = self._build(for_login=True)
+        self._log_startup_network_profile(cl)
         user = self._validated_current_user(cl)
         self._set_current_user(cl, user)
         self.cl = cl
@@ -2022,9 +2083,21 @@ class ApiEngine(BaseEngine):
             return HealthStatus(False, self.name, False, "", str(err))
 
     def close(self) -> None:
-        self.save()
-        self.cl = None
-        self._logged_in = False
+        """Persist this account's state and close its private HTTP transport."""
+        client = self.cl
+        try:
+            self.save()
+        finally:
+            self.cl = None
+            self._logged_in = False
+            transport = getattr(client, "private", None)
+            close = getattr(transport, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("[%s] закрытие HTTP-транспорта: %s",
+                              self.account_name, exc)
 
     # ---------------- статистика ----------------
 

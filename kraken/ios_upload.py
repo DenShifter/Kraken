@@ -1516,17 +1516,19 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
     Порядок:
       1. `upload_id` = строка миллисекунд, `waterfall_id` = uuid4;
       2. полный бинарный POST видео с Offset=0;
-      3. при живом current_user NativeIosClient может один раз переключить
-         первый HTTP 403 login_required с чистого IGT:2 на полный cookie-auth;
+      3. NativeIosClient делает лёгкий current_user GET перед первым POST,
+         обновляя account-specific claim/RUR; при живой сессии он может один
+         раз переключить первый HTTP 403 login_required с IGT:2 на cookie-auth;
       4. обложка и configure продолжают ту же цепочку в выбранном NativeIosClient
          режиме; cover rupload отправляется только если cover toggle on;
-      5. GET возможен только как resume fallback после сетевого обрыва;
+      5. GET к rupload возможен только как resume fallback после сетевого обрыва;
       6. пауза транскодинга 4–6 с, затем configure и до трёх ретраев
          с интервалами 6, 10 и 15 с; загрузки видео/обложки не повторяются.
 
-    JSON-ручка `/upload_settings/` не вызывается; новая загрузка не делает
-    preflight GET и сразу отправляет бинарные данные. Если `cover_enabled`
-    не задан, наличие `cover_bytes` трактуется как включённый cover toggle.
+    JSON-ручка `/upload_settings/` не вызывается; NativeIosClient обновляет
+    account-bound routing state лёгким current_user GET перед самым первым
+    POST. Если `cover_enabled` не задан, наличие `cover_bytes` трактуется как
+    включённый cover toggle.
     """
     uid = str(upload_id or "").strip() or make_upload_id()
     wf = str(waterfall_id or "").strip() or str(uuid.uuid4())

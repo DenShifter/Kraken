@@ -74,28 +74,46 @@ class FakeHttpSession:
 
 
 PROFILE = {
-    "first_name": "Ada",
     "username": "ada_ios",
-    "email": "ada@example.test",
-    "phone_number": "+38160000000",
+    "first_name": "Ada",
     "biography": "old bio",
     "external_url": "https://example.test/profile",
+    "email": "ada@example.test",
+    "phone_number": "+38160000000",
+    "gender": "2",
 }
+
+
+def header(call, name):
+    wanted = str(name).lower()
+    return next((str(value) for key, value in
+                 (call.get("headers") or {}).items()
+                 if str(key).lower() == wanted), "")
 
 
 def make_client(responder=None, cookies=None):
     client = tls.NativeIosClient.__new__(tls.NativeIosClient)
     client.account = {}
-    client.state = {"authorization": "Bearer IGT:2:test", "cookies": {}}
+    client.state = {
+        "authorization": "Bearer IGT:2:test", "cookies": {},
+        "ds_user_id": "123456", "www_claim": "hmac.profile-claim",
+        "rur": "RVA,EDIT", "mid": "MID-EDIT",
+    }
     client.uuids = {
         "ds_user_id": "123456",
         "device_id": "device-uuid",
         "phone_id": "phone-uuid",
     }
     client.user_id = "123456"
+    # These API form tests model a client after its startup current_user GET.
+    client._kraken_current_user_live = True
     client.headers = tls.CaseInsensitiveDict({
         "Authorization": "Bearer IGT:2:test",
         "X-IG-App-ID": tls.NativeIosClient.APP_ID,
+        "X-IG-WWW-Claim": "hmac.profile-claim",
+        "X-MID": "MID-EDIT",
+        "ig-u-ds-user-id": "123456",
+        "ig-u-rur": "RVA,EDIT",
     })
     client.private = FakeHttpSession(responder, cookies)
     client.private.headers.update(client.headers)
@@ -237,7 +255,14 @@ class Step7IosApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kraken-native-avatar-") as td:
             source = Path(td) / "profile.png"
             Image.new("RGBA", (1600, 1200), (20, 80, 140, 180)).save(source)
-            client = make_client()
+            def responder(method, url, _kwargs):
+                if method == "GET" and "/accounts/current_user/" in url:
+                    return FakeResponse(
+                        {"user": {"pk": "123456", "username": "ada_ios"}},
+                        headers={"ig-set-www-claim": "hmac.avatar-init"})
+                return FakeResponse({"status": "ok"})
+
+            client = make_client(responder=responder)
             engine = ApiEngine.__new__(ApiEngine)
             engine._logged_in = True
             engine.cl = client
@@ -245,8 +270,10 @@ class Step7IosApiTests(unittest.TestCase):
 
             self.assertTrue(engine.change_avatar(source))
             calls = client.private.calls
-            self.assertEqual(len(calls), 2, calls)
-            rupload, change = calls
+            self.assertEqual(len(calls), 3, calls)
+            init_get, rupload, change = calls
+            self.assertEqual(init_get["method"], "GET")
+            self.assertIn("/accounts/current_user/", init_get["url"])
             self.assertEqual(rupload["method"], "POST")
             self.assertIn("/rupload_igphoto/", rupload["url"])
             params = json.loads(rupload["headers"]["X-Instagram-Rupload-Params"])
@@ -297,7 +324,7 @@ class Step7IosApiTests(unittest.TestCase):
                          "https://i.instagram.com/api/v1/accounts/current_user/?edit=true")
         self.assertEqual(calls[1]["url"],
                          "https://i.instagram.com/api/v1/accounts/edit_profile/")
-        self.assertEqual(calls[1]["headers"]["Content-Type"], tls.FORM_CONTENT_TYPE)
+        self.assertEqual(header(calls[1], "Content-Type"), tls.FORM_CONTENT_TYPE)
         signed = parse_qs(calls[1]["data"])["signed_body"][0]
         payload = json.loads(signed[len("SIGNATURE."):])
         for key, value in PROFILE.items():
@@ -305,6 +332,82 @@ class Step7IosApiTests(unittest.TestCase):
         self.assertEqual(payload["_uid"], "123456")
         self.assertEqual(payload["_uuid"], "device-uuid")
         self.assertEqual(payload["device_id"], "phone-uuid")
+        self.assertTrue(signed.startswith("SIGNATURE."))
+        self.assertEqual(header(calls[1], "ig-u-rur"), "RVA,EDIT")
+        self.assertEqual(header(calls[1], "ig-u-ds-user-id"), "123456")
+        self.assertEqual(header(calls[1], "X-MID"), "MID-EDIT")
+        self.assertEqual(header(calls[1], "X-IG-WWW-Claim"),
+                         "hmac.profile-claim")
+
+    def test_account_edit_without_requested_fields_does_not_make_requests(self):
+        client = make_client()
+
+        result = client.account_edit()
+
+        self.assertEqual(result, {"status": "ok", "skipped": True})
+        self.assertEqual(client.private.calls, [])
+
+    def test_account_edit_adds_required_headers_from_session_state(self):
+        def respond(method, url, kwargs):
+            if "current_user/" in url:
+                return FakeResponse({"user": PROFILE})
+            return FakeResponse({"status": "ok"})
+
+        client = make_client(respond)
+        required = {"ig-u-rur", "ig-u-ds-user-id", "x-mid",
+                    "x-ig-www-claim"}
+        for container in (client.headers, client.private.headers):
+            for key in tuple(container):
+                if str(key).lower() in required:
+                    container.pop(key)
+
+        result = client.account_edit(biography="new bio")
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual([call["method"] for call in client.private.calls],
+                         ["GET", "POST"])
+        post = client.private.calls[-1]
+        self.assertEqual(header(post, "ig-u-rur"), "RVA,EDIT")
+        self.assertEqual(header(post, "ig-u-ds-user-id"), "123456")
+        self.assertEqual(header(post, "x-mid"), "MID-EDIT")
+        self.assertEqual(header(post, "x-ig-www-claim"),
+                         "hmac.profile-claim")
+
+    def test_account_edit_refuses_missing_required_headers_before_post(self):
+        client = make_client(lambda *_: FakeResponse({"user": PROFILE}))
+        client.state.pop("rur")
+        client.state.pop("mid")
+        for container in (client.headers, client.private.headers):
+            for key in tuple(container):
+                if str(key).lower() in {"ig-u-rur", "x-mid"}:
+                    container.pop(key)
+
+        with self.assertRaisesRegex(
+                RuntimeError,
+                "missing required session headers ig-u-rur, X-MID"):
+            client.account_edit(biography="new bio")
+
+        self.assertEqual([call["method"] for call in client.private.calls], ["GET"])
+
+    def test_account_edit_refuses_incomplete_current_user_without_post(self):
+        partial_profile = {key: value for key, value in PROFILE.items()
+                           if key not in {"email", "gender"}}
+        client = make_client(lambda *_: FakeResponse({"user": partial_profile}))
+
+        with self.assertRaisesRegex(RuntimeError,
+                                    "omitted required profile fields: email, gender"):
+            client.account_edit(biography="new bio")
+
+        self.assertEqual([call["method"] for call in client.private.calls], ["GET"])
+        self.assertIn("current_user/?edit=true", client.private.calls[0]["url"])
+
+    def test_account_edit_with_unchanged_profile_value_skips_post(self):
+        client = make_client(lambda *_: FakeResponse({"user": PROFILE}))
+
+        result = client.account_edit(external_url=PROFILE["external_url"])
+
+        self.assertEqual(result, {"status": "ok", "skipped": True})
+        self.assertEqual([call["method"] for call in client.private.calls], ["GET"])
 
     def test_api_engine_bio_update_uses_account_edit_profile(self):
         engine = ApiEngine.__new__(ApiEngine)
@@ -328,7 +431,8 @@ class Step7IosApiTests(unittest.TestCase):
         self.assertTrue(result.get("skipped"))
         self.assertEqual(len(client.private.calls), 1)
         self.assertEqual(client.private.calls[0]["method"], "GET")
-        self.assertTrue(any("biography unchanged" in line for line in logs.output))
+        self.assertTrue(any("requested values unchanged" in line
+                            for line in logs.output))
 
 
 if __name__ == "__main__":

@@ -103,6 +103,9 @@ def make_client(responder=None, cookies=None, token=None):
     client.uuids = {"ds_user_id": "123456", "device_id": "device-id",
                     "phone_id": "phone-id", "guid": "device-id"}
     client.user_id = "123456"
+    # Upload-pipeline unit tests begin after the account's login GET; the
+    # explicit init-GET guard has dedicated regression coverage below.
+    client._kraken_current_user_live = True
     client.headers = tls.CaseInsensitiveDict({
         "Authorization": token,
         "X-IG-App-ID": tls.NativeIosClient.APP_ID,
@@ -133,6 +136,29 @@ def signed_payload(call):
 
 
 class Step8ReelsPipelineTests(unittest.TestCase):
+    def test_first_native_post_performs_current_user_init_get(self):
+        def respond(method, url, _kwargs):
+            if method == "GET":
+                self.assertIn("/api/v1/accounts/current_user/?edit=true", url)
+                return FakeResponse(
+                    {"user": {"pk": "123456", "username": "ios-user"}},
+                    headers={"ig-set-www-claim": "init-claim",
+                             "ig-set-u-rur": "RVA,init",
+                             "ig-set-x-mid": "MID-INIT"})
+            return FakeResponse({"status": "ok"})
+
+        client = make_client(responder=respond)
+        client._kraken_current_user_live = False
+        client.request("POST", "/api/v1/accounts/edit_profile/",
+                       data="signed_body=test")
+
+        self.assertEqual([call["method"] for call in client.private.calls],
+                         ["GET", "POST"])
+        post = client.private.calls[1]
+        self.assertEqual(header(post, "X-IG-WWW-Claim"), "init-claim")
+        self.assertEqual(header(post, "ig-u-rur"), "RVA,init")
+        self.assertEqual(header(post, "X-MID"), "MID-INIT")
+
     def test_full_video_cover_configure_pipeline_and_rupload_schema(self):
         upload_id = "STEP8-UPLOAD-100"
         configure_payload = {
@@ -440,10 +466,16 @@ class Step8ReelsPipelineTests(unittest.TestCase):
                 engine = ApiEngine(
                     account, Path(tmp) / "sessions",
                     proxy_dsn="http://127.0.0.1:8000", settings={})
-                fake_private = FakeHttpSession(responder=lambda method, url, kwargs:
-                    FakeResponse(headers={
-                        "x-ig-set-www-claim": "hmac.AR1-response-refresh",
-                    }))
+                def respond(method, url, _kwargs):
+                    if method == "GET":
+                        return FakeResponse(
+                            {"user": {"pk": "123456",
+                                      "username": "legacy-ios"}},
+                            headers={"x-ig-set-www-claim":
+                                     "hmac.AR1-response-refresh"})
+                    return FakeResponse()
+
+                fake_private = FakeHttpSession(responder=respond)
 
                 with patch.object(tls, "IosSession", return_value=fake_private), \
                         patch("kraken.engines.api_engine.tls.ensure_transport",
@@ -467,7 +499,8 @@ class Step8ReelsPipelineTests(unittest.TestCase):
                     sent = fake_private.calls[-1]
                     sent_auth = header(sent, "Authorization")
                     self.assertTrue(ios_session.has_igt2_sessionid(sent_auth))
-                    self.assertEqual(header(sent, "X-IG-WWW-Claim"), claim)
+                    self.assertEqual(header(sent, "X-IG-WWW-Claim"),
+                                     "hmac.AR1-response-refresh")
                     diag_response = FakeResponse(status=412, text="offline 412")
                     with patch.object(http_log, "record") as record:
                         line = client._diag_line(

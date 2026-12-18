@@ -79,6 +79,9 @@ def _token(ds_user_id: str, session_marker: str = "smoke-session") -> str:
 
 
 class StateResponse(FakeResponse):
+    def json(self):
+        return {"user": {"pk": "5522113344", "username": "smoke"}}
+
     headers = {
         "x-ig-set-authorization": _token("5522113344", "fresh-response"),
         "ig-set-www-claim": "hmac.FRESH-RESPONSE",
@@ -407,6 +410,8 @@ def _check_native_client(account: dict) -> None:
     client = tls.NativeIosClient(
         session_file, account=account,
         proxy="socks5://user:pass@127.0.0.1:1080")
+    # This smoke test focuses on POST serialization after a successful login.
+    client._kraken_current_user_live = True
     try:
         headers = dict(client.headers)
         user_agent = _header(headers, "User-Agent")
@@ -867,6 +872,7 @@ def _check_rupload_headers(account: dict) -> None:
     client = tls.NativeIosClient(
         _TMP_ROOT / "session" / "rupload-headers.json", account=account,
         proxy="socks5://user:pass@127.0.0.1:1080")
+    client._kraken_current_user_live = True
     recorder = Recorder()
     client.private.request = recorder
     upload_id = "RU-HEADER-TEST-1"
@@ -1035,6 +1041,7 @@ def _check_reels_cover_and_202_retry(account: dict) -> None:
     client = tls.NativeIosClient(
         session_file, account=account,
         proxy="socks5://user:pass@127.0.0.1:1080")
+    client._kraken_current_user_live = True
     uid = "UPLOAD-ID-SAME-1"
     uploads: list[tuple] = []
     configure_ids: list[str] = []
