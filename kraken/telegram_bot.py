@@ -9,6 +9,19 @@ import requests
 
 log = logging.getLogger("igauto.telegram")
 
+
+def _trace_http_call(method, url, request_callable, *, headers=None,
+                     params=None, data=None, json_body=None, redact_values=()):
+    """Record task-context HTTP exchange without serializing request values."""
+    try:
+        from . import http_log
+    except ImportError:  # pragma: no cover - normal package always has it
+        return request_callable()
+    return http_log.trace_requests_call(
+        method, url, request_callable, headers=headers, params=params,
+        data=data, json_body=json_body, redact_values=redact_values)
+
+
 HELP = """🤖 *Управление заливом*
 
 /stats — полный отчёт
@@ -36,11 +49,19 @@ class TelegramNotifier:
                    "disable_web_page_preview": True}
         if markdown:
             payload["parse_mode"] = "Markdown"
+        url = f"{self.api}/sendMessage"
+        redactions = (self.token, self.chat_id, text)
         try:
-            r = requests.post(f"{self.api}/sendMessage", json=payload, timeout=20)
+            r = _trace_http_call(
+                "POST", url,
+                lambda: requests.post(url, json=payload, timeout=20),
+                json_body=payload, redact_values=redactions)
             if r.status_code != 200 and markdown:
                 payload.pop("parse_mode", None)
-                r = requests.post(f"{self.api}/sendMessage", json=payload, timeout=20)
+                r = _trace_http_call(
+                    "POST", url,
+                    lambda: requests.post(url, json=payload, timeout=20),
+                    json_body=payload, redact_values=redactions)
             return r.status_code == 200
         except Exception as exc:  # noqa: BLE001
             log.warning("telegram send: %s", exc)

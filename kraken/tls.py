@@ -58,7 +58,8 @@ def _safe_log_text(value, *, max_length: int = 8192) -> str:
     """Mask credential-shaped content before any response/error is logged."""
     try:
         from . import http_log
-        return http_log.mask_secrets(value, max_length=max_length)
+        return http_log.mask_secrets(
+            http_log.mask_trace_text(value), max_length=max_length)
     except Exception:  # noqa: BLE001
         return "<details redacted>"
 
@@ -922,7 +923,16 @@ class IosResponse:
         is_json = "application/json" in content_type.lower()
         safe_url = _safe_log_text(self.url, max_length=512)
         safe_content_type = _safe_log_text(content_type, max_length=160)
-        safe_body = _safe_log_text(self.decoded_body[:500], max_length=500)
+        try:
+            from . import http_log
+            if http_log.is_current_user_edit_url(self.url):
+                safe_body = json.dumps(
+                    http_log.current_user_edit_summary(self.decoded_body),
+                    ensure_ascii=False, separators=(",", ":"))
+            else:
+                safe_body = _safe_log_text(self.decoded_body[:500], max_length=500)
+        except Exception:  # noqa: BLE001
+            safe_body = "<profile response omitted>"
         if not self.decoded_body and self.status_code != 200:
             log.error(
                 "HTTP response has empty body: final_url=%s status=%s "
@@ -957,6 +967,25 @@ class IosResponse:
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<IosResponse [{self.status_code}] {self.url[:60]}>"
+
+
+def _raw_response_text(raw) -> str:
+    """Decode a curl response body for safe diagnostics, including redirects."""
+    content = getattr(raw, "content", b"") or b""
+    headers = _normalized_headers(getattr(raw, "headers", {}) or {})
+    encoding = _header_value_case_insensitive(headers, "content-encoding")
+    if isinstance(content, (bytes, bytearray, memoryview)):
+        body = bytes(content)
+        try:
+            body, _applied = decode_body(body, encoding)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            charset = str(getattr(raw, "encoding", "") or "utf-8")
+            return body.decode(charset, "replace")
+        except Exception:  # noqa: BLE001
+            return body.decode("utf-8", "replace")
+    return str(getattr(raw, "text", "") or "")
 
 
 # ────────────────────────────────────────────────────────────────
@@ -1313,15 +1342,78 @@ class IosSession:
 
         headers = merged
 
-        # Capture the final wire-level schema after all iOS cleanup and
-        # request-specific headers have been applied. Request schema logging
-        # is intentionally disabled after validation.
+        # Keep the post-scrub request headers at the final transport boundary.
+        # Trace one line for each real curl attempt, including a TLS retry.
+        started = time.perf_counter()
+        request_id = uuid.uuid4().hex
+        try:
+            from . import http_log
+        except Exception:  # noqa: BLE001
+            http_log = None
 
-        started = time.time()
+        def emit_response(status, final_url, response_headers, body,
+                          version, elapsed_ms, error=""):
+            if http_log is None:
+                return
+            try:
+                if http_log.is_trace_enabled():
+                    http_log.trace_http_response(
+                        request_id, method, url, status=status,
+                        final_url=final_url, headers=response_headers,
+                        body=body, http_version=version,
+                        elapsed_ms=elapsed_ms, error=error)
+                if not http_log.is_enabled():
+                    return
+                auth = http_log._header_value(headers, "Authorization")
+                cookie_names = http_log._cookie_names_from_sources(
+                    headers, cookies, self._session.cookies, url=url)
+                if re.match(r"(?i)^Bearer\s+IGT:2:", auth):
+                    auth_mode = "igt2"
+                elif auth:
+                    auth_mode = "bearer"
+                elif cookie_names:
+                    auth_mode = "cookie"
+                else:
+                    auth_mode = "none"
+                header_summary = http_log._response_header_summary(
+                    response_headers)
+                response_values = header_summary["response_header_values"]
+                detail_body = body
+                if (http_log.is_current_user_edit_url(final_url)
+                        or http_log.is_current_user_edit_url(url)):
+                    detail_body = http_log.current_user_edit_summary(body)
+                elif int(status or 0) >= 400:
+                    detail_body = http_log.mask_trace_text(body)
+                context = {
+                    "auth_mode": auth_mode,
+                    "has_cookie": bool(cookie_names),
+                    "response_x_fb_debug": response_values.get(
+                        "x-fb-debug", "—"),
+                    "response_www_authenticate": response_values.get(
+                        "www-authenticate", "—"),
+                    "response_content_type": response_values.get(
+                        "content-type", "—"),
+                }
+                http_log.record(
+                    method, url, proxy=session_proxy, exit_ip=self.last_ip,
+                    status=status, headers=dict(headers or {}),
+                    body=(detail_body if int(status or 0) >= 400 else None),
+                    context=context)
+            except Exception:  # noqa: BLE001
+                pass
+
         raw = None
         transport_exc = None
         for transport_attempt in range(2):
+            attempt_started = time.perf_counter()
             try:
+                if http_log is not None and http_log.is_trace_enabled():
+                    http_log.trace_http_request(
+                        method, url, headers=headers, proxy=session_proxy,
+                        exit_ip=self.last_ip, params=params, data=data,
+                        json_body=json_body, content=content, cookies=cookies,
+                        cookie_jar=self._session.cookies,
+                        attempt=transport_attempt + 1, request_id=request_id)
                 with self._lock:
                     raw = self._session.request(
                         method, url,
@@ -1334,6 +1426,10 @@ class IosSession:
                 break
             except Exception as exc:  # noqa: BLE001
                 transport_exc = exc
+                emit_response(
+                    0, url, {}, None, "unknown",
+                    round((time.perf_counter() - attempt_started) * 1000, 3),
+                    error=exc)
                 if transport_attempt == 0 and is_transient_tls_error(exc):
                     log.warning("TLS: transient handshake failure, recreating curl session")
                     self._recreate_transport()
@@ -1362,22 +1458,21 @@ class IosSession:
         if session_proxy != self._proxy:
             self._session.proxies = proxy_dict(self._proxy)
 
-        resp = IosResponse(raw, method, url, time.time() - started)
-        # Подробный HTTP/TLS-лог (переключатель «Подробные логи» в настройках):
-        # адрес, прокси, статус, разрешённые заголовки и тело ответа при
-        # ошибке. Секреты не логируются (см. http_log._ALLOWED_HEADERS).
+        elapsed = time.perf_counter() - started
         try:
-            from . import http_log
-            if http_log.is_enabled():
-                http_log.record(
-                    method, url, proxy=self._proxy, exit_ip=self.last_ip,
-                    status=resp.status_code,
-                    headers=dict(resp.headers or {}),
-                    body=(resp.text[:1000]
-                          if resp.status_code >= 400 else None),
-                )
-        except Exception:  # noqa: BLE001
-            pass
+            resp = IosResponse(raw, method, url, elapsed)
+        except RedirectResponseError as exc:
+            raw_status = int(getattr(raw, "status_code", 0) or 0)
+            raw_headers = _normalized_headers(getattr(raw, "headers", {}) or {})
+            emit_response(
+                raw_status, str(getattr(raw, "url", "") or url), raw_headers,
+                _raw_response_text(raw),
+                http_version_name(int(getattr(raw, "http_version", 0) or 0)),
+                round(elapsed * 1000, 3), error=exc)
+            raise
+        emit_response(
+            resp.status_code, resp.url, dict(resp.headers or {}), resp.text,
+            http_version_name(resp.http_version), round(elapsed * 1000, 3))
         if resp.http_version == HTTP_VERSION_1_1:
             # Понижение до HTTP/1.1 — это уже не Safari. Не роняем запрос
             # (ответ мог быть валидным), но об этом обязано быть в логе и
@@ -1434,11 +1529,22 @@ class NativeHttpError(RuntimeError):
         self.response = response
         if message is None:
             body = str(getattr(response, "text", "") or "")[:300]
+            try:
+                from . import http_log
+                if http_log.is_current_user_edit_url(
+                        str(getattr(response, "url", "") or "")):
+                    body = json.dumps(
+                        http_log.current_user_edit_summary(
+                            str(getattr(response, "text", "") or "")),
+                        ensure_ascii=False, separators=(",", ":"))
+            except Exception:  # noqa: BLE001
+                body = "<profile response omitted>"
             message = (f"HTTP {getattr(response, 'status_code', 0)} "
                        f"{getattr(response, 'reason', '')}: {body}")
         try:
             from . import http_log
-            message = http_log.mask_secrets(message, max_length=512)
+            message = http_log.mask_secrets(
+                http_log.mask_trace_text(message), max_length=512)
         except Exception:  # noqa: BLE001
             message = "Native HTTP request failed (details redacted)"
         super().__init__(str(message))
@@ -1482,7 +1588,8 @@ class NativeRedirectError(RuntimeError):
         }.get(category, f"redirect {category}: {location}")
         try:
             from . import http_log
-            text = http_log.mask_secrets(text, max_length=512)
+            text = http_log.mask_secrets(
+                http_log.mask_trace_text(text), max_length=512)
         except Exception:  # noqa: BLE001
             text = "Instagram redirect rejected (details redacted)"
         super().__init__(str(text))
@@ -1513,6 +1620,27 @@ def _html_error(response):
         title = re.sub(r"\s+", " ", match.group(1)).strip()
     detail = f"<title>: {title}" if title else f"final_url: {response.url}"
     return f"получен HTML-ответ ({detail})"
+
+
+def _trace_session_locale_timezone(*, locale: str, locale_source: str,
+                                   locale_source_detail: str,
+                                   proxy_country: str, accept_language: str,
+                                   timezone_name: str, timezone_offset: str,
+                                   timezone_source: str) -> None:
+    """Trace the resolved worker fingerprint provenance without profile data."""
+    try:
+        from . import http_log
+        http_log.trace_event(
+            "session.locale_timezone", locale=locale,
+            locale_source=locale_source,
+            locale_source_detail=locale_source_detail,
+            proxy_country=proxy_country,
+            accept_language=accept_language,
+            timezone_name=timezone_name,
+            timezone_offset=timezone_offset,
+            timezone_source=timezone_source)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class NativeIosClient:
@@ -1899,14 +2027,16 @@ class NativeIosClient:
             from . import ios_session as _ios
             _dump_data0 = _ios.dump_from_account(self.account)
             _dump_state0 = _ios.state_headers_from_dump(self.account)
+            _dump_session0 = _ios.session_from_dump(_dump_data0)
             _dump_app0 = _ios.app_from_dump(_dump_data0)
             _dump_ua0 = _ios.ua_from_dump(_dump_data0)
             _dump_device0 = _ios.device_from_dump(_dump_data0)
             _device_profile0 = dict(s.get("device_settings") or {})
             _device_profile0.update({k: v for k, v in _dump_device0.items() if v})
         except Exception:  # noqa: BLE001
-            (_dump_data0, _dump_state0, _dump_app0, _dump_ua0,
-             _dump_device0, _device_profile0) = {}, {}, {}, {}, {}, {}
+            (_dump_data0, _dump_state0, _dump_session0, _dump_app0,
+             _dump_ua0, _dump_device0, _device_profile0) = (
+                {}, {}, {}, {}, {}, {}, {})
         dump_ua = str(_dump_ua0.get("ua") or _dump_ua0.get("user_agent") or "").strip()
         state_ua = str(s.get("user_agent") or s.get("ua") or "").strip()
         state_locale_source = str(s.get("locale_source") or "").strip().lower()
@@ -2056,6 +2186,39 @@ class NativeIosClient:
         locale, locale_src = resolve_locale(
             country=country, dump=_dump_data0,
             explicit=profile_locale)
+        _file_device_profile = s.get("device_settings")
+        if not isinstance(_file_device_profile, dict):
+            _file_device_profile = {}
+        locale_origin = ""
+        for _block_name in ("ua_profile", "session", "app", "device", "ua",
+                            "profile", "_root"):
+            _block = _dump_data0.get(_block_name)
+            if not isinstance(_block, dict):
+                continue
+            for _key in ("locale", "language", "device_locale", "app_locale"):
+                if norm_locale(_block.get(_key) or ""):
+                    locale_origin = f"account_profile.{_block_name}.{_key}"
+                    break
+            if locale_origin:
+                break
+        if not locale_origin:
+            if _dump_device0.get("locale"):
+                locale_origin = "account_profile.device.locale"
+            elif _file_device_profile.get("locale"):
+                locale_origin = "session_file.device_settings.locale"
+            elif _dump_ua0.get("locale"):
+                locale_origin = "account_profile.ua_profile.locale"
+            elif dump_ua and ua_locale:
+                locale_origin = "account_profile.ua_profile.user_agent"
+            elif explicit_state_ua and ua_locale:
+                locale_origin = "session_file.user_agent"
+            elif locale_src == "proxy" and country:
+                locale_origin = "proxy_geo.country"
+            elif (cached_locale
+                  and s.get("locale_source") not in ("proxy", "default")):
+                locale_origin = "session_file.locale"
+            else:
+                locale_origin = "default"
         # Локаль в User-Agent обязана совпадать с заголовками.
         ua = apply_to_user_agent(ua, locale)
         loc_headers = locale_headers(
@@ -2093,6 +2256,75 @@ class NativeIosClient:
         self.state["locale_source"] = locale_src
         self.state["timezone_offset"] = loc_headers["X-IG-Timezone-Offset"]
         self._locale_source = locale_src
+
+        def _account_profile_field_origin(field: str) -> str:
+            """Find an explicit field's source before session normalization."""
+            blocks = (
+                "session", "headers", "meta", "auth", "state",
+                "session_state", "auth_state", "ua_profile", "ua",
+                "profile", "device", "ios_device", "device_settings",
+                "device_info", "phone", "app", "cookies", "_root",
+                "misc", "extra")
+            aliases = getattr(_ios, "SESSION_ALIASES", {})
+
+            def has_value(value) -> bool:
+                return (value is not None
+                        and not isinstance(value, (dict, list, tuple, set))
+                        and bool(str(value).strip()))
+
+            for block_name in blocks:
+                block = _dump_data0.get(block_name)
+                if not isinstance(block, dict):
+                    continue
+                for raw_key, value in block.items():
+                    raw_name = str(raw_key).strip().lower()
+                    if (aliases.get(raw_name, raw_name) == field
+                            and has_value(value)):
+                        return f"account_profile.{block_name}.{field}"
+            token_data = _ios.decode_token(str(_dump_data0.get("token") or ""))
+            if isinstance(token_data, dict):
+                for raw_key, value in token_data.items():
+                    raw_name = str(raw_key).strip().lower()
+                    if (aliases.get(raw_name, raw_name) == field
+                            and has_value(value)):
+                        return f"account_profile.session.token.{field}"
+            return ""
+
+        account_timezone_offset_origin = (
+            _account_profile_field_origin("timezone_offset"))
+        account_timezone_name_origin = _account_profile_field_origin("tz_name")
+        account_country_origin = _account_profile_field_origin("country")
+        account_locale_origin = _account_profile_field_origin("locale")
+        if account_timezone_offset_origin:
+            timezone_origin = account_timezone_offset_origin
+        elif account_timezone_name_origin:
+            timezone_origin = account_timezone_name_origin
+        elif account_country_origin and _dump_session0.get("timezone_offset"):
+            timezone_origin = account_country_origin
+        elif account_locale_origin and _dump_session0.get("timezone_offset"):
+            timezone_origin = f"locale_country.{account_locale_origin}"
+        elif _file_device_profile.get("timezone_offset"):
+            timezone_origin = "session_file.device_settings.timezone_offset"
+        elif (s.get("timezone_offset") is not None
+              and str(s.get("timezone_offset")).strip()
+              and locale_src not in ("proxy", "default")):
+            timezone_origin = "session_file.timezone_offset"
+        elif _file_device_profile.get("tz_name"):
+            timezone_origin = "session_file.device_settings.tz_name"
+        elif locale_src == "proxy" and country:
+            timezone_origin = "proxy_geo.country"
+        elif "_" in locale:
+            timezone_origin = f"locale_country.{locale_origin}"
+        else:
+            timezone_origin = "neutral_UTC"
+        _trace_session_locale_timezone(
+            locale=locale, locale_source=locale_src,
+            locale_source_detail=locale_origin,
+            proxy_country=country or "",
+            accept_language=loc_headers.get("Accept-Language", ""),
+            timezone_name=str(_device_profile0.get("tz_name") or ""),
+            timezone_offset=loc_headers.get("X-IG-Timezone-Offset", "0"),
+            timezone_source=timezone_origin)
         auth = s.get("authorization") or s.get("authorization_data") or {}
         if isinstance(auth, dict):
             token = auth.get("authorization") or auth.get("Authorization") or ""
@@ -3232,8 +3464,14 @@ class NativeIosClient:
         raw_response_body = str(getattr(response, "text", "") or "")
         try:
             from . import http_log
-            safe_response_body = http_log.mask_secrets(
-                raw_response_body, max_length=8192)
+            if http_log.is_current_user_edit_url(url):
+                safe_response_body = json.dumps(
+                    http_log.current_user_edit_summary(raw_response_body),
+                    ensure_ascii=False, separators=(",", ":"))
+            else:
+                safe_response_body = http_log.mask_secrets(
+                    http_log.mask_trace_text(raw_response_body),
+                    max_length=8192)
         except Exception:  # noqa: BLE001
             safe_response_body = "<response redacted>"
         if is_native_configure_post:
@@ -3327,8 +3565,19 @@ class NativeIosClient:
         if isinstance(payload, dict):
             from .engines.base import _has_challenge_response
             if _has_challenge_response(payload):
+                try:
+                    from . import http_log as _http_log
+                    if _http_log.is_current_user_edit_url(url):
+                        safe_payload = json.dumps(
+                            _http_log.current_user_edit_summary(response.text),
+                            ensure_ascii=False, separators=(",", ":"))
+                    else:
+                        safe_payload = _http_log.mask_trace_text(payload)
+                except Exception:  # noqa: BLE001
+                    safe_payload = "<challenge payload redacted>"
                 error = NativeHttpError(
-                    response, f"Instagram challenge response: {str(payload)[:300]}")
+                    response,
+                    f"Instagram challenge response: {safe_payload[:300]}")
                 try:
                     error._kraken_last_json = payload
                 except Exception:  # noqa: BLE001
@@ -4739,9 +4988,24 @@ class NativeIosClient:
         """Compatibility alias for the native edit_profile biography update."""
         return self.account_edit(biography=str(biography or ""))
 
-    def upload_avatar(self, image_bytes, upload_id, *, width=0, height=0):
+    def upload_avatar(self, image_bytes, upload_id, *, width=0, height=0,
+                      retry_context=None, xsharing_user_ids=None):
         """Upload one profile photo with the native iOS media_type=1 flow."""
         upload_id = str(upload_id or int(time.time() * 1000))
+        if retry_context is None:
+            retry_context_value = self._retry_context_params()
+        elif isinstance(retry_context, str):
+            retry_context_value = retry_context
+        else:
+            retry_context_value = json.dumps(
+                retry_context, separators=(",", ":"))
+        if xsharing_user_ids is None:
+            xsharing_user_ids_value = "[]"
+        elif isinstance(xsharing_user_ids, str):
+            xsharing_user_ids_value = xsharing_user_ids
+        else:
+            xsharing_user_ids_value = json.dumps(
+                xsharing_user_ids, separators=(",", ":"))
         # Refresh account-bound routing headers immediately before the first
         # upload POST. This GET captures x-ig-set-www-claim and ig-set-u-rur;
         # when no fresh claim is returned, confirmed IGT:2 may use the native
@@ -4754,6 +5018,8 @@ class NativeIosClient:
             "upload_media_height": str(int(height or 0)),
             "upload_media_width": str(int(width or 0)),
             "image_compression": self._image_compression_params(),
+            "retry_context": retry_context_value,
+            "xsharing_user_ids": xsharing_user_ids_value,
         }
         url = f"/rupload_igphoto/{entity_name}"
         headers = self._rupload_headers({
@@ -4771,7 +5037,8 @@ class NativeIosClient:
             url, image_bytes, headers, segmented=False,
             require_http_200=True)
 
-    def change_profile_picture(self, image_bytes, upload_id):
+    def change_profile_picture(self, image_bytes, upload_id, *,
+                               retry_context=None, xsharing_user_ids=None):
         """Upload the avatar, then bind the same upload_id to the profile."""
         upload_id = str(upload_id or int(time.time() * 1000))
         try:
@@ -4782,7 +5049,9 @@ class NativeIosClient:
         except Exception:  # noqa: BLE001
             width = height = 0
         upload_result = self.upload_avatar(
-            image_bytes, upload_id, width=width, height=height)
+            image_bytes, upload_id, width=width, height=height,
+            retry_context=retry_context,
+            xsharing_user_ids=xsharing_user_ids)
         if (isinstance(upload_result, dict)
                 and str(upload_result.get("status") or "").lower() == "fail"):
             raise RuntimeError(f"rupload_igphoto rejected avatar: {upload_result}")

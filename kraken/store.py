@@ -595,6 +595,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # заголовки, тело ответа при ошибке. Только по тумблеру, по умолчанию
     # выключено — иначе лента событий тонет в шум.
     "log_http_detail": "0",
+    # Полная worker/HTTP trace: отдельный JSONL-файл на задачу и строки
+    # без UI-лимитов. Отдельно от подробного HTTP-лога, выключено по умолчанию.
+    "log_trace": "0",
     "totp_max_attempts": "2",
     "totp_clock_check": "1",
     "browser_login_headless": "0",
@@ -1541,6 +1544,33 @@ class Store:
                     if hasattr(local, name):
                         delattr(local, name)
 
+    def trace_step(self, account_id: int | None, message: str, *,
+                   stage: str = "", job_id: int | None = None,
+                   level: str = "info", task_id: int | None = None) -> None:
+        """Persist one full worker step to the opt-in per-task trace sinks."""
+        try:
+            from . import http_log
+            if not http_log.is_trace_enabled():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        if task_id is not None:
+            try:
+                tid = int(task_id or 0)
+            except (TypeError, ValueError):
+                tid = 0
+        else:
+            local = self._task_context()
+            tid = (int(getattr(local, "task_id", 0) or 0)
+                   if getattr(local, "active", False) else 0)
+        if not tid or not self._task_exists(tid):
+            return
+        http_log.trace_event(
+            "worker.step", task_id=tid, level=level,
+            stage=str(stage or ""), job_id=int(job_id or 0) or None,
+            account_id=int(account_id or 0) or None,
+            message=str(message or ""))
+
     def step(self, account_id: int | None, message: str, *,
              stage: str = "", job_id: int | None = None,
              level: str = "info", task_id: int | None = None) -> None:
@@ -1571,6 +1601,8 @@ class Store:
         if tid and not self._task_exists(tid):
             log.warning("шаг не в лог задания: задания #%s больше нет", tid)
             tid = 0
+        self.trace_step(account_id, message, stage=stage, job_id=job_id,
+                        level=level, task_id=tid)
         if tid:
             login = ""
             if account_id:
@@ -2128,7 +2160,16 @@ class Store:
             " VALUES (?, ?, 'running', ?, ?, ?, ?)",
             (config_id, config_name, schedule_mode, scheduled_at, total,
              time.time()))
-        return int(cur.lastrowid)
+        task_id = int(cur.lastrowid)
+        try:
+            from . import http_log
+            http_log.trace_event(
+                "task.created", task_id=task_id, config_id=int(config_id or 0),
+                schedule_mode=str(schedule_mode or "now"),
+                scheduled=bool(scheduled_at), total=int(total or 0))
+        except Exception:  # noqa: BLE001
+            pass
+        return task_id
 
     def task(self, tid: int) -> dict | None:
         r = self.conn.execute("SELECT * FROM tasks WHERE id = ?",
@@ -2278,7 +2319,8 @@ class Store:
     # ================= логи задания =================
 
     def task_log(self, tid: int, level: str, message: str,
-                 account_login: str = "", is_detail: int = 0) -> None:
+                 account_login: str = "", is_detail: int = 0,
+                 is_trace: bool = False) -> None:
         """Строка лога строго для конкретного запуска (task_id)."""
         # task_logs.task_id — FK на tasks(id). Если задание уже удалили,
         # строка не пишется вовсе: падать на FOREIGN KEY нельзя, лог —
@@ -2286,14 +2328,15 @@ class Store:
         if not self._task_exists(tid):
             return
         message = str(message or "")
-        stored_message = (message if _is_rupload_http_diagnostic(message)
+        stored_message = (message if is_trace or
+                          _is_rupload_http_diagnostic(message)
                           else message[:2000])
         self._exec(
             "INSERT INTO task_logs (task_id, level, account_login, message,"
             " is_detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (tid, level if level in ("info", "success", "warn", "error")
              else "info", account_login, stored_message,
-             int(bool(is_detail)), time.time()))
+             int(bool(is_detail or is_trace)), time.time()))
 
     def task_logs(self, tid: int, after_id: int = 0,
                   limit: int = 2000) -> list[dict]:

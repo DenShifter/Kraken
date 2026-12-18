@@ -1869,7 +1869,8 @@ user:pass@9.9.9.9:3128
     <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-autostart"><span>Запускать залив сразу при старте программы <b style="color:#ffb454">(не рекомендуется)</b></span></label>
     <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-auto_stats"><span>Собирать статистику по таймеру <span class="muted">(может совпасть с заливом и войти в аккаунт второй раз)</span></span></label>
     <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-log_http"><span>Писать в консоль каждый HTTP-запрос <span class="muted">(для отладки, сильно шумит)</span></span></label>
-    <label class="check"><input type="checkbox" id="set-log_http_detail"><span>Подробные логи (HTTP/TLS) <span class="muted">(метод, адрес, прокси, статус, заголовки без секретов, тело ответа при ошибке)</span></span></label>
+    <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-log_http_detail"><span>Подробные логи (HTTP/TLS) <span class="muted">(метод, адрес, прокси, статус, заголовки без секретов, тело ответа при ошибке)</span></span></label>
+    <label class="check"><input type="checkbox" id="set-log_trace"><span>Полная трассировка запросов (trace) <span class="muted">(каждый worker-шаг и HTTP-запрос/ответ; отдельный полный файл на задание)</span></span></label>
   </div>
 
   <div class="card">
@@ -7441,7 +7442,7 @@ function fillSettings(){
   ['delete_after_upload','uniqueizer_enabled','api_verify_upload','api_warmup_session',
    'share_to_feed','rotate_proxy_on_start','normalize','caption_spintax',
    'totp_clock_check','verbose_steps',
-   'autostart','auto_stats','log_http','log_http_detail',
+   'autostart','auto_stats','log_http','log_http_detail','log_trace',
    'proxy9_auto_replace',
    'update_auto_check'].forEach(k=>{
       const el=$('set-'+k); if(el)el.checked=(s[k]??'1')==='1';});
@@ -8162,7 +8163,7 @@ async function saveSettings(){
   ['delete_after_upload','uniqueizer_enabled','api_verify_upload','api_warmup_session',
    'share_to_feed','rotate_proxy_on_start','normalize','caption_spintax',
    'totp_clock_check','verbose_steps',
-   'autostart','auto_stats','log_http','log_http_detail',
+   'autostart','auto_stats','log_http','log_http_detail','log_trace',
    'proxy9_auto_replace',
    'update_auto_check'
   ].forEach(k=>{const el=$('set-'+k);if(el)v[k]=el.checked?'1':'0';});

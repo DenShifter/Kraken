@@ -1841,6 +1841,9 @@ class Runner:
                 if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, level=level,
                                     job_id=jid)
+                else:
+                    self.store.trace_step(aid, msg, stage=stage, level=level,
+                                          job_id=jid)
                 self.store.update_account(aid,
                                           status_detail=f"{stage}: {msg}"[:300])
 
@@ -1958,6 +1961,9 @@ class Runner:
             def report(msg, stage="", level="info"):
                 if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, level=level)
+                else:
+                    self.store.trace_step(aid, msg, stage=stage, level=level,
+                                          job_id=(jobs[0].get("id") if jobs else None))
                 self.store.update_account(aid, status_detail=f"{stage}: {msg}"[:300])
 
             engine.on_step = report
@@ -2282,6 +2288,9 @@ class Runner:
             def report(msg, stage="", level="info"):
                 if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, job_id=jid, level=level)
+                else:
+                    self.store.trace_step(aid, msg, stage=stage, level=level,
+                                          job_id=jid)
                 self.store.update_account(aid, status_detail=f"{stage}: {msg}"[:300])
 
             engine.on_step = report

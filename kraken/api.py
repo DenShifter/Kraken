@@ -86,8 +86,44 @@ def _http_log_sink(level: str, message: str) -> None:
         log.debug("HTTP-лог не добавлен к заданию: %s", exc)
 
 
+_TRACE_FILE_LOCK = threading.RLock()
+
+
+def _trace_log_sink(level: str, message: str,
+                    task_id: int | None = None) -> None:
+    """Write a full trace line to its task row and append-only JSONL file."""
+    try:
+        tid = int(task_id or store.current_task_id() or 0)
+    except (TypeError, ValueError):
+        tid = 0
+    if not tid:
+        return
+    try:
+        if not store.task(tid):
+            return
+    except Exception as exc:  # noqa: BLE001
+        log.debug("trace task lookup failed: %s", type(exc).__name__)
+        return
+
+    try:
+        store.task_log(tid, level, message, is_detail=1, is_trace=True)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("trace row not saved to task_logs: %s", type(exc).__name__)
+    try:
+        trace_path = DATA_DIR / "logs" / f"trace_job_{tid}.log"
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        with _TRACE_FILE_LOCK:
+            with trace_path.open("a", encoding="utf-8", newline="\n") as stream:
+                stream.write(str(message) + "\n")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("trace file for task #%s was not saved (%s)",
+                    tid, type(exc).__name__)
+
+
 http_log.set_sink(_http_log_sink)
+http_log.set_trace_sink(_trace_log_sink)
 http_log.set_enabled(store.sbool("log_http_detail"))
+http_log.set_trace_enabled(store.sbool("log_trace"))
 
 
 def _notifier() -> TelegramNotifier:
@@ -1193,6 +1229,8 @@ def save_settings(body: SettingsIn):
     # программу, чтобы увидеть первую же строку.
     if "log_http_detail" in (body.values or {}):
         http_log.set_enabled(store.sbool("log_http_detail"))
+    if "log_trace" in (body.values or {}):
+        http_log.set_trace_enabled(store.sbool("log_trace"))
     global notifier, poller
     if any(k.startswith("telegram") for k in body.values):
         poller.stop()

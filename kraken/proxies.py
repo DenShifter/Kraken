@@ -6,11 +6,26 @@ import random
 import re
 import threading
 import time
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 import requests
 
 log = logging.getLogger("igauto.proxies")
+
+
+def _trace_http_call(method: str, url: str, request_callable, *,
+                     headers=None, params=None, data=None, json_body=None,
+                     proxies=None, redact_values=()):
+    """Trace proxy/provider HTTP only when this thread belongs to a task."""
+    try:
+        from . import http_log
+    except ImportError:  # pragma: no cover - normal package always has it
+        return request_callable()
+    return http_log.trace_requests_call(
+        method, url, request_callable, headers=headers, params=params,
+        data=data, json_body=json_body, proxy=proxies,
+        redact_values=redact_values)
+
 
 IP_SERVICES = [
     "https://api.ipify.org?format=json",
@@ -137,7 +152,11 @@ def check(dsn: str, timeout: int = 20) -> dict:
     last_err = ""
     for url in IP_SERVICES:
         try:
-            r = requests.get(url, proxies=to_requests_proxy(dsn), timeout=timeout)
+            proxy_map = to_requests_proxy(dsn)
+            r = _trace_http_call(
+                "GET", url,
+                lambda: requests.get(url, proxies=proxy_map, timeout=timeout),
+                proxies=proxy_map)
             r.raise_for_status()
             text = r.text.strip()
             ip = r.json().get("ip", "") if "json" in r.headers.get(
@@ -187,11 +206,22 @@ def rotate(dsn: str, rotate_url: str, wait_sec: int = 8,
     new_ip = old_ip
     last_err = ""
     attempts = 0
+    try:
+        # Provider rotation links commonly carry credentials as arbitrary
+        # query values (not always under a recognizable ``token`` key).
+        rotate_query_secrets = tuple(
+            value for _key, value in parse_qsl(
+                urlsplit(rotate_url).query, keep_blank_values=True) if value)
+    except Exception:  # noqa: BLE001
+        rotate_query_secrets = ()
 
     for attempts in range(1, tries + 1):
         try:
             proxies = to_requests_proxy(dsn) if dsn else None
-            r = requests.get(rotate_url, proxies=proxies, timeout=30)
+            r = _trace_http_call(
+                "GET", rotate_url,
+                lambda: requests.get(rotate_url, proxies=proxies, timeout=30),
+                proxies=proxies, redact_values=rotate_query_secrets)
             log.info("rotate #%s: %s %s", attempts,
                      r.status_code, r.text[:120])
         except Exception as exc:  # noqa: BLE001
@@ -451,7 +481,10 @@ def _p9_get(path: str, api_key: str, params: dict | None = None,
     q = dict(params or {})
     q["api-key"] = api_key
     try:
-        r = requests.get(f"{PROXY9_API}{path}", params=q, timeout=timeout)
+        url = f"{PROXY9_API}{path}"
+        r = _trace_http_call(
+            "GET", url,
+            lambda: requests.get(url, params=q, timeout=timeout), params=q)
     except Exception as exc:  # noqa: BLE001
         raise Proxy9Error(f"9proxy не отвечает: {str(exc)[:160]}") from exc
     if r.status_code == 403:
@@ -515,8 +548,12 @@ def proxy9_generate(api_key: str, quantity: int, country: str = "",
     if not api_key:
         raise Proxy9Error("не указан API-ключ 9proxy")
     try:
-        r = requests.post(f"{PROXY9_API}/client/v1/proxy-connection/create",
-                          params={"api-key": api_key}, json=body, timeout=60)
+        url = f"{PROXY9_API}/client/v1/proxy-connection/create"
+        params = {"api-key": api_key}
+        r = _trace_http_call(
+            "POST", url,
+            lambda: requests.post(url, params=params, json=body, timeout=60),
+            params=params, json_body=body)
     except Exception as exc:  # noqa: BLE001
         raise Proxy9Error(f"9proxy не отвечает: {str(exc)[:160]}") from exc
     if r.status_code == 402:
@@ -592,9 +629,13 @@ def proxy9_filter_port(api_key: str, port: int) -> bool:
     if not api_key or not port:
         return False
     try:
-        requests.post(f"{PROXY9_API}/client/v1/proxy-connection/filter",
-                      params={"api-key": api_key}, json={"port": int(port)},
-                      timeout=30)
+        url = f"{PROXY9_API}/client/v1/proxy-connection/filter"
+        params = {"api-key": api_key}
+        body = {"port": int(port)}
+        _trace_http_call(
+            "POST", url,
+            lambda: requests.post(url, params=params, json=body, timeout=30),
+            params=params, json_body=body)
         return True
     except Exception as exc:  # noqa: BLE001
         log.warning("9proxy: не смог отфильтровать порт %s: %s", port, exc)

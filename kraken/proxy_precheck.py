@@ -176,9 +176,13 @@ def check_proxy(raw_proxy: str, timeout_seconds: float = 10) -> dict:
         if remaining <= 0:
             break
         try:
-            response = requests.get(
-                endpoint, proxies=proxy_map, timeout=max(0.1, remaining),
-                headers=headers)
+            from . import http_log
+            response = http_log.trace_requests_call(
+                "GET", endpoint,
+                lambda: requests.get(
+                    endpoint, proxies=proxy_map,
+                    timeout=max(0.1, remaining), headers=headers),
+                headers=headers, proxy=proxy_map)
             response.raise_for_status()
             fields = _geo_fields(response.json())
             return {
