@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import re
 import socket
@@ -44,6 +45,10 @@ log = logging.getLogger("kraken.http")
 # набора заголовков в tls.py.
 _ALLOWED_HEADERS = (
     "x-ig-app-id",
+    "x-ig-app-locale",
+    "x-ig-device-locale",
+    "x-ig-mapped-locale",
+    "x-ig-timezone-offset",
     "x-bloks-version-id",
     "x-bloks-is-layout-rtl",
     "x-bloks-is-panorama-enabled",
@@ -73,6 +78,10 @@ _ALLOWED_HEADERS = (
     "offset",
     "segment-type",
     "x-fb-video-waterfall-id",
+    "x_fb_video_waterfall_id",
+    "x-fb-photo-waterfall-id",
+    "x_fb_photo_waterfall_id",
+    "segment-start-offset",
     "x-instagram-rupload-params",
     "x-zero-state",
     "x-tigon-is-retry",
@@ -84,6 +93,108 @@ _SECRET_VALUE = re.compile(
 
 _MAX_BODY = 500
 _MAX_HEADER = 160
+
+_SECRET_JSON_KEY = re.compile(
+    r"(?:authorization|proxy[-_]?authorization|cookie|set[-_]?cookie|"
+    r"session[-_]?id|sessionid|csrf(?:token|[-_]?token)?|"
+    r"access[-_]?token|refresh[-_]?token|token|password|passwd|secret|"
+    r"signature|api[-_]?key|hmac|signed[-_]?body|www[-_]?claim|"
+    r"x[-_]?ig[-_]?www[-_]?claim)",
+    re.IGNORECASE)
+_SECRET_FIELD_TEXT = re.compile(
+    r"(?i)(?P<prefix>\b(?:authorization|proxy[-_]?authorization|"
+    r"session[-_]?id|sessionid|csrftoken|csrf[-_]?token|access[-_]?token|"
+    r"refresh[-_]?token|token|password|passwd|secret|signature|api[-_]?key|"
+    r"hmac|signed[-_]?body|www[-_]?claim|x[-_]?ig[-_]?www[-_]?claim)"
+    r"\b[\"']?\s*[:=]\s*[\"']?)"
+    r"(?P<value>[^\s,;\"'}]+)")
+_COOKIE_FIELD_TEXT = re.compile(
+    r"(?i)(?P<prefix>\b(?:cookie|set-cookie)\b[\"']?\s*[:=]\s*[\"']?)"
+    r"[^\"\r\n]+")
+_URL_CREDENTIALS_TEXT = re.compile(
+    r"(?i)(?P<prefix>\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+_BEARER_TEXT = re.compile(r"(?i)\bBearer\s+[^\s,;\"'}]+")
+_IGT_TEXT = re.compile(r"(?i)\bIGT:2:[A-Za-z0-9._~+/=%-]+")
+_HMAC_TEXT = re.compile(r"(?i)\bhmac\.[A-Za-z0-9._~+/=%-]+")
+
+
+def _redact_text(text: str) -> tuple[str, bool]:
+    """Redact credential-shaped values while preserving ordinary raw text."""
+    changed = False
+    for pattern, replacement in (
+            (_URL_CREDENTIALS_TEXT,
+             lambda match: match.group("prefix") + "[REDACTED]@"),
+            (_BEARER_TEXT, "Bearer [REDACTED]"),
+            (_IGT_TEXT, "IGT:2:[REDACTED]"),
+            (_HMAC_TEXT, "hmac.[REDACTED]"),
+            (_COOKIE_FIELD_TEXT, lambda match: match.group("prefix") + "[REDACTED]"),
+            (_SECRET_FIELD_TEXT, lambda match: match.group("prefix") + "[REDACTED]")):
+        updated, count = pattern.subn(replacement, text)
+        if count:
+            changed = True
+            text = updated
+    return text, changed
+
+
+def _redact_object(value):
+    """Recursively mask secret-valued JSON fields without dropping context."""
+    changed = False
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if _SECRET_JSON_KEY.search(str(key)):
+                result[key] = "[REDACTED]"
+                changed = True
+            else:
+                result[key], item_changed = _redact_object(item)
+                changed = changed or item_changed
+        return result, changed
+    if isinstance(value, list):
+        result = []
+        for item in value:
+            safe, item_changed = _redact_object(item)
+            result.append(safe)
+            changed = changed or item_changed
+        return result, changed
+    if isinstance(value, str):
+        safe, changed = _redact_text(value)
+        return safe, changed
+    return value, False
+
+
+def mask_secrets(value, *, max_length: int | None = None) -> str:
+    """Return a log-safe body/text representation with credential values masked.
+
+    JSON bodies retain all non-secret fields. Plain text keeps its original
+    formatting unless a sensitive value is found; bearer, IGT:2, HMAC, cookie,
+    claim, and token-shaped values are never emitted verbatim.
+    """
+    if isinstance(value, (dict, list)):
+        parsed = value
+        text = ""
+    else:
+        text = str(value or "")
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            parsed = None
+    if parsed is not None:
+        safe, changed = _redact_object(parsed)
+        if changed:
+            text = json.dumps(safe, ensure_ascii=False, separators=(",", ":"),
+                              default=str)
+        elif not text:
+            text = json.dumps(safe, ensure_ascii=False, separators=(",", ":"),
+                              default=str)
+        else:
+            text, _ = _redact_text(text)
+    else:
+        text, _ = _redact_text(text)
+    if max_length is not None and len(text) > max(0, int(max_length)):
+        limit = max(0, int(max_length))
+        text = text[:limit] + f"…<{len(text)} символов>"
+    return text
+
 
 # Необязательный кэш DNS входного gateway. Это не Exit IP; HTTP-логи не
 # вызывают этот резолвер и показывают gateway только как endpoint.
@@ -162,9 +273,14 @@ def _headers_line(headers) -> str:
         if low not in _ALLOWED_HEADERS:
             continue
         text = str(value)
-        if _SECRET_VALUE.search(text):
+        safe_text = mask_secrets(text)
+        if _SECRET_VALUE.search(text) and safe_text == text:
             continue
-        if len(text) > _MAX_HEADER:
+        text = safe_text
+        # This request-owned JSON header is the upload schema itself. It is
+        # bounded by our native payload builder and must remain intact in the
+        # detailed rupload diagnostic; truncate other free-form header values.
+        if low != "x-instagram-rupload-params" and len(text) > _MAX_HEADER:
             text = text[:_MAX_HEADER] + "…"
         out.append(f"{name}={text}")
     return " ".join(out)
@@ -173,7 +289,7 @@ def _headers_line(headers) -> str:
 def _body_line(body) -> str:
     if body is None:
         return ""
-    text = str(body)
+    text = mask_secrets(body)
     if not text.strip():
         return ""
     text = " ".join(text.split())
@@ -265,10 +381,16 @@ def auth_scheme(value: str) -> str:
         return ""
     head = text.split(" ", 1)[0]
     # `IGT:2:...` без слова Bearer: схема — это `IGT:2`, а не весь токен.
-    if " " not in text and head.count(":") >= 2:
-        parts = head.split(":", 2)
-        return f"{parts[0]}:{parts[1]}"
-    return head or text.split(":", 1)[0]
+    if " " not in text:
+        if head.count(":") >= 2:
+            parts = head.split(":", 2)
+            return f"{parts[0]}:{parts[1]}"
+        if ":" in head:
+            return head.split(":", 1)[0]
+        # Never echo a scheme-less opaque credential (for example a JWT).
+        return head if head.lower() in {"basic", "bearer", "digest", "token"} \
+            else "token"
+    return head
 
 
 def request_line(method: str, url: str, headers=None,
@@ -370,14 +492,15 @@ def record(method: str, url: str, proxy: str = "", status: int = 0,
         line += f" · прокси {_proxy_label(proxy, exit_ip)}"
     if status:
         line += f" · HTTP {status}"
-    # v2.1.8: признак авторизации — прямо в строке события. Раньше флаг
-    # был только в диагностике 4xx/5xx (`_diag_line`), а в ленте
-    # «ПОДРОБНЫЕ ЛОГИ · POST … HTTP 403» его не было: не было видно,
-    # ушёл ли токен. `auth_prefix` — первые 12 символов (`Bearer IGT:2`),
-    # сам токен не печатается.
+    # v2.1.8: признак и безопасная схема авторизации прямо в строке.
+    # Сохраняем привычное `Bearer IGT:2`, но никогда не выводим первые
+    # символы произвольного токена.
     auth = _header_value(headers, "Authorization")
     if auth:
-        prefix = auth.strip()[:12]
+        normalized_auth = auth.strip()
+        prefix = ("Bearer IGT:2"
+                  if normalized_auth.lower().startswith("bearer igt:2:")
+                  else auth_scheme(normalized_auth))
         line += f" · has_auth=True auth_prefix={prefix}"
     else:
         line += " · has_auth=False"
@@ -409,16 +532,20 @@ def record(method: str, url: str, proxy: str = "", status: int = 0,
             line += f" · ig-u-rur={rur}"
         if context.get("rupload_body_bytes") is not None:
             line += f" · rupload_body_bytes={int(context['rupload_body_bytes'])}"
-        params = " ".join(str(context.get("rupload_params") or "").split())
+        params = " ".join(mask_secrets(
+            context.get("rupload_params") or "").split())
         if params:
             line += f" · x-instagram-rupload-params={params}"
         if context.get("www_claim_masked"):
             line += f" · x-ig-www-claim={context['www_claim_masked']}"
+        if context.get("www_claim_kind"):
+            line += f" · www_claim_kind={context['www_claim_kind']}"
     head = _headers_line(headers)
     if head:
         line += " · " + head
     if error:
-        line += f" · ошибка: {str(error)[:200]}"
+        safe_error = mask_secrets(error, max_length=200)
+        line += f" · ошибка: {safe_error}"
     text = _body_line(body)
     if text:
         line += f" · тело: {text}"

@@ -6,13 +6,17 @@ import sys
 import unittest
 from pathlib import Path
 from threading import RLock
+from types import SimpleNamespace
 from urllib.parse import parse_qs
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from kraken import tls  # noqa: E402
+from kraken import http_log, ios_avatar, tls  # noqa: E402
+from kraken.engines.api_engine import ApiEngine  # noqa: E402
+from kraken.engines.base import EngineError, ErrorKind  # noqa: E402
+from kraken.warmup import IosWarmupEngine  # noqa: E402
 
 
 class FakeResponse:
@@ -64,6 +68,12 @@ class FakeHttpSession:
         response = self.responder(row["method"], url, kwargs)
         response.url = url
         return response
+
+    def get(self, url, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return self.request("POST", url, **kwargs)
 
     def _remember(self, *args, **kwargs):
         pass
@@ -139,6 +149,9 @@ class IosAvatarRegressionTests(unittest.TestCase):
             self.fail(f"unexpected request: {method} {url}")
 
         client = make_client(respond, locale="en_GB", claim="0")
+        # A browser/session cookie may exist in storage, but native IGT:2
+        # rupload sends the Bearer credential without a Cookie companion.
+        client.private.cookies.set("sessionid", "cookie-session-secret")
         # Simulate an OS/transport default leaking into the client. Avatar
         # requests must replace it with the account device locale.
         client.headers["Accept-Language"] = "uk-UA,uk;q=0.9"
@@ -162,8 +175,13 @@ class IosAvatarRegressionTests(unittest.TestCase):
                          str(len(b"binary-jpeg")))
         self.assertEqual(header(upload, "Offset"), "0")
         self.assertEqual(upload["kwargs"]["data"], b"binary-jpeg")
+        self.assertEqual(upload["cookies_at_request"], {})
+        self.assertFalse(any(str(key).lower() == "cookie"
+                             for key in upload["kwargs"]["headers"]))
         self.assertEqual(params["upload_id"], "AVATAR-UPLOAD-1")
         self.assertEqual(params["media_type"], "1")
+        self.assertNotIn("xsharing_user_ids", params)
+        self.assertNotIn("retry_context", params)
         self.assertEqual(header(upload, "X-IG-WWW-Claim"), fresh_claim)
         self.assertNotEqual(header(upload, "X-IG-WWW-Claim"), "0")
         self.assertEqual(header(upload, "ig-u-rur"), fresh_rur)
@@ -228,6 +246,339 @@ class IosAvatarRegressionTests(unittest.TestCase):
         self.assertEqual([call["method"] for call in client.private.calls],
                          ["GET", "POST"])
         self.assertIn("rupload_igphoto", client.private.calls[-1]["url"])
+
+    def test_zero_claim_is_logged_when_current_user_issues_no_claim(self):
+        client = make_client(
+            lambda method, _url, _kwargs: FakeResponse(
+                {"status": "ok", "user": {"pk": "123456"}})
+            if method == "GET" else FakeResponse({"status": "ok"}),
+            locale="en_US", claim="0")
+        traces = []
+        client._kraken_step = lambda message, stage, level: traces.append(
+            (message, stage, level))
+
+        client.get_current_user()
+
+        self.assertTrue(any(
+            "current_user HTTP 200" in message
+            and "fresh x-ig-set-www-claim=absent" in message
+            and "saved www_claim=0(len=1)" in message
+            for message, _stage, _level in traces), traces)
+        self.assertEqual(client.state["www_claim"], "0")
+
+    def test_claims_from_current_user_discover_and_seen_are_synced_and_persisted(self):
+        fresh = {
+            "current_user": "hmac.current-user-claim",
+            "discover": "hmac.discover-claim",
+            "seen": "hmac.seen-claim",
+        }
+
+        def respond(method, url, kwargs):
+            if method == "GET" and "current_user" in url:
+                return FakeResponse(
+                    {"status": "ok", "user": {"pk": "123456"}},
+                    headers={"X-IG-Set-Www-Claim": fresh["current_user"]})
+            if method == "POST" and "clips/discover" in url:
+                return FakeResponse(
+                    {"status": "ok", "items": [{
+                        "media": {"pk": "9001", "media_type": 2,
+                                 "code": "Caaa"}}]},
+                    headers={"x-ig-set-www-claim": fresh["discover"]})
+            if method == "POST" and "clips/write_seen_state" in url:
+                sent_claim = next((str(value) for key, value in
+                                   kwargs["headers"].items()
+                                   if str(key).lower() == "x-ig-www-claim"), "")
+                self.assertEqual(sent_claim, fresh["discover"])
+                return FakeResponse(
+                    {"status": "ok"},
+                    headers={"ig-set-www-claim": fresh["seen"]})
+            self.fail(f"unexpected request: {method} {url}")
+
+        client = make_client(respond, locale="en_US", claim="0")
+        traces = []
+        client._kraken_step = lambda message, stage, level: traces.append(
+            (message, stage, level))
+        client.get_current_user()
+        warm = IosWarmupEngine(
+            client,
+            {"warmup_posts_min": 1, "warmup_posts_max": 1,
+             "warmup_view_min": 1, "warmup_view_max": 1,
+             "warmup_like": 0},
+        )
+        warm._pause = Mock()
+
+        result = warm.run("startup")
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(client.state["www_claim"], fresh["seen"])
+        calls = client.private.calls
+        self.assertEqual([call["method"] for call in calls],
+                         ["GET", "POST", "POST"])
+        self.assertEqual(header(calls[1], "X-IG-WWW-Claim"),
+                         fresh["current_user"])
+        self.assertEqual(header(calls[2], "X-IG-WWW-Claim"),
+                         fresh["discover"])
+        persisted_claims = [call.args[0].get("X-IG-WWW-Claim")
+                            for call in client._on_state_update.call_args_list
+                            if call.args and isinstance(call.args[0], dict)]
+        for claim in fresh.values():
+            self.assertIn(claim, persisted_claims)
+        for endpoint in ("current_user", "clips/discover",
+                         "clips/write_seen_state"):
+            self.assertTrue(any(endpoint in message for message, _, _ in traces),
+                            (endpoint, traces))
+        self.assertTrue(any("saved www_claim=real_hmac" in message
+                            for message, _, _ in traces), traces)
+
+    def test_manual_avatar_photo_fallback_uses_avatar_schema(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="kraken-avatar-photo-fallback-") as td:
+            source = Path(td) / "profile.png"
+            source.write_bytes(b"fake avatar input")
+            session = FakeHttpSession(
+                lambda *_: FakeResponse({"status": "ok"}))
+            legacy = SimpleNamespace(
+                private=session,
+                photo_rupload=Mock(side_effect=RuntimeError("legacy unavailable")),
+                app_id=tls.NativeIosClient.APP_ID,
+            )
+
+            with patch("kraken.ios_avatar._image_bytes",
+                       return_value=(b"fallback-jpeg", "image/jpeg")):
+                upload_id = ios_avatar.upload_photo_via_client(
+                    legacy, source, token="Bearer IGT:2:fallback-token",
+                    dump=False)
+
+        self.assertTrue(upload_id)
+        self.assertEqual(len(session.calls), 1)
+        call = session.calls[0]
+        params = json.loads(header(call, "X-Instagram-Rupload-Params"))
+        self.assertEqual(params["upload_id"], upload_id)
+        self.assertEqual(params["media_type"], "1")
+        self.assertNotIn("xsharing_user_ids", params)
+        self.assertNotIn("retry_context", params)
+
+    def test_avatar_rupload_403_login_required_checks_current_user_after_failure(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="kraken-avatar-post-403-") as td:
+            source = Path(td) / "profile.png"
+            source.write_bytes(b"fake avatar input")
+            gets = 0
+            fresh_claim = "hmac.post-rupload-control"
+
+            def respond(method, url, _kwargs):
+                nonlocal gets
+                if method == "GET" and "current_user" in url:
+                    gets += 1
+                    headers = ({"X-IG-Set-Www-Claim": fresh_claim}
+                               if gets == 2 else {})
+                    return FakeResponse(
+                        {"status": "ok", "user": {"pk": "123456",
+                                                      "username": "avatar_user"}},
+                        headers=headers)
+                if method == "POST" and "rupload_igphoto" in url:
+                    return FakeResponse(
+                        {"message": "login_required", "status": "fail"},
+                        status=403,
+                        text='{"message":"login_required","status":"fail"}',
+                        headers={"CONTENT-TYPE": "application/json",
+                                 "X-FB-DEBUG": "avatar-403-debug",
+                                 "WWW-AUTHENTICATE": "Bearer realm=upload"})
+                self.fail(f"avatar change must stop after rupload 403: {method} {url}")
+
+            client = make_client(respond, locale="en_US", claim="0")
+            engine = ApiEngine.__new__(ApiEngine)
+            engine._logged_in = True
+            engine.cl = client
+            engine.account_name = "avatar_user"
+            engine.step = Mock()
+            engine.save = Mock()
+
+            with patch("kraken.ios_avatar._image_bytes",
+                       return_value=(b"binary-jpeg", "image/jpeg")):
+                with self.assertRaises(EngineError) as raised:
+                    engine.change_avatar(source)
+
+        self.assertEqual(raised.exception.kind, ErrorKind.PROXY)
+        self.assertTrue(raised.exception.retryable)
+        self.assertEqual([call["method"] for call in client.private.calls],
+                         ["GET", "POST", "GET"])
+        self.assertIn("rupload_igphoto", client.private.calls[1]["url"])
+        self.assertIn("current_user", client.private.calls[2]["url"])
+        self.assertEqual(header(client.private.calls[1], "X-IG-WWW-Claim"), "0")
+        self.assertEqual(client.state["www_claim"], fresh_claim)
+        messages = [str(call.args[0]) for call in engine.step.call_args_list]
+        self.assertTrue(any(
+            "current_user HTTP 200" in message
+            and "user.pk=123456" in message
+            and "fresh x-ig-set-www-claim=real_hmac" in message
+            and "saved www_claim=real_hmac" in message
+            for message in messages), messages)
+        self.assertTrue(any("180-минутная пауза" in message
+                            for message in messages), messages)
+        engine.save.assert_not_called()
+
+    def test_standalone_photo_rupload_403_runs_control_get_before_classification(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="kraken-photo-post-403-") as td:
+            source = Path(td) / "post.jpg"
+            source.write_bytes(b"jpeg-bytes")
+            get_count = 0
+            fresh_claim = "hmac.photo-control-claim"
+
+            def respond(method, url, _kwargs):
+                nonlocal get_count
+                if method == "GET" and "current_user" in url:
+                    get_count += 1
+                    headers = ({"X-IG-Set-Www-Claim": fresh_claim}
+                               if get_count == 2 else {})
+                    return FakeResponse(
+                        {"status": "ok", "user": {"pk": "123456"}},
+                        headers=headers)
+                if method == "POST" and "rupload_igphoto" in url:
+                    return FakeResponse(
+                        {"message": "login_required", "status": "fail"},
+                        status=403,
+                        text='{"message":"login_required","status":"fail"}')
+                self.fail(f"unexpected photo request: {method} {url}")
+
+            client = make_client(respond, locale="en_US", claim="0")
+            engine = ApiEngine.__new__(ApiEngine)
+            engine._logged_in = True
+            engine.cl = client
+            engine.account_name = "photo_user"
+            engine.step = Mock()
+            engine.save = Mock()
+
+            with self.assertRaises(EngineError) as raised:
+                engine.photo_upload(source, "caption")
+
+        self.assertEqual(raised.exception.kind, ErrorKind.PROXY)
+        self.assertEqual([call["method"] for call in client.private.calls],
+                         ["GET", "POST", "GET"])
+        self.assertIn("current_user", client.private.calls[0]["url"])
+        upload = client.private.calls[1]
+        self.assertIn("rupload_igphoto", upload["url"])
+        self.assertEqual(header(upload, "X-IG-WWW-Claim"), "0")
+        params = json.loads(header(upload, "X-Instagram-Rupload-Params"))
+        self.assertTrue(params["upload_id"])
+        diagnostic = [str(call.args[0]) for call in engine.step.call_args_list]
+        self.assertTrue(any(
+            "post-rupload_igphoto control GET current_user HTTP 200" in line
+            and "user.pk=123456" in line
+            and "fresh x-ig-set-www-claim=real_hmac" in line
+            and "saved www_claim=real_hmac" in line
+            for line in diagnostic), diagnostic)
+
+    def test_avatar_legacy_photo_rupload_fallback_propagates_403_to_control_check(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="kraken-avatar-fallback-403-") as td:
+            source = Path(td) / "profile.png"
+            source.write_bytes(b"fake avatar input")
+            gets = 0
+            fresh_claim = "hmac.avatar-fallback-control"
+
+            def respond(method, url, _kwargs):
+                nonlocal gets
+                if method == "GET" and "current_user" in url:
+                    gets += 1
+                    headers = ({"X-IG-Set-Www-Claim": fresh_claim}
+                               if gets == 2 else {})
+                    return FakeResponse(
+                        {"status": "ok", "user": {"pk": "123456"}},
+                        headers=headers)
+                if method == "POST" and "rupload_igphoto" in url:
+                    return FakeResponse(
+                        {"message": "login_required", "status": "fail"},
+                        status=403,
+                        text='{"message":"login_required","status":"fail"}')
+                self.fail(f"unexpected fallback request: {method} {url}")
+
+            native = make_client(respond, locale="en_US", claim="0")
+
+            class LegacyAvatarClient:
+                def __init__(self):
+                    self.private = native.private
+                    self.state = native.state
+                    self.headers = native.headers
+                    self.uuids = native.uuids
+                    self.user_id = native.user_id
+                    self.account = native.account
+                    self.request = native.request
+
+                def photo_rupload(self, _path):
+                    return native.upload_photo(
+                        "LEGACY-AVATAR-ENTITY", b"binary-jpeg",
+                        "LEGACY-AVATAR-UPLOAD")
+
+            legacy = LegacyAvatarClient()
+            engine = ApiEngine.__new__(ApiEngine)
+            engine._logged_in = True
+            engine.cl = legacy
+            engine.account_name = "avatar_user"
+            engine.step = Mock()
+            engine.save = Mock()
+
+            with patch("kraken.ios_avatar._image_bytes",
+                       return_value=(b"binary-jpeg", "image/jpeg")):
+                with self.assertRaises(EngineError) as raised:
+                    engine.change_avatar(source)
+
+        self.assertEqual(raised.exception.kind, ErrorKind.PROXY)
+        self.assertEqual([call["method"] for call in native.private.calls],
+                         ["GET", "POST", "GET"])
+        self.assertIn("rupload_igphoto", native.private.calls[1]["url"])
+        self.assertIn("current_user", native.private.calls[2]["url"])
+        self.assertTrue(all(call["method"] != "POST"
+                            or "rupload_igphoto" in call["url"]
+                            for call in native.private.calls))
+        diagnostics = [str(call.args[0]) for call in engine.step.call_args_list]
+        self.assertTrue(any(
+            "post-rupload_igphoto control GET current_user HTTP 200" in line
+            and "user.pk=123456" in line
+            and "fresh x-ig-set-www-claim=real_hmac" in line
+            and "saved www_claim=real_hmac" in line
+            for line in diagnostics), diagnostics)
+        engine.save.assert_not_called()
+
+    def test_avatar_rupload_logout_reason_two_skips_control_get(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="kraken-avatar-logout2-") as td:
+            source = Path(td) / "profile.png"
+            source.write_bytes(b"fake avatar input")
+
+            def respond(method, url, _kwargs):
+                if method == "GET" and "current_user" in url:
+                    return FakeResponse(
+                        {"status": "ok", "user": {"pk": "123456"}})
+                if method == "POST" and "rupload_igphoto" in url:
+                    return FakeResponse(
+                        {"message": "login_required", "logout_reason": 2},
+                        status=403,
+                        text='{"message":"login_required","logout_reason":2}')
+                self.fail(f"unexpected avatar request: {method} {url}")
+
+            client = make_client(respond, locale="en_US", claim="0")
+            engine = ApiEngine.__new__(ApiEngine)
+            engine._logged_in = True
+            engine.cl = client
+            engine.account_name = "avatar_user"
+            engine.step = Mock()
+            engine.save = Mock()
+
+            with patch("kraken.ios_avatar._image_bytes",
+                       return_value=(b"binary-jpeg", "image/jpeg")):
+                with self.assertRaises(tls.NativeHttpError):
+                    engine.change_avatar(source)
+
+        self.assertEqual([call["method"] for call in client.private.calls],
+                         ["GET", "POST"])
+        engine.save.assert_not_called()
 
     def test_avatar_accept_language_is_derived_from_device_locale(self):
         client_us = make_client(lambda *_: FakeResponse(), locale="en_US")

@@ -923,10 +923,7 @@ def _check_rupload_headers(account: dict) -> None:
                 assert compression.get("lib_name") == "ios", compression
             assert params["upload_media_width"] == "1080", params
             assert params["upload_media_height"] == "1920", params
-            if label == "video":
-                assert params["xsharing_user_ids"] == "[]", params
-            else:
-                assert "xsharing_user_ids" not in params, params
+            assert params["xsharing_user_ids"] == "[]", params
             headers = call["kwargs"].get("headers", {})
             expected_bytes = (b"video-bytes" if label == "video"
                               else b"jpeg-bytes")

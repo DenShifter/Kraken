@@ -88,6 +88,10 @@ class AccountReadinessTests(unittest.TestCase):
         self.assertEqual(result["label"], f"Пауза до {expected_time}")
         self.assertIn("сеть timeout", result["reason"])
         self.assertFalse(self.runner.can_post(account)[0])
+        from kraken import api
+        public = api._public_account(account)
+        self.assertEqual(public["launch_status"], "cooldown")
+        self.assertEqual(public["launch_label"], result["label"])
 
         ready, blocked = partition_runnable_accounts([account])
         self.assertEqual(ready, [])

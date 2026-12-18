@@ -8217,33 +8217,43 @@ function updRender(info){
   if (ver) ver.textContent = (S && S.version) ? 'v' + S.version : '';
   const avail = !!(info && info.available && info.latest);
   const st = info && info.state ? String(info.state) : '';
-  let cls = '', label = 'Обновление';
-  if (avail){ cls = 'b-info'; label = '⬆ ' + info.latest; }
-  else if (st === 'checking'){ cls = 'b-accent'; label = 'Проверка…'; }
+  const activeJob = ['checking','downloading','applying','restarting'].includes(st);
+  let cls = '', label = 'Проверить обновления';
+  if (st === 'checking'){ cls = 'b-accent'; label = 'Проверка…'; }
   else if (st === 'downloading' || st === 'applying' || st === 'restarting'){
     cls = 'b-accent'; label = 'Обновление…';
   }
-  else if (st === 'up-to-date'){ cls = 'b-ok'; label = 'Актуально'; }
-  else if (st === 'error'){ cls = 'b-warn'; label = 'Обновление'; }
+  else if (st === 'error'){ cls = 'b-warn'; label = 'Ошибка обновления'; }
+  else if (info && info.error){ cls = 'b-warn'; label = 'Ошибка проверки'; }
+  else if (avail){ cls = 'b-info'; label = '⬆ ' + info.latest; }
+  else if (st === 'up-to-date' || (info && info.ok && !info.error)){
+    cls = 'b-ok'; label = 'Актуально';
+  }
   if (hdr){
     hdr.className = cls;
     hdr.style.display = '';
-    hdr.style.cursor = avail ? 'pointer' : 'default';
+    // Кнопка шапки проверяет версию даже в актуальном состоянии.
+    hdr.style.cursor = 'pointer';
     hdr.title = avail ? ('Доступно обновление ' + info.latest)
-                       : 'Проверить обновления';
+      : (info && info.ok
+        ? ('Установлена последняя версия ' + (info.current || '') +
+           '. Нажмите, чтобы проверить снова')
+        : 'Нажмите, чтобы проверить обновления');
   }
   if (txt) txt.textContent = label;
   updHeaderProgress(info && info.progress);
-  if (btn) btn.style.display = avail ? '' : 'none';
+  if (btn) btn.style.display = (avail && !activeJob) ? '' : 'none';
   if (status){
-    if (avail){
+    if (info && info.error){
+      const lead = st === 'error' ? 'Не удалось обновить: ' : 'Не удалось проверить: ';
+      status.innerHTML = '<span style="color:#ff6b6b">' + lead +
+        esc(info.error) + '</span>';
+    } else if (avail){
       status.innerHTML = `Доступна версия <b>${esc(info.latest)}</b>` +
         (info.notes ? `<br><span class="muted" style="font-size:11px">${esc(info.notes)}</span>` : '');
-    } else if (info && info.error){
-      status.innerHTML = '<span style="color:#ff6b6b">Не удалось проверить: ' +
-        esc(info.error) + '</span>';
     } else if (info && info.ok){
-      status.textContent = 'Обновлений нет';
+      status.textContent = 'Установлена последняя версия ' +
+        (info.current ? ('v' + info.current) : '');
     } else {
       status.textContent = '';
     }
@@ -8261,8 +8271,13 @@ async function updCheck(){
     updRender(r);
     if (r.available) showToast(`Доступно обновление ${r.latest}`, 'success', 6000);
     else if (!r.ok) showToast('Проверка не удалась: ' + (r.error || ''), 'warn', 6000);
+    else showToast('Установлена последняя версия ' + (r.current ? ('v' + r.current) : ''),
+                   'info', 5000);
+    return r;
   }catch(e){
     if (status) status.textContent = '❌ ' + e.message;
+    showToast('Проверка обновлений не удалась: ' + e.message, 'warn', 6000);
+    return null;
   }
 }
 
@@ -8276,7 +8291,10 @@ async function updApply(){
     {confirmText: 'Установить', danger: false, cancelText: 'Отмена'});
   if (ok !== true) return;
   try{
-    await api('/api/update/apply', 'POST');
+    const started = await api('/api/update/apply', 'POST');
+    if (started && started.ok === false){
+      throw new Error(started.error || 'обновление уже выполняется');
+    }
     updPoll();
   }catch(e){
     showToast('Не удалось начать обновление: ' + e.message, 'error', 8000);
@@ -8326,12 +8344,13 @@ function updPoll(){
   }, 800);
 }
 
-/* Клик по кнопке в шапке: есть обновление — ставим, нет — просто
-   проверяем вручную. */
-function updInstallFromHeader(){
+/* Одна кнопка в шапке: проверить, а если версия доступна — сразу
+   показать подтверждение установки. */
+async function updInstallFromHeader(){
   const info = (S && S.update) || {};
-  if (info && info.available){ updApply(); return; }
-  updCheck();
+  if (info && info.available){ await updApply(); return; }
+  const result = await updCheck();
+  if (result && result.available) await updApply();
 }
 
 function updOpen(){

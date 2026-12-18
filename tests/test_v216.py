@@ -104,7 +104,11 @@ def make_client(tmp, account_extra=None, state=None):
     sf = tmp / f"s{len(list(tmp.glob('s*.json')))}.json"
     if state:
         sf.write_text(json.dumps(state), encoding="utf-8")
-    return tls.NativeIosClient(sf, acc, proxy="http://127.0.0.1:8000")
+    client = tls.NativeIosClient(sf, acc, proxy="http://127.0.0.1:8000")
+    # Wire-shape checks begin after the login/current_user preflight. The
+    # separate Step 8 regression test exercises the required first-POST GET.
+    client._kraken_current_user_live = True
+    return client
 
 
 def hdr(call, name):

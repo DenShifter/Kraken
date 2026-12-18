@@ -64,16 +64,26 @@ collector = StatsCollector(store, DATA_DIR / "sessions")
 
 # Подробный HTTP/TLS-лог. Тумблер «Подробные логи» включает запись адреса,
 # прокси, статуса, разрешённых заголовков и тела ответа при ошибке —
-# и в файл лога, и в ленту событий (вкладка «Логи»), откуда это можно
-# скопировать. Секреты (Authorization, Cookie, подписи) не пишутся.
+# и в файл лога, ленту событий и, внутри задания, task log. Секреты
+# (Authorization, Cookie, подписи) не пишутся.
 from . import http_log  # noqa: E402
 
 
 def _http_log_sink(level: str, message: str) -> None:
+    # Keep the diagnostic in the global event feed and, when the request is
+    # running inside a worker job, in that exact task's log as well. The HTTP
+    # transport runs on the job thread, so Store's thread-local context safely
+    # distinguishes parallel jobs without a shared "current task" pointer.
     try:
         store.log(None, level, message)
     except Exception as exc:  # noqa: BLE001
         log.debug("HTTP-лог не сохранён в SQLite: %s", exc)
+    try:
+        task_id = store.current_task_id()
+        if task_id:
+            store.task_log(task_id, level, message, is_detail=1)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("HTTP-лог не добавлен к заданию: %s", exc)
 
 
 http_log.set_sink(_http_log_sink)

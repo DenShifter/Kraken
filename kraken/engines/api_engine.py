@@ -20,7 +20,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .. import tls
+from .. import http_log, tls
 
 from ..paths import TMP_DIR
 from .base import (
@@ -940,7 +940,12 @@ class ApiEngine(BaseEngine):
                    f"{exit_ip or 'не определён'} · "
                    f"Accept-Language={language or 'не задан'}")
         if not exit_ip and check_error:
-            message += f" · проверка IP: {check_error}"
+            try:
+                safe_check_error = http_log.mask_secrets(
+                    check_error, max_length=200)
+            except Exception:  # noqa: BLE001
+                safe_check_error = "подробности скрыты"
+            message += f" · проверка IP: {safe_check_error}"
         self.step(message, "network", "info" if exit_ip else "warn")
 
     def _build(self, for_login: bool = False):
@@ -1697,7 +1702,7 @@ class ApiEngine(BaseEngine):
 
     @staticmethod
     def _is_rupload_login_rejection(exc: Exception) -> bool:
-        """Only a rupload HTTP 403 login_required gets a control session check."""
+        """Only a rupload 403 login_required without logout_reason:2 is probed."""
         if not isinstance(exc, tls.NativeHttpError):
             return False
         response = getattr(exc, "response", None)
@@ -1711,18 +1716,44 @@ class ApiEngine(BaseEngine):
                 or not any(marker in endpoint for marker in (
                     "rupload_igvideo", "rupload_igphoto"))):
             return False
-        body = str(getattr(response, "text", "") or "").lower()
+        body = str(getattr(response, "text", "") or "")
+        payload = getattr(exc, "_kraken_last_json", None)
+        # An explicit logout_reason:2 is already a concrete session rejection;
+        # don't delay its existing classification with a control request.
+        if (is_logout_reason_2(body) or is_logout_reason_2(str(exc))
+                or is_logout_reason_2(payload)):
+            return False
+        try:
+            classified = classify_exception(exc)
+            if classified.kind in (ErrorKind.BANNED, ErrorKind.CHALLENGE):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
         text = f"{exc} {body}".lower()
         return any(marker in text for marker in (
             "login_required", "login required", "user_has_logged_out"))
 
     def _control_rupload_session(self, rupload_exc: Exception) -> EngineError:
-        """Recheck current_user after rupload's false-looking 403 response."""
+        """GET current_user after rupload's 403 before judging session health."""
         path = "/api/v1/accounts/current_user/"
         response = None
         control_status = 0
         control_body = ""
         control_error = ""
+        payload = None
+        user = None
+        user_pk = ""
+
+        # Invalidate the pre-upload proof first. A post-failure result must come
+        # from this control request, not the earlier current_user preflight.
+        for name, value in (("_kraken_current_user_live", False),
+                            ("_kraken_current_user_id", ""),
+                            ("_kraken_current_user_checked_at", 0.0)):
+            try:
+                setattr(self.cl, name, value)
+            except Exception:  # noqa: BLE001
+                pass
+
         try:
             response = self.cl.request("GET", path)
             try:
@@ -1730,86 +1761,171 @@ class ApiEngine(BaseEngine):
             except (TypeError, ValueError):
                 control_status = 0
             control_body = str(getattr(response, "text", "") or "")
-            if control_status == 200:
-                capture = getattr(self.cl, "_capture_state_headers", None)
-                if callable(capture):
-                    try:
-                        capture(response)
-                    except Exception as exc:  # noqa: BLE001
-                        log.debug("[%s] control current_user headers: %s",
-                                  self.account_name, exc)
-                try:
-                    payload = response.json()
-                    user = payload.get("user") if isinstance(payload, dict) else None
-                    if isinstance(user, dict) and (user.get("pk")
-                                                   or user.get("username")):
-                        self._set_current_user(self.cl, user)
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("[%s] control current_user JSON: %s",
-                              self.account_name, exc)
-
-                message = (
-                    "Native rupload returned HTTP 403 login_required, but the "
-                    "control GET /api/v1/accounts/current_user/ returned HTTP "
-                    "200; treating this as a rupload/proxy rejection, not an "
-                    "expired account session. A rotating-proxy IP change can "
-                    "cause this; if the egress IP is unchanged, rupload may "
-                    "be blocked by the proxy ASN or a datacenter-proxy policy.")
-                log.warning("[%s] %s", self.account_name, message)
-                self.step(
-                    "rupload HTTP 403 login_required, но контрольный "
-                    "current_user вернул HTTP 200 — аккаунт остаётся живым; "
-                    "возможна смена IP rotating proxy; при неизменном IP "
-                    "возможен блок rupload по ASN/датацентровому прокси",
-                    "proxy", "warn")
-                return EngineError(
-                    message, ErrorKind.PROXY, retryable=True,
-                    raw=rupload_exc,
-                    short="rupload отклонён, current_user жив")
         except Exception as exc:  # noqa: BLE001
             control_error = str(exc or "")
-            error_response = getattr(exc, "response", None)
-            if error_response is not None:
-                response = error_response
+            response = getattr(exc, "response", None)
+            if response is not None:
                 try:
                     control_status = int(
-                        getattr(error_response, "status_code", 0) or 0)
+                        getattr(response, "status_code", 0) or 0)
                 except (TypeError, ValueError):
                     control_status = 0
-                control_body = str(getattr(error_response, "text", "") or "")
+                control_body = str(getattr(response, "text", "") or "")
+
+        if response is not None:
+            capture = getattr(self.cl, "_capture_state_headers", None)
+            if callable(capture):
+                try:
+                    capture(response)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("[%s] control current_user headers: %s",
+                              self.account_name, type(exc).__name__)
+            try:
+                payload = response.json()
+            except Exception:
+                # Only this post-failure current_user response can prove the
+                # session is alive; never reuse the earlier rupload payload.
+                payload = None
+            user = payload.get("user") if isinstance(payload, dict) else None
+            if isinstance(user, dict):
+                user_pk = str(user.get("pk") or "").strip()
+
+        def header_value(headers, name: str) -> str:
+            return tls._header_value_case_insensitive(headers, name)
+
+        fresh_claim = (tls._response_header_value(
+                           response, "x-ig-set-www-claim")
+                       or tls._response_header_value(
+                           response, "ig-set-www-claim"))
+        client_state = getattr(self.cl, "state", {}) or {}
+        client_headers = getattr(self.cl, "headers", {}) or {}
+        private_headers = getattr(getattr(self.cl, "private", None),
+                                  "headers", {}) or {}
+        try:
+            from .. import ios_session as _ios_session
+            saved_claim = _ios_session.www_claim_from_sources(
+                client_state, client_headers, private_headers)
+        except Exception:  # noqa: BLE001
+            saved_claim = ""
+        if not saved_claim:
+            candidates = (
+                client_state.get("www_claim") if isinstance(client_state, dict) else "",
+                header_value(client_headers, "x-ig-www-claim"),
+                header_value(private_headers, "x-ig-www-claim"),
+            )
+            if any(str(value or "").strip() == "0" for value in candidates):
+                saved_claim = "0"
+
+        def claim_label(value: str) -> str:
+            value = str(value or "").strip()
+            if not value:
+                return "absent"
+            if value == "0":
+                return "0(len=1)"
+            if value.lower().startswith("hmac."):
+                return f"real_hmac(len={len(value)})"
+            return f"real(len={len(value)})"
+
+        # Rupture classification requires the exact account identity from the
+        # fresh control GET, not merely a username or a stale preflight bit.
+        confirmed_live = control_status == 200 and bool(user_pk)
+        if confirmed_live:
+            try:
+                self._set_current_user(self.cl, user)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] control current_user state: %s",
+                          self.account_name, type(exc).__name__)
+        endpoint_text = str(
+            getattr(rupload_exc, "_kraken_rupload_endpoint", "")
+            or getattr(getattr(rupload_exc, "response", None), "url", "")
+            or "").lower()
+        rupload_endpoint = next((name for name in (
+            "rupload_igphoto", "rupload_igvideo")
+            if name in endpoint_text), "rupload")
+        diagnostic = (
+            f"post-{rupload_endpoint} control GET current_user HTTP "
+            f"{control_status or 'no-response'} · user.pk={user_pk or 'absent'} · "
+            f"fresh x-ig-set-www-claim={claim_label(fresh_claim)} · "
+            f"saved www_claim={claim_label(saved_claim)}")
+        log.warning("[%s] %s", self.account_name, diagnostic)
+        # Worker keeps `network` stage lines even when verbose task logging is
+        # disabled; this post-403 evidence must remain visible in task_logs.
+        self.step(diagnostic, "network",
+                  "info" if confirmed_live else "warn")
 
         control_text = f"{control_error} {control_body}".lower()
+        if (isinstance(payload, dict)
+                and _has_challenge_response(payload)):
+            classified = classify_exception(RuntimeError(
+                json.dumps(payload, ensure_ascii=False, default=str)))
+            if classified.kind in (ErrorKind.BANNED, ErrorKind.CHALLENGE):
+                return classified
+        if (is_logout_reason_2(payload) or is_logout_reason_2(control_text)):
+            return classify_exception(RuntimeError(
+                control_body or control_error or "logout_reason: 2"))
+
         login_required = any(marker in control_text for marker in (
             "login_required", "login required", "user_has_logged_out"))
         if control_status in (401, 403) or login_required:
             detail = f"HTTP {control_status}" if control_status else "login_required"
             message = (
                 "Native rupload returned HTTP 403 login_required and the "
-                f"control current_user check also rejected the session ({detail}).")
+                f"post-failure control current_user also rejected the session ({detail}).")
+            try:
+                from .. import http_log
+                safe_body = http_log.mask_secrets(
+                    control_body or control_error, max_length=1000)
+            except Exception:  # noqa: BLE001
+                safe_body = "<control response redacted>"
             log.error("[%s] %s · control response=%s",
-                      self.account_name, message,
-                      control_body[:240] or control_error[:240] or "<empty>")
-            self.step("rupload и контрольный current_user отклонили сессию "
-                      f"({detail})", "session", "error")
+                      self.account_name, message, safe_body or "<empty>")
+            self.step("rupload 403 и post-failure current_user "
+                      f"отклонил сессию ({detail})", "session", "error")
             return EngineError(
                 message, ErrorKind.SESSION, retryable=False,
                 raw=rupload_exc,
                 short="контрольный current_user подтвердил login_required")
 
-        detail = (f"HTTP {control_status}" if control_status
-                  else (control_error[:160] or "без HTTP-ответа"))
+        if confirmed_live:
+            message = (
+                "Native rupload returned HTTP 403 login_required, but the "
+                f"post-failure current_user GET confirmed user.pk={user_pk or 'present'} "
+                "with HTTP 200; this rupload rejection is not proof that the "
+                "account session expired. Try a rotating-proxy IP change; if "
+                "the egress IP is unchanged, check the proxy ASN and "
+                "datacenter-proxy policy.")
+            log.warning("[%s] %s", self.account_name, message)
+            self.step(
+                "rupload HTTP 403 login_required, но контрольный GET "
+                f"current_user HTTP 200 подтвердил user.pk={user_pk or 'present'}; "
+                "сессия жива, 180-минутная пауза по одному rupload 403 не ставится",
+                "proxy", "warn")
+            return EngineError(
+                message, ErrorKind.PROXY, retryable=True,
+                raw=rupload_exc,
+                short="rupload отклонён, current_user подтверждает живую сессию")
+
+        if control_status:
+            detail = f"HTTP {control_status}"
+        else:
+            try:
+                from .. import http_log
+                detail = http_log.mask_secrets(
+                    control_error, max_length=160) or "без HTTP-ответа"
+            except Exception:  # noqa: BLE001
+                detail = "ошибка control current_user (подробности скрыты)"
         message = (
-            "Native rupload returned HTTP 403 login_required, but the control "
-            f"current_user check did not confirm login_required/401/403 ({detail}); "
-            "preserving the account status and classifying this as a proxy rejection.")
+            "Native rupload returned HTTP 403 login_required, but the post-failure "
+            f"current_user check did not confirm an expired session ({detail}); "
+            "preserving the account status and treating the rupload rejection as recoverable.")
         log.warning("[%s] %s", self.account_name, message)
-        self.step("rupload 403: контрольный current_user не подтвердил "
-                  "истечение сессии — сохраняю статус аккаунта",
+        self.step("rupload 403: post-failure current_user не подтвердил "
+                  "истечение сессии — статус аккаунта сохраняется",
                   "proxy", "warn")
         return EngineError(
             message, ErrorKind.PROXY, retryable=True,
             raw=rupload_exc,
-            short="rupload отклонён; сессия аккаунта не подтверждена как мёртвая")
+            short="rupload отклонён; сессия не подтверждена как мёртвая")
 
     def upload(self, video: Path, caption: str,
                thumb: Path | None = None) -> UploadResult:
@@ -1853,7 +1969,6 @@ class ApiEngine(BaseEngine):
             if callable(should_stop) and should_stop():
                 raise EngineError("залив остановлен пользователем", ErrorKind.UNKNOWN,
                                   retryable=False, short="остановлено пользователем")
-            current_user_confirmed = False
             try:
                 self.step(f"загружаю видео в Instagram · попытка "
                           f"{attempt}/{self.max_retries}", "upload")
@@ -1908,7 +2023,7 @@ class ApiEngine(BaseEngine):
                 # Render/уникализация уже завершены. Проверяем живость
                 # current_user на том же sticky proxy прямо перед rupload,
                 # чтобы между auth check и первым байтом не было паузы FFmpeg.
-                current_user_confirmed = bool(self.check_session())
+                self.check_session()
                 result_body = ios_upload.publish_reels(
                     self.cl, video_bytes=raw, caption=caption,
                     video_meta=meta, cover_bytes=cover_raw,
@@ -1924,8 +2039,10 @@ class ApiEngine(BaseEngine):
                 has_challenge = _has_challenge_response(result_body)
                 if result_status in {"fail", "error"} or has_challenge:
                     raw_response = json.dumps(result_body, ensure_ascii=False)
-                    log.error("configure_to_clips returned status=%s raw Instagram response=%s",
-                              result_status, raw_response)
+                    safe_response = http_log.mask_secrets(
+                        raw_response, max_length=8192)
+                    log.error("configure_to_clips returned status=%s Instagram response=%s",
+                              result_status, safe_response)
                     classified = classify_exception(RuntimeError(raw_response))
                     if classified.kind in (
                             ErrorKind.BANNED, ErrorKind.CHALLENGE,
@@ -1935,17 +2052,19 @@ class ApiEngine(BaseEngine):
                     if result_status not in {"fail", "error"}:
                         raise EngineError(
                             f"configure_to_clips вернул challenge: "
-                            f"{raw_response[:500]}",
+                            f"{safe_response[:500]}",
                             ErrorKind.UNKNOWN, retryable=False, raw=result_body)
                     raise EngineError(
-                        f"configure_to_clips отказал: {raw_response[:500]}",
+                        f"configure_to_clips отказал: {safe_response[:500]}",
                         ErrorKind.MEDIA, retryable=False, raw=result_body)
                 pk = self._media_pk(result_body)
                 code = self._media_code(result_body)
                 if not pk and not code:
                     raw_response = json.dumps(result_body, ensure_ascii=False)
+                    safe_response = http_log.mask_secrets(
+                        raw_response, max_length=8192)
                     log.error("configure_to_clips returned no media_id/media_code; "
-                              "raw Instagram response=%s", raw_response)
+                              "Instagram response=%s", safe_response)
                     raise EngineError(
                         "configure_to_clips не подтвердил публикацию "
                         "(нет media_id/media_code)", ErrorKind.PARSE,
@@ -1982,8 +2101,10 @@ class ApiEngine(BaseEngine):
                         self.cl.delay_range = self._saved_delay_x
                 except Exception:  # noqa: BLE001
                     pass
-                if (current_user_confirmed
-                        and self._is_rupload_login_rejection(exc)):
+                if self._is_rupload_login_rejection(exc):
+                    # The upload may only be classified as SESSION after a
+                    # fresh post-403 current_user GET, even if an earlier
+                    # preflight did not set the local confirmation flag.
                     last_err = self._control_rupload_session(exc)
                 else:
                     last_err = classify_exception(exc)
@@ -2184,21 +2305,36 @@ class ApiEngine(BaseEngine):
             raise FileNotFoundError(f"файл аватарки не найден: {path}")
 
         from .. import ios_avatar
-        if isinstance(self.cl, tls.NativeIosClient):
-            # This helper normalizes the source to JPEG and delegates both
-            # rupload_igphoto and change_profile_picture to the same native
-            # client, sharing the generated upload_id between the requests.
-            result = ios_avatar.set_profile_picture(
-                self.cl, path, dump=False)
+        has_avatar_fallback = (
+            getattr(self.cl, "private", None) is not None
+            and callable(getattr(self.cl, "photo_rupload", None)))
+        if isinstance(self.cl, tls.NativeIosClient) or has_avatar_fallback:
+            # NativeIosClient handles both steps directly. A legacy wrapper
+            # with a private transport uses ios_avatar's photo_rupload fallback;
+            # either path preserves a rupload 403 for the post-failure control.
+            try:
+                result = ios_avatar.set_profile_picture(
+                    self.cl, path, dump=False,
+                    raise_native_http_errors=True)
+            except Exception as exc:  # noqa: BLE001
+                if self._is_rupload_login_rejection(exc):
+                    raise self._control_rupload_session(exc) from exc
+                raise
             if not result.get("ok"):
                 raise RuntimeError(
                     result.get("error") or "Native iOS не подтвердил смену аватарки")
         else:
-            # Keep the non-iOS API engine path working while applying the same
-            # JPEG normalization to its input image.
+            # Keep simple legacy clients that expose only this convenience
+            # method compatible, while still checking a response-bearing
+            # rupload 403 before classifying it.
             image_bytes, _mime = ios_avatar._image_bytes(path)
             upload_id = str(int(time.time() * 1000))
-            result = self.cl.change_profile_picture(image_bytes, upload_id)
+            try:
+                result = self.cl.change_profile_picture(image_bytes, upload_id)
+            except Exception as exc:  # noqa: BLE001
+                if self._is_rupload_login_rejection(exc):
+                    raise self._control_rupload_session(exc) from exc
+                raise
             if (result is False
                     or (isinstance(result, dict)
                         and str(result.get("status") or "").lower()
@@ -2333,7 +2469,12 @@ class ApiEngine(BaseEngine):
             self.login()
         data = Path(path).read_bytes()
         upload_id = str(int(time.time() * 1000))
-        self.cl.upload_photo(Path(path).name, data, upload_id)
+        try:
+            self.cl.upload_photo(Path(path).name, data, upload_id)
+        except Exception as exc:  # noqa: BLE001
+            if self._is_rupload_login_rejection(exc):
+                raise self._control_rupload_session(exc) from exc
+            raise
         result = self.cl._form("/api/v1/media/configure/?photo=1", {
             "upload_id": upload_id, "caption": caption or "",
             "device_id": self.cl.uuids.get("device_id", "")})

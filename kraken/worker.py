@@ -18,6 +18,7 @@ from . import (captions, media, photos, presets, proxies, scenarios, stories,
 from . import scenarios as scenes
 from .account_readiness import (evaluate_account_readiness,
                                 partition_runnable_accounts)
+from .build_identity import copy_identity_line
 from .engines import (EngineError, ErrorKind, classify_exception, make_engine)
 from .media_types import IMAGE_EXT, VIDEO_EXT
 from .paths import TMP_DIR
@@ -1787,6 +1788,15 @@ class Runner:
             with self._lock:
                 self._busy.discard(acc["id"])
             return
+
+        # Record the exact source/build copy only after the job is runnable,
+        # and before creating an engine or making any network request.
+        try:
+            self.store.step(
+                acc["id"], copy_identity_line(), stage="start",
+                job_id=job.get("id"))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("run-copy identity was not recorded: %s", exc)
 
         # ---- выбор пути по ТИПУ ПРЕСЕТА ----
         # Снайпер, Фарм и Массфолловинг идут через тот же воркер, тот же

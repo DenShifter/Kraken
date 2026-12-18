@@ -247,6 +247,7 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(cover_params["upload_id"], upload_id)
         self.assertEqual(cover_params["upload_media_width"], "1080")
         self.assertEqual(cover_params["upload_media_height"], "1920")
+        self.assertEqual(cover_params["xsharing_user_ids"], "[]")
         self.assertIn("image_compression", cover_params)
         self.assertEqual(json.loads(cover_params["retry_context"]), retry_context)
         self.assertEqual(json.loads(cover_params["image_compression"])["lib_name"],
@@ -310,6 +311,31 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         no_claim.configure_clips("NO-CLAIM-ID", "", {}, no_claim.uuids)
         self.assertEqual(header(no_claim.private.calls[-1], "X-IG-WWW-Claim"),
                          "0")
+
+    def test_configure_http_failure_logs_only_a_masked_response_body(self):
+        secrets = ("CONFIGURE-BEARER-SECRET", "CONFIGURE-COOKIE-SECRET",
+                   "CONFIGURE-CLAIM-SECRET")
+        raw_body = (
+            '{"message":"login_required","authorization":"Bearer '
+            + secrets[0] + '","cookie":"sessionid=' + secrets[1]
+            + '","www_claim":"hmac.' + secrets[2] + '"}')
+        client = make_client(responder=lambda _method, _url, _kwargs: FakeResponse(
+            {"message": "login_required", "status": "fail"}, status=400,
+            text=raw_body))
+
+        with self.assertLogs("kraken.tls", level="INFO") as captured:
+            with self.assertRaises(tls.NativeHttpError) as raised:
+                client.configure_clips(
+                    "CONFIGURE-REDACTION-1", "caption",
+                    {"duration_sec": 4, "duration_ms": 4000,
+                     "width": 720, "height": 1280})
+
+        joined = "\n".join(captured.output)
+        self.assertIn("configure_to_clips response HTTP 400", joined)
+        self.assertIn("login_required", joined)
+        for secret in secrets:
+            self.assertNotIn(secret, joined)
+            self.assertNotIn(secret, str(raised.exception))
 
     def test_configure_retries_500_and_202_without_reuploading_media(self):
         upload_id = "RETRY-CONFIGURE-100"
@@ -1003,6 +1029,7 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertTrue(all(isinstance(value, str) for value in params.values()))
         self.assertEqual(params["media_type"], "1")
         self.assertEqual(params["upload_id"], "PHOTO-1")
+        self.assertNotIn("xsharing_user_ids", params)
         self.assertNotIn("retry_context", params)
         self.assertNotIn("upload_media_width", params)
         self.assertIsInstance(call["kwargs"]["data"], bytes)
@@ -1120,6 +1147,90 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertIn(f"x-ig-www-claim=present(masked,len={len(secret_claim)})",
                       joined_logs)
         self.assertNotIn(secret_claim, joined_logs)
+
+    def test_rupload_403_diagnostics_include_safe_wire_headers_and_redact_body_secrets(self):
+        secrets = ("BEARER-SECRET-403", "SESSION-SECRET-403",
+                   "CLAIM-SECRET-403")
+        raw_body = (
+            '{"message":"login_required","authorization":"Bearer '
+            + secrets[0] + '","sessionid":"' + secrets[1]
+            + '","www_claim":"hmac.' + secrets[2] + '"}')
+        client = make_client(responder=lambda _method, _url, _kwargs: FakeResponse(
+            {"message": "login_required", "status": "fail"}, status=403,
+            text=raw_body,
+            headers={"CONTENT-TYPE": "application/json",
+                     "X-Fb-Debug": "debug-token-avatar-403",
+                     "wWw-AuThEnTiCaTe": "Bearer realm=upload"}))
+        claim = "hmac.request-claim-secret-403"
+        client.headers.update({
+            "Accept-Language": "en-US,en;q=0.9",
+            "X-IG-App-ID": "124024574287414",
+            "X-IG-Device-ID": "IOS-DEVICE-403",
+            "X-IG-Family-Device-ID": "IOS-FAMILY-403",
+            "X-MID": "MID-403",
+            "ig-u-ds-user-id": "123456",
+            "X-IG-WWW-Claim": claim,
+        })
+        client.private.headers.update(client.headers)
+
+        with patch.object(http_log, "record", wraps=http_log.record) as records:
+            with self.assertLogs("kraken.tls", level="ERROR") as captured:
+                with self.assertRaises(tls.NativeHttpError):
+                    client.upload_photo("AVATAR-ENTITY-403", b"jpeg-bytes",
+                                        "AVATAR-UPLOAD-403")
+
+        context_calls = [call for call in records.call_args_list
+                         if call.kwargs.get("context")]
+        self.assertTrue(context_calls)
+        diag_call = context_calls[-1]
+        context = diag_call.kwargs["context"]
+        self.assertEqual(context["response_content_type"], "application/json")
+        self.assertEqual(context["response_x_fb_debug"],
+                         "debug-token-avatar-403")
+        self.assertEqual(context["response_www_authenticate"],
+                         "Bearer realm=upload")
+        self.assertEqual(context["www_claim_kind"], "real_hmac")
+        self.assertEqual(context["www_claim_masked"],
+                         f"present(masked,len={len(claim)})")
+        self.assertEqual(context["request_user_agent"], client.headers["User-Agent"])
+        self.assertEqual(context["request_accept_language"],
+                         "en-US,en;q=0.9")
+        self.assertEqual(context["request_x_ig_app_id"], "124024574287414")
+        self.assertEqual(context["request_x_ig_device_id"], "IOS-DEVICE-403")
+        self.assertEqual(context["request_x_ig_family_device_id"],
+                         "IOS-FAMILY-403")
+        self.assertEqual(context["request_x_mid"], "MID-403")
+        self.assertEqual(context["request_ig_u_ds_user_id"], "123456")
+        self.assertEqual(context["request_x_entity_type"], "image/jpeg")
+        self.assertEqual(context["request_x_entity_name"], "AVATAR-ENTITY-403")
+        self.assertEqual(context["request_x_entity_length"], str(len(b"jpeg-bytes")))
+        self.assertEqual(context["request_offset"], "0")
+        sent = client.private.calls[0]
+        params = header(sent, "X-Instagram-Rupload-Params")
+        self.assertEqual(context["rupload_params"], params)
+        self.assertEqual(json.loads(params)["upload_id"], "AVATAR-UPLOAD-403")
+
+        joined = "\n".join(captured.output)
+        for safe_value in (
+                "User-Agent=Instagram", "accept-language=en-US,en;q=0.9",
+                "x-ig-app-id=124024574287414",
+                "x-ig-device-id=IOS-DEVICE-403",
+                "x-ig-family-device-id=IOS-FAMILY-403", "x-mid=MID-403",
+                "ig-u-ds-user-id=123456", "x-entity-type=image/jpeg",
+                "x-entity-name=AVATAR-ENTITY-403", "offset=0",
+                "x-fb-debug=debug-token-avatar-403",
+                "www-authenticate=Bearer realm=upload",
+                "content-type=application/json",
+                "x-ig-www-claim=present(masked,len=",
+                "www_claim_kind=real_hmac", "login_required"):
+            self.assertIn(safe_value, joined)
+        for secret in (*secrets, "request-claim-secret-403"):
+            self.assertNotIn(secret, joined)
+        safe_body = diag_call.kwargs["body"]
+        self.assertIn("login_required", safe_body)
+        self.assertNotIn(secrets[0], safe_body)
+        self.assertNotIn(secrets[1], safe_body)
+        self.assertNotIn(secrets[2], safe_body)
 
     def test_rupload_application_failure_logs_raw_body_without_resume_get(self):
         raw_body = '{"status":"fail","message":"upload rejected","code":412}'
@@ -1570,9 +1681,10 @@ class Step8ReelsPipelineTests(unittest.TestCase):
             engine.cl = client
             engine.step = Mock()
             engine.save = Mock()
-            # This represents current_user succeeding immediately before the
-            # same job's rupload request.
-            engine.check_session = Mock(return_value=True)
+            # Even if a stale/local preflight flag is false, a rupload 403
+            # must still trigger its own post-failure current_user GET before
+            # the engine can classify the account as expired.
+            engine.check_session = Mock(return_value=False)
 
             with patch.object(media, "prepare_reels_video",
                               return_value=(video, compatible, False)):
@@ -1615,6 +1727,65 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(store.set_status.call_args.args[1], "ok")
         runner._switch_proxy.assert_called_once()
 
+    def test_post_rupload_control_diagnostic_is_kept_in_quiet_task_log(self):
+        from kraken.store import Store
+
+        requests_stub = ModuleType("requests")
+        requests_stub.get = Mock()
+        with patch.dict(sys.modules, {"requests": requests_stub}):
+            from kraken.worker import _should_persist_worker_step
+
+        previous_active = Store._ACTIVE
+        with tempfile.TemporaryDirectory(prefix="kraken-post-403-task-") as td:
+            store = Store(Path(td) / "state.db")
+            try:
+                for endpoint in ("rupload_igphoto", "rupload_igvideo"):
+                    with self.subTest(endpoint=endpoint):
+                        task_id = store.create_task(
+                            0, f"post-403 {endpoint} control check")
+                        rupload_response = FakeResponse(
+                            {"message": "login_required"}, status=403,
+                            text='{"message":"login_required"}')
+                        rupload_response.url = (
+                            f"https://i.instagram.com/{endpoint}/ENTITY")
+                        rupload_error = tls.NativeHttpError(rupload_response)
+                        rupload_error._kraken_rupload_endpoint = endpoint
+                        fresh_claim = f"hmac.{endpoint}-quiet-task-claim"
+                        control_response = FakeResponse(
+                            {"status": "ok", "user": {"pk": "123456"}},
+                            headers={"X-IG-Set-Www-Claim": fresh_claim})
+                        control_response.url = (
+                            "https://i.instagram.com/api/v1/accounts/current_user/")
+                        engine = ApiEngine.__new__(ApiEngine)
+                        engine.account_name = "quiet-task-user"
+                        engine.cl = SimpleNamespace(
+                            request=Mock(return_value=control_response),
+                            state={"www_claim": "0"}, headers={})
+                        engine.on_step = lambda message, stage="", level="info": (
+                            store.step(None, message, stage=stage, level=level)
+                            if _should_persist_worker_step(False, stage) else None)
+
+                        with store.task_context(task_id):
+                            classified = engine._control_rupload_session(
+                                rupload_error)
+
+                        self.assertEqual(classified.kind, ErrorKind.PROXY)
+                        rows = store.task_logs(task_id)
+                        self.assertEqual(len(rows), 1)
+                        diagnostic = rows[0]["message"]
+                        self.assertIn(
+                            f"post-{endpoint} control GET current_user HTTP 200",
+                            diagnostic)
+                        self.assertIn("user.pk=123456", diagnostic)
+                        self.assertIn(
+                            "fresh x-ig-set-www-claim="
+                            f"real_hmac(len={len(fresh_claim)})", diagnostic)
+                        self.assertIn("saved www_claim=0(len=1)", diagnostic)
+                        self.assertEqual(rows[0]["is_detail"], 0)
+            finally:
+                store.close()
+                Store._ACTIVE = previous_active
+
     def test_control_current_user_403_confirms_session_error(self):
         rupload_response = FakeResponse(
             {"message": "login_required"}, status=403,
@@ -1640,6 +1811,44 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertFalse(classified.retryable)
         engine.cl.request.assert_called_once_with(
             "GET", "/api/v1/accounts/current_user/")
+
+    def test_control_does_not_reuse_stale_rupload_user_as_current_user_proof(self):
+        rupload_response = FakeResponse(
+            {"message": "login_required"}, status=403,
+            text='{"message":"login_required"}')
+        rupload_response.url = (
+            "https://i.instagram.com/rupload_igphoto/PHOTO-ENTITY")
+        rupload_error = tls.NativeHttpError(rupload_response)
+        rupload_error._kraken_rupload_endpoint = "rupload_igphoto"
+        rupload_error._kraken_last_json = {"user": {"pk": "stale-user"}}
+        control_response = SimpleNamespace(
+            status_code=200,
+            headers={},
+            text="not-json",
+            json=Mock(side_effect=ValueError("bad control JSON")),
+        )
+        control_response.url = (
+            "https://i.instagram.com/api/v1/accounts/current_user/")
+        engine = ApiEngine.__new__(ApiEngine)
+        engine.account_name = "offline"
+        engine.cl = SimpleNamespace(request=Mock(return_value=control_response),
+                                    state={"www_claim": "0"}, headers={})
+        engine.step = Mock()
+
+        classified = engine._control_rupload_session(rupload_error)
+
+        self.assertEqual(classified.kind, ErrorKind.PROXY)
+        self.assertTrue(classified.retryable)
+        self.assertIn("current_user check did not confirm", str(classified))
+        engine.cl.request.assert_called_once_with(
+            "GET", "/api/v1/accounts/current_user/")
+        diagnostics = [str(call.args[0]) for call in engine.step.call_args_list]
+        self.assertTrue(any(
+            "post-rupload_igphoto control GET current_user HTTP 200" in line
+            and "user.pk=absent" in line
+            and "fresh x-ig-set-www-claim=absent" in line
+            and "saved www_claim=0(len=1)" in line
+            for line in diagnostics), diagnostics)
 
     def test_worker_passes_the_preset_cover_toggle_to_engine_settings(self):
         # Worker imports a requests-backed proxy module at startup; stub that

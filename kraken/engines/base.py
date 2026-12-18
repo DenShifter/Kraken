@@ -48,12 +48,24 @@ class ErrorKind(str, Enum):
 class EngineError(Exception):
     def __init__(self, message: str, kind: ErrorKind = ErrorKind.UNKNOWN,
                  retryable: bool = True, raw: Any = None, short: str = ""):
-        super().__init__(message)
+        try:
+            from .. import http_log
+            safe_message = http_log.mask_secrets(message, max_length=2048)
+        except Exception:  # noqa: BLE001
+            safe_message = "Ошибка операции (подробности скрыты)"
+        super().__init__(safe_message)
         self.kind = kind
         self.retryable = retryable
         self.raw = raw
         # короткий статус для таблицы аккаунтов (полный текст — в лог)
-        self.short = short or message.split("\n")[0][:60]
+        safe_short = ""
+        if short:
+            try:
+                from .. import http_log
+                safe_short = http_log.mask_secrets(short, max_length=256)
+            except Exception:  # noqa: BLE001
+                safe_short = "Ошибка (подробности скрыты)"
+        self.short = safe_short or safe_message.split("\n")[0][:60]
 
     def __str__(self) -> str:
         return f"[{self.kind.value}] {super().__str__()}"

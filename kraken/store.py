@@ -50,6 +50,16 @@ def _decode_legacy_row(row: Any) -> dict:
 
 log = logging.getLogger("kraken.store")
 
+
+def _is_rupload_http_diagnostic(message: str) -> bool:
+    """Keep complete, already-redacted native rupload wire diagnostics."""
+    text = str(message or "")
+    low = text.lower()
+    return (text.startswith("ПОДРОБНЫЕ ЛОГИ ·")
+            and ("/rupload_igphoto/" in low or "/rupload_igvideo/" in low)
+            and "x-instagram-rupload-params=" in low)
+
+
 from . import dbaudit
 
 SCHEMA = """
@@ -1496,6 +1506,16 @@ class Store:
             self._task_context_local = local
         return local
 
+    def current_task_id(self) -> int:
+        """Return this thread's active task ID, or 0 outside a task context."""
+        local = self._task_context()
+        if not getattr(local, "active", False):
+            return 0
+        try:
+            return max(0, int(getattr(local, "task_id", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
     @contextmanager
     def task_context(self, task_id: int | None):
         """Route implicit ``step`` log entries to this job's task only.
@@ -1533,10 +1553,12 @@ class Store:
         должны направлять строки друг другу.
         """
         message = str(message or "")
+        stored_message = (message if _is_rupload_http_diagnostic(message)
+                          else message[:500])
         self._exec(
             "INSERT INTO steps (account_id, job_id, stage, message, level,"
             " created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (account_id, job_id, stage, message[:500], level, time.time()))
+            (account_id, job_id, stage, stored_message, level, time.time()))
         # держим последние 2000, чтобы база не пухла
         self._exec("DELETE FROM steps WHERE id < (SELECT MAX(id) - 2000 FROM steps)")
 
@@ -2264,11 +2286,13 @@ class Store:
         if not self._task_exists(tid):
             return
         message = str(message or "")
+        stored_message = (message if _is_rupload_http_diagnostic(message)
+                          else message[:2000])
         self._exec(
             "INSERT INTO task_logs (task_id, level, account_login, message,"
             " is_detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (tid, level if level in ("info", "success", "warn", "error")
-             else "info", account_login, str(message)[:2000],
+             else "info", account_login, stored_message,
              int(bool(is_detail)), time.time()))
 
     def task_logs(self, tid: int, after_id: int = 0,
@@ -3619,10 +3643,12 @@ class Store:
 
     def log(self, account_id: int | None, level: str, message: str) -> None:
         message = str(message or "")
+        stored_message = (message if _is_rupload_http_diagnostic(message)
+                          else message[:1000])
         self._exec(
             "INSERT INTO events (account_id, level, message, created_at)"
             " VALUES (?, ?, ?, ?)",
-            (account_id, level, message[:1000], time.time()))
+            (account_id, level, stored_message, time.time()))
 
     def events(self, limit: int = 100, account_id: int | None = None) -> list[dict]:
         if account_id:
