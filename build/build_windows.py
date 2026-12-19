@@ -29,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from kraken.process import no_console_kwargs  # noqa: E402
+from kraken.updater import compact_release_notes  # noqa: E402
 
 BUILD = ROOT / "build"
 DIST = BUILD / "dist"
@@ -63,6 +64,37 @@ def read_version() -> str:
     if not m:
         fail("не нашёл __version__ в kraken/version.py")
     return m.group(1)
+
+
+def write_build_info(version: str) -> Path:
+    """Write source identity into the Windows app bundle before PyInstaller."""
+    git_hash = "unknown"
+    tree_state = "unknown"
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"], cwd=str(ROOT),
+            **no_console_kwargs(
+                capture_output=True, text=True, timeout=3, check=False))
+        if head.returncode == 0:
+            git_hash = str(head.stdout or "").strip()[:12] or "unknown"
+            status = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=all"],
+                cwd=str(ROOT), **no_console_kwargs(
+                    capture_output=True, text=True, timeout=3, check=False))
+            if status.returncode == 0:
+                tree_state = "dirty" if str(status.stdout or "").strip() else "clean"
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    DIST.mkdir(parents=True, exist_ok=True)
+    output = DIST / "kraken_build_info.json"
+    output.write_text(json.dumps({
+        "git_hash": git_hash,
+        "tree_state": tree_state,
+        "built_at": _now_iso(),
+        "version": str(version),
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    return output
 
 
 def copy_program_files() -> None:
@@ -175,6 +207,7 @@ def make_manifest(version: str, installer: Path, portable: Path) -> Path:
         notes = notes_file.read_text(encoding="utf-8").strip()
     if not notes:
         notes = "Обновление KRAKEN. Подробности — на вкладке «Обновление»."
+    notes = compact_release_notes(notes, version)
 
     base = f"https://github.com/DenShifter/Kraken/releases/download/v{version}"
     manifest = {
@@ -252,6 +285,7 @@ def run_step(step: str, version: str) -> None:
     # копирует в неё собранный exe, и без папки падает shutil.copy2
     APP.mkdir(parents=True, exist_ok=True)
     if step == "pyinstaller":
+        write_build_info(version)
         build_executables()
     elif step == "files":
         copy_program_files()
@@ -291,6 +325,7 @@ def main() -> int:
     if DIST.exists():
         shutil.rmtree(DIST)
     APP.mkdir(parents=True)
+    write_build_info(version)
 
     print("\n[1/5] PyInstaller: KRAKEN.exe + KRAKENUpdater.exe")
     build_executables()

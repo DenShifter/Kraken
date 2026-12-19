@@ -233,11 +233,15 @@ def main():
     # ролик внутри кадра занимает 85-95%
     top_frame = np.array(frame(out_bg, 1.0).convert("L")).astype(float)
     row_std = top_frame.std(axis=1)
+    # Background images may themselves have a soft gradient/texture, so a
+    # fixed near-zero cutoff misses the top margin. Use a small fraction of
+    # the frame's typical row variance while retaining the old noise floor.
+    row_threshold = max(1.2, float(np.median(row_std)) * 0.10)
     top = 0
-    while top < top_frame.shape[0] // 3 and row_std[top] < 1.2:
+    while top < top_frame.shape[0] // 3 and row_std[top] < row_threshold:
         top += 1
     bottom = 0
-    while bottom < top_frame.shape[0] // 3 and row_std[-1 - bottom] < 1.2:
+    while bottom < top_frame.shape[0] // 3 and row_std[-1 - bottom] < row_threshold:
         bottom += 1
     inner_h = top_frame.shape[0] - top - bottom
     fill_pct = inner_h / top_frame.shape[0] * 100

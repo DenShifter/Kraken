@@ -1516,17 +1516,21 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
     Порядок:
       1. `upload_id` = строка миллисекунд, `waterfall_id` = uuid4;
       2. полный бинарный POST видео с Offset=0;
-      3. при живом current_user NativeIosClient может один раз переключить
-         первый HTTP 403 login_required с чистого IGT:2 на полный cookie-auth;
-      4. обложка и configure продолжают ту же цепочку в выбранном NativeIosClient
-         режиме; cover rupload отправляется только если cover toggle on;
-      5. GET возможен только как resume fallback после сетевого обрыва;
+      3. централизованный auth routing отправляет video rupload с account
+         Cookie/sessionid первым после проверки live current_user и совпадения
+         cookie identity; при отсутствии sessionid IGT:2 становится первым
+         доступным режимом (no-cookie caveat), а при Cookie 401/403 — fallback;
+      4. обложка проходит через тот же проверяемый cookie-first маршрут, тогда
+         как configure_to_clips начинает с Bearer IGT:2 и использует Cookie
+         как fallback; cover rupload отправляется только если cover toggle on;
+      5. GET к rupload возможен только как resume fallback после сетевого обрыва;
       6. пауза транскодинга 4–6 с, затем configure и до трёх ретраев
          с интервалами 6, 10 и 15 с; загрузки видео/обложки не повторяются.
 
-    JSON-ручка `/upload_settings/` не вызывается; новая загрузка не делает
-    preflight GET и сразу отправляет бинарные данные. Если `cover_enabled`
-    не задан, наличие `cover_bytes` трактуется как включённый cover toggle.
+    JSON-ручка `/upload_settings/` не вызывается; NativeIosClient обновляет
+    account-bound routing state лёгким current_user GET перед самым первым
+    POST. Если `cover_enabled` не задан, наличие `cover_bytes` трактуется как
+    включённый cover toggle.
     """
     uid = str(upload_id or "").strip() or make_upload_id()
     wf = str(waterfall_id or "").strip() or str(uuid.uuid4())
@@ -1602,18 +1606,10 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
             time.sleep(delay)
 
     if last is not None:
-        # Cookie-only uploads have already completed both rupload stages. If
-        # configure still returns the known publish HTTP 500, make exactly one
-        # cookie-free IGT:2 control POST with the same upload_id and no reupload.
-        if (getattr(cl, "_ios_cookie_upload_mode", False)
-                and _is_configure_publish_500(last)):
-            log.warning("cookie-mode configure still returned HTTP 500; "
-                        "trying one IGT:2 cookie-free configure (upload_id=%s)",
-                        uid)
-            return publish_reel(
-                cl, uid, caption, meta, session_uuids,
-                show_in_grid=show_in_grid, tz_name=tz_name,
-                num_step_manual_retry=attempts, force_igt2=True)
+        # NativeIosClient already applies the centralized IGT:2-first,
+        # cookie-fallback route within each configure call. Keep transcode and
+        # publish retries here, but do not add a second auth-mode probe after
+        # the bounded retry loop.
         raise last
     raise RuntimeError("configure_to_clips не выполнен")
 

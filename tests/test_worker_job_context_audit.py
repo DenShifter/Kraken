@@ -25,9 +25,11 @@ class WorkerJobContextAuditTests(unittest.TestCase):
                 store.set_setting("skip_duplicate_creative", "0")
                 store.set_setting("concurrency", "2")
 
+                # This test isolates batch context, not native IGT:2
+                # readiness. Use the engine-owned legacy auth path.
                 account_ids = [
-                    store.add_account("acct-one", "acct_one"),
-                    store.add_account("acct-two", "acct_two"),
+                    store.add_account("acct-one", "acct_one", platform="android"),
+                    store.add_account("acct-two", "acct_two", platform="android"),
                 ]
                 preset_ids = [
                     store.add_preset("preset-one", posts_per_acc=2,

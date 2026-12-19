@@ -24,6 +24,9 @@ sys.path.insert(0, ROOT)
 
 # весь пакет kraken: модули + данные (на будущее, если появятся .json/.png)
 datas, binaries, hiddenimports = collect_all("kraken")
+BUILD_INFO = os.path.join(ROOT, "build", "dist", "kraken_build_info.json")
+if os.path.isfile(BUILD_INFO):
+    datas.append((BUILD_INFO, "."))
 
 # pywebview тянет за собой .NET-обёртку и нативные библиотеки: без них
 # окно молча уходит в устаревший MSHTML-движок. Пакет может отсутствовать

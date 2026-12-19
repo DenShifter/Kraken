@@ -93,7 +93,14 @@ class FakeResp:
 class Recorder:
     def __init__(self, respond=None):
         self.calls = []
-        self._respond = respond or (lambda method, url, **kw: FakeResp())
+        self._respond = respond or self._default_response
+
+    @staticmethod
+    def _default_response(method, url, **_kw):
+        if method.upper() == "GET" and "current_user" in url:
+            return FakeResp(payload={"user": {
+                "pk": "5522113344", "username": "ios-user"}})
+        return FakeResp()
 
     def __call__(self, method, url, **kw):
         self.calls.append({"method": method, "url": url, "kw": kw})

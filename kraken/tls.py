@@ -53,7 +53,40 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 
 log = logging.getLogger("kraken.tls")
 
+
+def _safe_log_text(value, *, max_length: int = 8192) -> str:
+    """Mask credential-shaped content before any response/error is logged."""
+    try:
+        from . import http_log
+        return http_log.mask_secrets(
+            http_log.mask_trace_text(value), max_length=max_length)
+    except Exception:  # noqa: BLE001
+        return "<details redacted>"
+
+
 FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=UTF-8"
+
+# Authentication policy for the Native iOS media pipeline. The order is the
+# preferred order, not a session-wide mode: ruploads prefer the account Cookie
+# (including sessionid), while clips finalization prefers its IGT:2 bearer.
+# Rupload Cookie auth is gated by live current_user/account identity matching;
+# if no sessionid is available, IGT:2 is the first available-mode caveat.
+# Each routed operation may try the other mode once after the error classes
+# described below. Unrelated API requests are deliberately unaffected.
+_NATIVE_AUTH_MODE_ROUTING = (
+    ("/rupload_igphoto/", {
+        "modes": ("cookie", "igt2"),
+        "fallback_on": "auth_error",
+    }),
+    ("/rupload_igvideo/", {
+        "modes": ("cookie", "igt2"),
+        "fallback_on": "auth_error",
+    }),
+    ("/api/v1/media/configure_to_clips/", {
+        "modes": ("igt2", "cookie"),
+        "fallback_on": "http_error",
+    }),
+)
 
 
 def build_native_api_url(base_url: str, path: str, *,
@@ -406,6 +439,101 @@ FORBIDDEN_PARAMS = (
 
 # Заголовки маршрутизации, которые Instagram может обновить в ответе.
 # Имена ответа намеренно сопоставляются без учёта регистра.
+def _header_text(value) -> str:
+    """Decode HTTP header names/values returned as bytes by curl adapters."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("latin-1", errors="replace").strip()
+    return str(value).strip()
+
+
+def _header_items(headers):
+    """Yield header pairs from mappings and curl/http-style pair sequences."""
+    if headers is None:
+        return ()
+    getter = getattr(headers, "items", None)
+    if callable(getter):
+        try:
+            return tuple(getter())
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        return tuple(headers)
+    except Exception:  # noqa: BLE001
+        return ()
+
+
+def _normalized_headers(headers) -> dict[str, str]:
+    """Copy headers to a string-keyed mapping without assuming key casing."""
+    result = {}
+    for pair in _header_items(headers):
+        try:
+            key, value = pair
+        except (TypeError, ValueError):
+            continue
+        name = _header_text(key)
+        if name:
+            result[name] = _header_text(value)
+    return result
+
+
+def _response_headers(response) -> dict[str, str]:
+    """Read response headers from IosResponse, curl_cffi, or raw tuples."""
+    if response is None:
+        return {}
+    candidates = (
+        getattr(response, "headers", None),
+        getattr(response, "raw_headers", None),
+        getattr(getattr(response, "raw", None), "headers", None),
+    )
+    result = {}
+    # The public response mapping is authoritative; raw curl headers fill any
+    # fields omitted by wrappers that expose only a partial mapping.
+    for source in reversed(candidates):
+        result.update(_normalized_headers(source))
+    return result
+
+
+def _response_header_value(response, name: str) -> str:
+    return _header_value_case_insensitive(_response_headers(response), name)
+
+
+def _header_value_case_insensitive(headers, name: str) -> str:
+    """Read one HTTP header from dict/curl Headers/raw pairs, any casing."""
+    wanted = str(name or "").strip().lower()
+    if not wanted or headers is None:
+        return ""
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        try:
+            value = _header_text(getter(name))
+            if value:
+                return value
+        except Exception:  # noqa: BLE001
+            pass
+    for pair in _header_items(headers):
+        try:
+            key, value = pair
+        except (TypeError, ValueError):
+            continue
+        if _header_text(key).lower() == wanted:
+            return _header_text(value)
+    return ""
+
+
+def _www_claim_log_label(value) -> str:
+    """Describe a claim without disclosing an Instagram-issued HMAC."""
+    claim = str(value or "").strip()
+    if not claim:
+        return "absent"
+    if claim == "0":
+        return "0(len=1)"
+    if claim.lower().startswith("hmac."):
+        return f"real_hmac(len={len(claim)})"
+    return f"real(len={len(claim)})"
+
+
 _SET_HEADER_MAP = {
     # Instagram uses both ``ig-set-*`` and ``x-ig-set-*`` on different
     # endpoints/versions. Normalize either spelling to the same live header.
@@ -419,6 +547,8 @@ _SET_HEADER_MAP = {
     "x-ig-set-ig-u-ds-user-id": "ig-u-ds-user-id",
     "ig-set-ig-u-rur": "ig-u-rur",
     "x-ig-set-ig-u-rur": "ig-u-rur",
+    "ig-set-u-rur": "ig-u-rur",
+    "x-ig-set-u-rur": "ig-u-rur",
     "ig-set-ig-u-shbid": "ig-u-shbid",
     "x-ig-set-ig-u-shbid": "ig-u-shbid",
     "ig-set-ig-u-shbts": "ig-u-shbts",
@@ -441,12 +571,12 @@ def _normalize_ig_rur(value) -> str:
 
 def _rur_from_set_cookie(headers) -> str:
     """Extract and normalize a RUR cookie from one or more Set-Cookie values."""
-    for name, raw in dict(headers or {}).items():
-        if str(name).lower() != "set-cookie":
+    for name, raw in _normalized_headers(headers).items():
+        if name.lower() != "set-cookie":
             continue
         match = re.search(
             r"(?:^|[,;])\s*rur\s*=\s*(\"[^\"]*\"|'[^']*'|[^;,\s]*)",
-            str(raw or ""), re.IGNORECASE)
+            raw, re.IGNORECASE)
         if match:
             value = _normalize_ig_rur(match.group(1))
             if value:
@@ -457,15 +587,14 @@ def _rur_from_set_cookie(headers) -> str:
 def sync_session_headers(client_or_session, response) -> dict[str, str]:
     """Переносит динамические ig-set-* заголовки ответа в private.headers."""
     session = getattr(client_or_session, "private", client_or_session)
-    headers = getattr(response, "headers", {}) or {}
+    headers = _response_headers(response)
     target = getattr(session, "headers", None)
     if target is None:
         return {}
     changes: dict[str, str] = {}
-    for key, value in dict(headers).items():
-        dest = _SET_HEADER_MAP.get(str(key).lower())
-        value = str(value or "").strip()
-        if not dest or not value:
+    for source, dest in _SET_HEADER_MAP.items():
+        value = _header_value_case_insensitive(headers, source)
+        if not value:
             continue
         if dest == "Authorization" and not value.lower().startswith("bearer"):
             continue
@@ -712,12 +841,12 @@ class RedirectResponseError(RuntimeError):
     def __init__(self, status_code: int, final_url: str, location: str,
                  category: str):
         self.status_code = status_code
-        self.final_url = final_url
-        self.location = location
+        self.final_url = _safe_log_text(final_url, max_length=512)
+        self.location = _safe_log_text(location, max_length=512)
         self.category = category
         super().__init__(
-            f"HTTP {status_code} redirect ({category}): {location} "
-            f"(final_url={final_url})")
+            f"HTTP {status_code} redirect ({category}): {self.location} "
+            f"(final_url={self.final_url})")
 
 
 class IosResponse:
@@ -740,7 +869,10 @@ class IosResponse:
         self.reason: str = str(getattr(raw, "reason", "") or "")
         self.elapsed = elapsed
         self.http_version = int(getattr(raw, "http_version", 0) or 0)
-        self.headers = dict(raw.headers or {})
+        raw_headers = getattr(raw, "headers", {}) or {}
+        self.headers = _normalized_headers(raw_headers)
+        # Keep a distinct raw-header copy as a fallback for diagnostics and
+        # state capture if a response wrapper exposes only a partial mapping.
         self.raw_headers = dict(self.headers)
         self.raw_body = getattr(raw, "content", b"") or b""
         if self.status_code in (301, 302, 303, 307, 308):
@@ -767,7 +899,8 @@ class IosResponse:
                 category = "redirect"
             log.error(
                 "HTTP redirect: final_url=%s status=%s Location=%r category=%s",
-                self.url, self.status_code, location, category)
+                _safe_log_text(self.url, max_length=512), self.status_code,
+                _safe_log_text(location, max_length=512), category)
             raise RedirectResponseError(
                 self.status_code, self.url, location, category)
         body = self.raw_body
@@ -810,18 +943,30 @@ class IosResponse:
         headers = {str(k).lower(): v for k, v in self.raw_headers.items()}
         content_type = str(headers.get("content-type", ""))
         is_json = "application/json" in content_type.lower()
+        safe_url = _safe_log_text(self.url, max_length=512)
+        safe_content_type = _safe_log_text(content_type, max_length=160)
+        try:
+            from . import http_log
+            if http_log.is_current_user_edit_url(self.url):
+                safe_body = json.dumps(
+                    http_log.current_user_edit_summary(self.decoded_body),
+                    ensure_ascii=False, separators=(",", ":"))
+            else:
+                safe_body = _safe_log_text(self.decoded_body[:500], max_length=500)
+        except Exception:  # noqa: BLE001
+            safe_body = "<profile response omitted>"
         if not self.decoded_body and self.status_code != 200:
             log.error(
                 "HTTP response has empty body: final_url=%s status=%s "
                 "Content-Type=%r",
-                self.url, self.status_code, content_type,
+                safe_url, self.status_code, safe_content_type,
             )
             return None
         if not is_json:
             log.error(
                 "HTTP response is not JSON: final_url=%s status=%s "
                 "Content-Type=%r decoded_body=%r",
-                self.url, self.status_code, content_type, self.decoded_body[:500],
+                safe_url, self.status_code, safe_content_type, safe_body,
             )
         try:
             return _json.loads(self.decoded_body, **kw)
@@ -829,8 +974,7 @@ class IosResponse:
             log.error(
                 "HTTP JSONDecodeError: final_url=%s status=%s "
                 "Content-Type=%r decoded_body=%r",
-                self.url, self.status_code, content_type,
-                self.decoded_body[:500],
+                safe_url, self.status_code, safe_content_type, safe_body,
             )
             raise
 
@@ -845,6 +989,25 @@ class IosResponse:
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<IosResponse [{self.status_code}] {self.url[:60]}>"
+
+
+def _raw_response_text(raw) -> str:
+    """Decode a curl response body for safe diagnostics, including redirects."""
+    content = getattr(raw, "content", b"") or b""
+    headers = _normalized_headers(getattr(raw, "headers", {}) or {})
+    encoding = _header_value_case_insensitive(headers, "content-encoding")
+    if isinstance(content, (bytes, bytearray, memoryview)):
+        body = bytes(content)
+        try:
+            body, _applied = decode_body(body, encoding)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            charset = str(getattr(raw, "encoding", "") or "utf-8")
+            return body.decode(charset, "replace")
+        except Exception:  # noqa: BLE001
+            return body.decode("utf-8", "replace")
+    return str(getattr(raw, "text", "") or "")
 
 
 # ────────────────────────────────────────────────────────────────
@@ -927,6 +1090,9 @@ class IosSession:
                 co.PROXY_SSL_VERIFYPEER: 0, co.PROXY_SSL_VERIFYHOST: 0,
             })
 
+        # Keep curl handles and TLS/session caches private to this account.
+        # curl_cffi has a thread-local handle by default; state it explicitly
+        # and never attach CurlShare, which shares DNS/TLS caches.
         self._session = Session(
             impersonate=self.profile,
             http_version=self._http_version,
@@ -934,6 +1100,8 @@ class IosSession:
             trust_env=False,
             default_headers=False,   # заголовки ставим сами, iOS-набором
             discard_cookies=False,   # куки ведёт legacy client
+            use_thread_local_curl=True,
+            curl_share=None,
         )
         self._session.verify = verify
         self._lock_h2()
@@ -958,8 +1126,8 @@ class IosSession:
         if not self._proxy or not self._proxies:
             raise TransportUnavailable("прокси не применился — прямой выход запрещён")
         log.info("TLS: proxy=%s · direct egress=blocked", self._proxy.rsplit("@", 1)[-1])
-        # IP выхода: запоминаем после первого успешного запроса — в
-        # диагностике 4xx/5xx мы называем IP прокси, а не только его адрес.
+        # Реальный Exit IP заполняется из результата чекера на уровне
+        # NativeIosClient, если он известен. DNS gateway не является Exit IP.
         self.last_ip = ""
 
     def _lock_h2(self) -> None:
@@ -1061,6 +1229,8 @@ class IosSession:
                 trust_env=False,
                 default_headers=False,
                 discard_cookies=False,
+                use_thread_local_curl=True,
+                curl_share=None,
             )
             replacement.verify = self._verify
             replacement.headers.update(headers)
@@ -1143,6 +1313,11 @@ class IosSession:
         kw.pop("with_signature", None)
         proxies = kw.pop("proxies", None)
         verify = kw.pop("verify", None)
+        # NativeIosClient emits a richer forced diagnostic after receiving an
+        # HTTP failure. Defer only that duplicate detail record; keep the
+        # transport trace and all transport-error logging intact.
+        defer_http_error_log = bool(
+            kw.pop("_kraken_defer_http_error_log", False))
 
         if verify is not None and verify != self._verify:
             self.verify = verify
@@ -1194,15 +1369,84 @@ class IosSession:
 
         headers = merged
 
-        # Capture the final wire-level schema after all iOS cleanup and
-        # request-specific headers have been applied. Request schema logging
-        # is intentionally disabled after validation.
+        # Keep the post-scrub request headers at the final transport boundary.
+        # Trace one line for each real curl attempt, including a TLS retry.
+        started = time.perf_counter()
+        request_id = uuid.uuid4().hex
+        try:
+            from . import http_log
+        except Exception:  # noqa: BLE001
+            http_log = None
 
-        started = time.time()
+        def emit_response(status, final_url, response_headers, body,
+                          version, elapsed_ms, error=""):
+            if http_log is None:
+                return
+            try:
+                if http_log.is_trace_enabled():
+                    http_log.trace_http_response(
+                        request_id, method, url, status=status,
+                        final_url=final_url, headers=response_headers,
+                        body=body, http_version=version,
+                        elapsed_ms=elapsed_ms, error=error)
+                try:
+                    failed_http_response = int(status or 0) >= 400
+                except (TypeError, ValueError):
+                    failed_http_response = False
+                if defer_http_error_log and failed_http_response:
+                    return
+                if not http_log.is_enabled():
+                    return
+                auth = http_log._header_value(headers, "Authorization")
+                cookie_names = http_log._cookie_names_from_sources(
+                    headers, cookies, self._session.cookies, url=url)
+                if re.match(r"(?i)^Bearer\s+IGT:2:", auth):
+                    auth_mode = "igt2"
+                elif auth:
+                    auth_mode = "bearer"
+                elif cookie_names:
+                    auth_mode = "cookie"
+                else:
+                    auth_mode = "none"
+                header_summary = http_log._response_header_summary(
+                    response_headers)
+                response_values = header_summary["response_header_values"]
+                detail_body = body
+                if (http_log.is_current_user_edit_url(final_url)
+                        or http_log.is_current_user_edit_url(url)):
+                    detail_body = http_log.current_user_edit_summary(body)
+                elif int(status or 0) >= 400:
+                    detail_body = http_log.mask_trace_text(body)
+                context = {
+                    "auth_mode": auth_mode,
+                    "has_cookie": bool(cookie_names),
+                    "response_x_fb_debug": response_values.get(
+                        "x-fb-debug", "—"),
+                    "response_www_authenticate": response_values.get(
+                        "www-authenticate", "—"),
+                    "response_content_type": response_values.get(
+                        "content-type", "—"),
+                }
+                http_log.record(
+                    method, url, proxy=session_proxy, exit_ip=self.last_ip,
+                    status=status, headers=dict(headers or {}),
+                    body=(detail_body if int(status or 0) >= 400 else None),
+                    context=context)
+            except Exception:  # noqa: BLE001
+                pass
+
         raw = None
         transport_exc = None
         for transport_attempt in range(2):
+            attempt_started = time.perf_counter()
             try:
+                if http_log is not None and http_log.is_trace_enabled():
+                    http_log.trace_http_request(
+                        method, url, headers=headers, proxy=session_proxy,
+                        exit_ip=self.last_ip, params=params, data=data,
+                        json_body=json_body, content=content, cookies=cookies,
+                        cookie_jar=self._session.cookies,
+                        attempt=transport_attempt + 1, request_id=request_id)
                 with self._lock:
                     raw = self._session.request(
                         method, url,
@@ -1215,6 +1459,10 @@ class IosSession:
                 break
             except Exception as exc:  # noqa: BLE001
                 transport_exc = exc
+                emit_response(
+                    0, url, {}, None, "unknown",
+                    round((time.perf_counter() - attempt_started) * 1000, 3),
+                    error=exc)
                 if transport_attempt == 0 and is_transient_tls_error(exc):
                     log.warning("TLS: transient handshake failure, recreating curl session")
                     self._recreate_transport()
@@ -1230,30 +1478,34 @@ class IosSession:
                                 restore_exc)
             exc = transport_exc or RuntimeError("empty transport response")
             kind = classify_transport_error(exc)
-            self._remember(method, url, 0, kind, str(exc)[:200])
+            try:
+                from . import http_log
+                safe_error = http_log.mask_secrets(str(exc), max_length=200)
+            except Exception:  # noqa: BLE001
+                safe_error = "transport error (details redacted)"
+            self._remember(method, url, 0, kind, safe_error)
             log.warning("TLS: %s %s — ошибка (%s): %s",
                         method, url.split("?")[0][:90], kind,
-                        str(exc)[:180])
+                        safe_error[:180])
             raise exc
         if session_proxy != self._proxy:
             self._session.proxies = proxy_dict(self._proxy)
 
-        resp = IosResponse(raw, method, url, time.time() - started)
-        # Подробный HTTP/TLS-лог (переключатель «Подробные логи» в настройках):
-        # адрес, прокси, статус, разрешённые заголовки и тело ответа при
-        # ошибке. Секреты не логируются (см. http_log._ALLOWED_HEADERS).
+        elapsed = time.perf_counter() - started
         try:
-            from . import http_log
-            if http_log.is_enabled():
-                http_log.record(
-                    method, url, proxy=self._proxy,
-                    status=resp.status_code,
-                    headers=dict(resp.headers or {}),
-                    body=(resp.text[:1000]
-                          if resp.status_code >= 400 else None),
-                )
-        except Exception:  # noqa: BLE001
-            pass
+            resp = IosResponse(raw, method, url, elapsed)
+        except RedirectResponseError as exc:
+            raw_status = int(getattr(raw, "status_code", 0) or 0)
+            raw_headers = _normalized_headers(getattr(raw, "headers", {}) or {})
+            emit_response(
+                raw_status, str(getattr(raw, "url", "") or url), raw_headers,
+                _raw_response_text(raw),
+                http_version_name(int(getattr(raw, "http_version", 0) or 0)),
+                round(elapsed * 1000, 3), error=exc)
+            raise
+        emit_response(
+            resp.status_code, resp.url, dict(resp.headers or {}), resp.text,
+            http_version_name(resp.http_version), round(elapsed * 1000, 3))
         if resp.http_version == HTTP_VERSION_1_1:
             # Понижение до HTTP/1.1 — это уже не Safari. Не роняем запрос
             # (ответ мог быть валидным), но об этом обязано быть в логе и
@@ -1308,8 +1560,27 @@ class NativeHttpError(RuntimeError):
 
     def __init__(self, response, message=None):
         self.response = response
-        super().__init__(message or f"HTTP {response.status_code} {response.reason}: "
-                         f"{response.text[:300]}")
+        if message is None:
+            body = str(getattr(response, "text", "") or "")[:300]
+            try:
+                from . import http_log
+                if http_log.is_current_user_edit_url(
+                        str(getattr(response, "url", "") or "")):
+                    body = json.dumps(
+                        http_log.current_user_edit_summary(
+                            str(getattr(response, "text", "") or "")),
+                        ensure_ascii=False, separators=(",", ":"))
+            except Exception:  # noqa: BLE001
+                body = "<profile response omitted>"
+            message = (f"HTTP {getattr(response, 'status_code', 0)} "
+                       f"{getattr(response, 'reason', '')}: {body}")
+        try:
+            from . import http_log
+            message = http_log.mask_secrets(
+                http_log.mask_trace_text(message), max_length=512)
+        except Exception:  # noqa: BLE001
+            message = "Native HTTP request failed (details redacted)"
+        super().__init__(str(message))
 
 
 # Редирект Instagram, разобранный по категории. `IosResponse.__init__`
@@ -1348,7 +1619,13 @@ class NativeRedirectError(RuntimeError):
                        f"({location})",
             "suspended": f"аккаунт заблокирован (suspended): {location}",
         }.get(category, f"redirect {category}: {location}")
-        super().__init__(text)
+        try:
+            from . import http_log
+            text = http_log.mask_secrets(
+                http_log.mask_trace_text(text), max_length=512)
+        except Exception:  # noqa: BLE001
+            text = "Instagram redirect rejected (details redacted)"
+        super().__init__(str(text))
 
 
 def _redirect_error(response):
@@ -1378,6 +1655,27 @@ def _html_error(response):
     return f"получен HTML-ответ ({detail})"
 
 
+def _trace_session_locale_timezone(*, locale: str, locale_source: str,
+                                   locale_source_detail: str,
+                                   proxy_country: str, accept_language: str,
+                                   timezone_name: str, timezone_offset: str,
+                                   timezone_source: str) -> None:
+    """Trace the resolved worker fingerprint provenance without profile data."""
+    try:
+        from . import http_log
+        http_log.trace_event(
+            "session.locale_timezone", locale=locale,
+            locale_source=locale_source,
+            locale_source_detail=locale_source_detail,
+            proxy_country=proxy_country,
+            accept_language=accept_language,
+            timezone_name=timezone_name,
+            timezone_offset=timezone_offset,
+            timezone_source=timezone_source)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class NativeIosClient:
     """Small native iOS API client backed exclusively by :class:`IosSession`."""
 
@@ -1391,7 +1689,6 @@ class NativeIosClient:
         self._authorization_needs_persist = False
         self._ios_cookie_upload_mode = False
         self._ios_cookie_upload_cookies = {}
-        self._ios_cookie_fallback_attempted = False
         self._kraken_current_user_live = False
         self._kraken_current_user_id = ""
         self._kraken_current_user_checked_at = 0.0
@@ -1469,6 +1766,9 @@ class NativeIosClient:
         self._build_headers()
         self.private = IosSession(proxy=proxy,
                                  on_state_update=self._on_state_update)
+        known_exit_ip = self._known_proxy_exit_ip()
+        if known_exit_ip:
+            self.private.last_ip = known_exit_ip
         self.private.headers.update(self.headers)
         # Вход идёт через NativeIosClient; `_login_ios` — только совместимый
         # алиас этого же пути. Гидрируем allowlist из IGT/KODA-сессии и
@@ -1759,14 +2059,16 @@ class NativeIosClient:
             from . import ios_session as _ios
             _dump_data0 = _ios.dump_from_account(self.account)
             _dump_state0 = _ios.state_headers_from_dump(self.account)
+            _dump_session0 = _ios.session_from_dump(_dump_data0)
             _dump_app0 = _ios.app_from_dump(_dump_data0)
             _dump_ua0 = _ios.ua_from_dump(_dump_data0)
             _dump_device0 = _ios.device_from_dump(_dump_data0)
             _device_profile0 = dict(s.get("device_settings") or {})
             _device_profile0.update({k: v for k, v in _dump_device0.items() if v})
         except Exception:  # noqa: BLE001
-            (_dump_data0, _dump_state0, _dump_app0, _dump_ua0,
-             _dump_device0, _device_profile0) = {}, {}, {}, {}, {}, {}
+            (_dump_data0, _dump_state0, _dump_session0, _dump_app0,
+             _dump_ua0, _dump_device0, _device_profile0) = (
+                {}, {}, {}, {}, {}, {}, {})
         dump_ua = str(_dump_ua0.get("ua") or _dump_ua0.get("user_agent") or "").strip()
         state_ua = str(s.get("user_agent") or s.get("ua") or "").strip()
         state_locale_source = str(s.get("locale_source") or "").strip().lower()
@@ -1916,6 +2218,39 @@ class NativeIosClient:
         locale, locale_src = resolve_locale(
             country=country, dump=_dump_data0,
             explicit=profile_locale)
+        _file_device_profile = s.get("device_settings")
+        if not isinstance(_file_device_profile, dict):
+            _file_device_profile = {}
+        locale_origin = ""
+        for _block_name in ("ua_profile", "session", "app", "device", "ua",
+                            "profile", "_root"):
+            _block = _dump_data0.get(_block_name)
+            if not isinstance(_block, dict):
+                continue
+            for _key in ("locale", "language", "device_locale", "app_locale"):
+                if norm_locale(_block.get(_key) or ""):
+                    locale_origin = f"account_profile.{_block_name}.{_key}"
+                    break
+            if locale_origin:
+                break
+        if not locale_origin:
+            if _dump_device0.get("locale"):
+                locale_origin = "account_profile.device.locale"
+            elif _file_device_profile.get("locale"):
+                locale_origin = "session_file.device_settings.locale"
+            elif _dump_ua0.get("locale"):
+                locale_origin = "account_profile.ua_profile.locale"
+            elif dump_ua and ua_locale:
+                locale_origin = "account_profile.ua_profile.user_agent"
+            elif explicit_state_ua and ua_locale:
+                locale_origin = "session_file.user_agent"
+            elif locale_src == "proxy" and country:
+                locale_origin = "proxy_geo.country"
+            elif (cached_locale
+                  and s.get("locale_source") not in ("proxy", "default")):
+                locale_origin = "session_file.locale"
+            else:
+                locale_origin = "default"
         # Локаль в User-Agent обязана совпадать с заголовками.
         ua = apply_to_user_agent(ua, locale)
         loc_headers = locale_headers(
@@ -1953,6 +2288,75 @@ class NativeIosClient:
         self.state["locale_source"] = locale_src
         self.state["timezone_offset"] = loc_headers["X-IG-Timezone-Offset"]
         self._locale_source = locale_src
+
+        def _account_profile_field_origin(field: str) -> str:
+            """Find an explicit field's source before session normalization."""
+            blocks = (
+                "session", "headers", "meta", "auth", "state",
+                "session_state", "auth_state", "ua_profile", "ua",
+                "profile", "device", "ios_device", "device_settings",
+                "device_info", "phone", "app", "cookies", "_root",
+                "misc", "extra")
+            aliases = getattr(_ios, "SESSION_ALIASES", {})
+
+            def has_value(value) -> bool:
+                return (value is not None
+                        and not isinstance(value, (dict, list, tuple, set))
+                        and bool(str(value).strip()))
+
+            for block_name in blocks:
+                block = _dump_data0.get(block_name)
+                if not isinstance(block, dict):
+                    continue
+                for raw_key, value in block.items():
+                    raw_name = str(raw_key).strip().lower()
+                    if (aliases.get(raw_name, raw_name) == field
+                            and has_value(value)):
+                        return f"account_profile.{block_name}.{field}"
+            token_data = _ios.decode_token(str(_dump_data0.get("token") or ""))
+            if isinstance(token_data, dict):
+                for raw_key, value in token_data.items():
+                    raw_name = str(raw_key).strip().lower()
+                    if (aliases.get(raw_name, raw_name) == field
+                            and has_value(value)):
+                        return f"account_profile.session.token.{field}"
+            return ""
+
+        account_timezone_offset_origin = (
+            _account_profile_field_origin("timezone_offset"))
+        account_timezone_name_origin = _account_profile_field_origin("tz_name")
+        account_country_origin = _account_profile_field_origin("country")
+        account_locale_origin = _account_profile_field_origin("locale")
+        if account_timezone_offset_origin:
+            timezone_origin = account_timezone_offset_origin
+        elif account_timezone_name_origin:
+            timezone_origin = account_timezone_name_origin
+        elif account_country_origin and _dump_session0.get("timezone_offset"):
+            timezone_origin = account_country_origin
+        elif account_locale_origin and _dump_session0.get("timezone_offset"):
+            timezone_origin = f"locale_country.{account_locale_origin}"
+        elif _file_device_profile.get("timezone_offset"):
+            timezone_origin = "session_file.device_settings.timezone_offset"
+        elif (s.get("timezone_offset") is not None
+              and str(s.get("timezone_offset")).strip()
+              and locale_src not in ("proxy", "default")):
+            timezone_origin = "session_file.timezone_offset"
+        elif _file_device_profile.get("tz_name"):
+            timezone_origin = "session_file.device_settings.tz_name"
+        elif locale_src == "proxy" and country:
+            timezone_origin = "proxy_geo.country"
+        elif "_" in locale:
+            timezone_origin = f"locale_country.{locale_origin}"
+        else:
+            timezone_origin = "neutral_UTC"
+        _trace_session_locale_timezone(
+            locale=locale, locale_source=locale_src,
+            locale_source_detail=locale_origin,
+            proxy_country=country or "",
+            accept_language=loc_headers.get("Accept-Language", ""),
+            timezone_name=str(_device_profile0.get("tz_name") or ""),
+            timezone_offset=loc_headers.get("X-IG-Timezone-Offset", "0"),
+            timezone_source=timezone_origin)
         auth = s.get("authorization") or s.get("authorization_data") or {}
         if isinstance(auth, dict):
             token = auth.get("authorization") or auth.get("Authorization") or ""
@@ -2289,37 +2693,73 @@ class NativeIosClient:
         auth = str(patch.get("Authorization") or "").strip()
         if auth:
             fields["ios_token"] = auth
+
+        # Device/session identifiers belong to the account record as well as
+        # its private session.json. Persist them with every response-state
+        # callback so a cache reset cannot make the account look like a new
+        # handset or borrow another account's values.
+        try:
+            from . import device as _device
+            from . import ios_session as _ios_session
+            normalized = _ios_session.normalize_uuids(
+                getattr(self, "uuids", {}) or {})
+            keep = set(_ios_session.UUID_KEYS) | {"ds_user_id"}
+            uuid_state = {key: str(value) for key, value in normalized.items()
+                          if key in keep and value}
+            if uuid_state:
+                fields["uuids"] = _device.dump(uuid_state)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("UUID аккаунта %s не подготовлены для сохранения: %s",
+                      aid, exc)
+
         meta = {}
         for header, key in self._STATE_TO_META:
             value = str(patch.get(header) or "").strip()
             if value:
                 meta[key] = value
         native_cookie_patch = patch.get("native_cookies")
-        if meta or isinstance(native_cookie_patch, dict):
-            try:
-                raw = self.account.get("ios_meta_json") or ""
-                old = json.loads(raw) if raw else {}
-                if not isinstance(old, dict):
-                    old = {}
-            except Exception:  # noqa: BLE001
-                old = {}
-            old.update(meta)
-            try:
-                from . import ios_session as _ios_session
-                cookie_source = (native_cookie_patch
-                                 if isinstance(native_cookie_patch, dict)
-                                 else old.get("_dump_cookies"))
-                if isinstance(native_cookie_patch, dict) or "_dump_cookies" in old:
-                    old["_dump_cookies"] = _ios_session.native_cookies(
-                        {"cookies": cookie_source or {}})
-            except Exception:  # noqa: BLE001
-                old["_dump_cookies"] = {}
-            fields["ios_meta_json"] = json.dumps(old, ensure_ascii=False)
-        if not fields:
-            return
+
+        # Serialise read/merge/write against the Store lock and start from the
+        # latest row, not this client's possibly stale account snapshot. Two
+        # response callbacks for the same account can then update different
+        # routing headers without losing each other's metadata.
+        lock = getattr(store, "_lock", None)
+        manager = (lock if callable(getattr(lock, "__enter__", None))
+                   and callable(getattr(lock, "__exit__", None))
+                   else nullcontext())
         try:
-            store.update_account(aid, **fields)
-            self.account.update(fields)
+            with manager:
+                getter = getattr(store, "account", None)
+                current = (getter(aid) if callable(getter) else None) or self.account
+                current = current if isinstance(current, dict) else {}
+                if meta or isinstance(native_cookie_patch, dict):
+                    try:
+                        raw = (current.get("ios_meta_json")
+                               or self.account.get("ios_meta_json") or "")
+                        old = json.loads(raw) if raw else {}
+                        if not isinstance(old, dict):
+                            old = {}
+                    except Exception:  # noqa: BLE001
+                        old = {}
+                    old.update(meta)
+                    try:
+                        from . import ios_session as _ios_session
+                        cookie_source = (
+                            native_cookie_patch
+                            if isinstance(native_cookie_patch, dict)
+                            else old.get("_dump_cookies"))
+                        if (isinstance(native_cookie_patch, dict)
+                                or "_dump_cookies" in old):
+                            old["_dump_cookies"] = _ios_session.native_cookies(
+                                {"cookies": cookie_source or {}})
+                    except Exception:  # noqa: BLE001
+                        old["_dump_cookies"] = {}
+                    fields["ios_meta_json"] = json.dumps(
+                        old, ensure_ascii=False)
+                if not fields:
+                    return
+                store.update_account(aid, **fields)
+                self.account.update(fields)
         except Exception as exc:  # noqa: BLE001
             log.debug("состояние аккаунта %s не сохранено: %s", aid, exc)
 
@@ -2600,7 +3040,7 @@ class NativeIosClient:
                     callback(dict(changes))
                 except Exception as exc:  # noqa: BLE001
                     log.debug("native response state was not persisted: %s", exc)
-        all_headers = dict(response.headers or {})
+        all_headers = _response_headers(response)
         for key, value in all_headers.items():
             if str(key).lower().startswith(("ig-set-", "x-ig-set-")):
                 self.state["response_" + str(key).lower()] = str(value)
@@ -2610,12 +3050,12 @@ class NativeIosClient:
             native_cookie_state = _ios_session.native_cookies(
                 {"cookies": self.private.cookies.get_dict()})
             set_cookie = ""
-            for name, value in dict(response.headers or {}).items():
+            for name, value in all_headers.items():
                 if str(name).lower() == "set-cookie":
                     set_cookie += ";" + str(value or "")
             cookie_rur_refreshed = bool(re.search(
                 r"(?:^|[,;])\s*rur\s*=", set_cookie, re.IGNORECASE))
-            set_cookie_rur = _rur_from_set_cookie(response.headers)
+            set_cookie_rur = _rur_from_set_cookie(all_headers)
             cookie_rur = (set_cookie_rur if cookie_rur_refreshed
                           else str(native_cookie_state.get("rur") or "").strip())
             current_rur = str(self.headers.get("ig-u-rur") or "").strip()
@@ -2641,17 +3081,304 @@ class NativeIosClient:
                 or any(str(k).lower().startswith(("ig-set-", "x-ig-set-"))
                        for k in all_headers)):
             self._save_state()
+        self._trace_claim_state(response)
+
+    def _trace_claim_state(self, response) -> None:
+        """Record claim receipt/persistence after auth and warmup responses."""
+        url = str(getattr(response, "_kraken_request_url", "") or "")
+        path = (urlparse(url).path or "").lower()
+        if "accounts/current_user" in path:
+            endpoint = "current_user"
+            stage = "session"
+        elif path.rstrip("/").endswith("/clips/discover"):
+            endpoint = "clips/discover"
+            stage = "warmup"
+        elif path.rstrip("/").endswith("/clips/write_seen_state"):
+            endpoint = "clips/write_seen_state"
+            stage = "warmup"
+        else:
+            return
+
+        response_headers = _response_headers(response)
+        fresh_name = ""
+        fresh_claim = _header_value_case_insensitive(
+            response_headers, "x-ig-set-www-claim")
+        if fresh_claim:
+            fresh_name = "x-ig-set-www-claim"
+        else:
+            fresh_claim = _header_value_case_insensitive(
+                response_headers, "ig-set-www-claim")
+            if fresh_claim:
+                fresh_name = "ig-set-www-claim"
+
+        saved_claim = _header_value_case_insensitive(
+            getattr(self, "headers", {}), "x-ig-www-claim")
+        if not saved_claim:
+            saved_claim = str((getattr(self, "state", {}) or {}).get(
+                "www_claim") or "").strip()
+        if not saved_claim:
+            saved_claim = _header_value_case_insensitive(
+                getattr(getattr(self, "private", None), "headers", {}),
+                "x-ig-www-claim")
+
+        try:
+            status = int(getattr(response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            status = 0
+        fresh_label = (_www_claim_log_label(fresh_claim)
+                       if fresh_claim else "absent")
+        message = (
+            f"iOS response state {endpoint} HTTP {status} · "
+            f"fresh {fresh_name or 'x-ig-set-www-claim'}={fresh_label} · "
+            f"fresh_www_claim_present={'yes' if fresh_claim else 'no'} · "
+            f"saved www_claim={_www_claim_log_label(saved_claim)}")
+        log.info("%s", message)
+        callback = getattr(self, "_kraken_step", None)
+        if callable(callback):
+            try:
+                callback(message, stage, "info")
+            except Exception as exc:  # noqa: BLE001
+                log.debug("claim response trace was not added to job: %s",
+                          type(exc).__name__)
 
     @classmethod
     def build_url(cls, path: str) -> str:
         """Normalize an iOS API/rupload endpoint against ``BASE_URL``."""
         return build_native_api_url(cls.BASE_URL, path)
 
+    @staticmethod
+    def _auth_route_for(method, path):
+        """Return the centralized auth policy for a routed media POST."""
+        if str(method or "").upper() != "POST":
+            return None
+        endpoint = urlparse(str(path or "")).path.lower()
+        for prefix, route in _NATIVE_AUTH_MODE_ROUTING:
+            if endpoint.startswith(prefix):
+                return route
+        return None
+
+    def _route_cookie_values(self) -> dict[str, str]:
+        """Return the current account cookie set used by media auth routing."""
+        stored = getattr(self, "_ios_cookie_upload_cookies", {})
+        if (getattr(self, "_ios_cookie_upload_mode", False)
+                and isinstance(stored, dict) and stored.get("sessionid")):
+            values = self._cookie_values_from_source(stored)
+            if values.get("sessionid"):
+                return values
+        return self._account_cookie_values()
+
+    def _auth_mode_available(self, auth_mode: str,
+                             cookie_values: dict | None = None) -> bool:
+        """Whether this client currently has the credential for one mode."""
+        mode = str(auth_mode or "").strip().lower()
+        if mode == "cookie":
+            values = (self._cookie_values_from_source(cookie_values)
+                      if isinstance(cookie_values, dict)
+                      else self._route_cookie_values())
+            return bool(values.get("sessionid"))
+        if mode == "igt2":
+            return self._has_active_igt2_authorization()
+        return mode in {"bearer", "none"}
+
+    def _preferred_auth_mode(self, route, *, cookie_values=None,
+                             exclude=()) -> str:
+        """Pick the first available mode from a centralized route policy."""
+        excluded = {str(mode).lower() for mode in exclude}
+        modes = tuple(route.get("modes") or ())
+        for mode in modes:
+            if (mode not in excluded
+                    and self._auth_mode_available(mode, cookie_values)):
+                return mode
+        return next((mode for mode in modes if mode not in excluded),
+                    modes[0] if modes else "")
+
+    @staticmethod
+    def _http_status_from_exception(exc) -> int:
+        response = getattr(exc, "response", None)
+        try:
+            return int(getattr(response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _auth_fallback_allowed(self, exc, route) -> bool:
+        """Limit route fallback to the status classes defined by that route."""
+        if not isinstance(exc, NativeHttpError):
+            return False
+        status = self._http_status_from_exception(exc)
+        policy = str((route or {}).get("fallback_on") or "auth_error")
+        if policy == "http_error":
+            # 202 from configure means transcode work is still pending; retain
+            # the existing bounded retry path instead of changing auth mode.
+            allowed = status >= 400 and status != 202
+        else:
+            allowed = status in (401, 403)
+        if not allowed:
+            return False
+        try:
+            from .engines.base import (ErrorKind, classify_exception,
+                                       is_logout_reason_2)
+            response = getattr(exc, "response", None)
+            body = str(getattr(response, "text", "") or "")
+            try:
+                payload = response.json() if response is not None else None
+            except Exception:  # noqa: BLE001
+                payload = None
+            if (is_logout_reason_2(body) or is_logout_reason_2(payload)
+                    or classify_exception(exc).kind in (
+                        ErrorKind.BANNED, ErrorKind.CHALLENGE)):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    def _cookie_auth_matches_live_user(self, cookie_values) -> bool:
+        """Require live current_user/account identity before routed Cookie auth."""
+        values = self._cookie_values_from_source(cookie_values)
+        if not values.get("sessionid"):
+            return False
+        live_user_id = self._current_user_id_for_cookie_auth()
+        if not live_user_id:
+            return False
+        # Bind the identity proof to the sessionid itself. The cookie mapping
+        # may combine several persisted sources; trusting its ds_user_id alone
+        # could pair a stale web sessionid with the IGT token's user ID.
+        sessionid = unquote(str(values.get("sessionid") or "").strip())
+        match = re.match(r"^(\d+):", sessionid)
+        if not match:
+            return False
+        cookie_user_id = match.group(1)
+        cookie_ds_user_id = str(values.get("ds_user_id") or "").strip()
+        if cookie_ds_user_id and cookie_ds_user_id != cookie_user_id:
+            return False
+        state = getattr(self, "state", {}) or {}
+        account = getattr(self, "account", {}) or {}
+        client_user_id = str(
+            getattr(self, "user_id", "")
+            or state.get("ds_user_id")
+            or account.get("ds_user_id")
+            or account.get("user_id")
+            or "").strip()
+        return bool(cookie_user_id and cookie_user_id == live_user_id
+                    and (not client_user_id or client_user_id == live_user_id))
+
+    def _call_with_auth_fallback(self, method, path, operation):
+        """Run one media request using its central auth order and one fallback."""
+        route = self._auth_route_for(method, path)
+        if not route:
+            return operation("")
+        if (str(method or "").upper() == "POST"
+                and not getattr(self, "_kraken_current_user_live", False)):
+            # Preserve NativeIosClient.request's existing live-current_user
+            # gate, but run it before selecting an auth mode so cookies refreshed
+            # by that GET are eligible for this first media POST.
+            self.get_current_user()
+            if not getattr(self, "_kraken_current_user_live", False):
+                raise RuntimeError(
+                    "Native iOS POST blocked: current_user preflight did not "
+                    "confirm this account")
+        endpoint = urlparse(str(path or "")).path.lower()
+        is_rupload = endpoint.startswith(("/rupload_igphoto/",
+                                          "/rupload_igvideo/"))
+        cookie_values = self._route_cookie_values()
+        if is_rupload and cookie_values.get("sessionid"):
+            # Cookie is the default rupload mode only after proving that this
+            # account cookie resolves to the same user as the live iOS client.
+            # Refresh stale current_user proof before selecting the mode, then
+            # re-read cookies in case the preflight rotated them.
+            if not self._cookie_auth_matches_live_user(cookie_values):
+                log.warning(
+                    "Native iOS cookie rupload blocked: current_user and "
+                    "account cookie identities do not match")
+                raise RuntimeError(
+                    "Native iOS cookie rupload blocked: account identity "
+                    "could not be confirmed")
+            cookie_values = self._route_cookie_values()
+        # The route prefers Cookie, but selects IGT:2 as the initial mode when
+        # no account sessionid is available. This is the no-cookie caveat;
+        # callers can explicitly force IGT:2 via _kraken_auth_mode or the
+        # lower-level _rupload_post_with_resume(auth_mode="igt2") parameter.
+        primary_mode = self._preferred_auth_mode(
+            route, cookie_values=cookie_values)
+        try:
+            return operation(primary_mode)
+        except Exception as primary_error:  # noqa: BLE001
+            if not self._auth_fallback_allowed(primary_error, route):
+                raise
+            for fallback_mode in route.get("modes") or ():
+                if fallback_mode == primary_mode:
+                    continue
+                # Re-read cookie state after the failed request: Instagram may
+                # have refreshed the account session in its response headers.
+                current_cookie_values = self._route_cookie_values()
+                if not self._auth_mode_available(
+                        fallback_mode, current_cookie_values):
+                    continue
+                endpoint = urlparse(str(path or "")).path.lower()
+                if (fallback_mode == "cookie"
+                        and primary_mode != "cookie"
+                        and not self._cookie_auth_matches_live_user(
+                            current_cookie_values)):
+                    log.warning(
+                        "Native iOS cookie auth fallback skipped: "
+                        "current_user and account cookie identities do not match")
+                    continue
+                log.info(
+                    "Native iOS media request %s failed with HTTP %s; "
+                    "retrying once with auth_mode=%s",
+                    endpoint or str(path),
+                    self._http_status_from_exception(primary_error),
+                    fallback_mode)
+                return operation(fallback_mode)
+            raise primary_error
+
     def request(self, method, path, **kwargs):
         method = str(method or "GET").upper()
+        if (method == "POST"
+                and not getattr(self, "_kraken_current_user_live", False)):
+            # Every Native iOS client must receive a lightweight account-bound
+            # routing refresh before its first POST, including direct upload
+            # and warmup callers that bypass ApiEngine.login().
+            self.get_current_user()
+            if not getattr(self, "_kraken_current_user_live", False):
+                raise RuntimeError(
+                    "Native iOS POST blocked: current_user preflight did not "
+                    "confirm this account")
+        auth_route_hint = self._auth_route_for(method, path)
+        requested_mode_hint = str(
+            kwargs.get("_kraken_auth_mode") or "").strip().lower()
+        cookie_override_hint = kwargs.get("_kraken_cookie_auth")
+        no_cookie_hint = bool(kwargs.get("_kraken_no_cookie", False))
+        if requested_mode_hint in {"cookie", "igt2", "bearer", "none"}:
+            cookie_candidate = requested_mode_hint == "cookie"
+        else:
+            route_modes_hint = tuple(
+                (auth_route_hint or {}).get("modes") or ())
+            default_cookie_route = bool(
+                route_modes_hint and route_modes_hint[0] == "cookie")
+            cookie_candidate = (
+                requested_mode_hint in {"", "auto", "default"}
+                and cookie_override_hint is not False
+                and not no_cookie_hint
+                and (cookie_override_hint is True or default_cookie_route))
+        if (auth_route_hint and cookie_candidate and not no_cookie_hint):
+            explicit_cookie_values = kwargs.get("_kraken_cookie_values")
+            cookie_values_hint = (
+                self._cookie_values_from_source(explicit_cookie_values)
+                if isinstance(explicit_cookie_values, dict)
+                else self._route_cookie_values())
+            if (cookie_values_hint.get("sessionid")
+                    and not self._cookie_auth_matches_live_user(
+                        cookie_values_hint)):
+                log.warning(
+                    "Native iOS routed Cookie auth blocked: current_user and "
+                    "account cookie identities do not match")
+                raise RuntimeError(
+                    "Native iOS routed Cookie auth blocked: account identity "
+                    "could not be confirmed")
         url = self.build_url(path)
         cookie_auth_override = kwargs.pop("_kraken_cookie_auth", None)
         forced_cookie_values = kwargs.pop("_kraken_cookie_values", None)
+        requested_auth_mode = kwargs.pop("_kraken_auth_mode", None)
         force_no_cookie = bool(kwargs.pop("_kraken_no_cookie", False))
         configure_upload_id = str(
             kwargs.pop("_kraken_configure_upload_id", "") or "").strip()
@@ -2670,24 +3397,46 @@ class NativeIosClient:
         is_native_configure_post = (method == "POST" and
                                     "/api/v1/media/configure_to_clips/"
                                     in endpoint_path)
-        automatic_cookie_auth = bool(
-            getattr(self, "_ios_cookie_upload_mode", False)
-            and (endpoint_path.startswith("/rupload_igvideo/")
-                 or endpoint_path.startswith("/rupload_igphoto/")
-                 or is_native_configure_post))
-        cookie_auth = (bool(cookie_auth_override)
-                       if cookie_auth_override is not None
-                       else automatic_cookie_auth)
+        auth_route = self._auth_route_for(method, endpoint_path)
+        route_cookie_values = (
+            self._cookie_values_from_source(forced_cookie_values)
+            if isinstance(forced_cookie_values, dict)
+            else self._route_cookie_values() if auth_route else {})
+        auth_mode = str(requested_auth_mode or "").strip().lower()
+        if auth_mode in {"", "auto", "default"}:
+            auth_mode = ""
+        if not auth_mode:
+            if cookie_auth_override is True:
+                auth_mode = "cookie"
+            elif cookie_auth_override is False and auth_route:
+                auth_mode = self._preferred_auth_mode(
+                    auth_route, cookie_values=route_cookie_values,
+                    exclude={"cookie"})
+            elif auth_route:
+                auth_mode = self._preferred_auth_mode(
+                    auth_route, cookie_values=route_cookie_values)
         if force_no_cookie:
             # A caller may explicitly leave cookie mode for one control POST,
-            # even while the surrounding upload chain is in cookie fallback.
-            cookie_auth = False
+            # even while an earlier upload used the Cookie route.
             kwargs.pop("cookies", None)
-        cookie_values = (forced_cookie_values if isinstance(
-            forced_cookie_values, dict) else
-            getattr(self, "_ios_cookie_upload_cookies", {}))
-        cookie_values = (cookie_values if isinstance(cookie_values, dict)
-                         else {})
+            if auth_mode == "cookie":
+                auth_mode = (self._preferred_auth_mode(
+                    auth_route, cookie_values=route_cookie_values,
+                    exclude={"cookie"}) if auth_route else "")
+        if auth_mode not in {"", "auto", "default", "cookie", "igt2",
+                             "bearer", "none"}:
+            raise ValueError(f"unsupported native auth_mode: {auth_mode}")
+        cookie_auth = auth_mode == "cookie"
+        if isinstance(forced_cookie_values, dict):
+            cookie_values = self._cookie_values_from_source(
+                forced_cookie_values)
+        elif auth_route:
+            cookie_values = route_cookie_values
+        else:
+            stored_cookie_values = getattr(
+                self, "_ios_cookie_upload_cookies", {})
+            cookie_values = (stored_cookie_values
+                             if isinstance(stored_cookie_values, dict) else {})
         rupload_body = kwargs.get("data")
         if rupload_body is None:
             rupload_body = kwargs.get("content")
@@ -2700,6 +3449,9 @@ class NativeIosClient:
             if str(key).strip().lower() in _FORBIDDEN_HEADER_NAMES:
                 headers.pop(key, None)
         if is_rupload_post:
+            # Enforce account locale/timezone at the final wire boundary too;
+            # callers may have supplied host-OS defaults in request headers.
+            self._apply_rupload_locale_context(headers)
             # Native binary rupload contract. Never send Expect (including
             # `100-continue` or an empty value): curl_cffi/proxies can reject
             # it on this endpoint, and rupload does not need an expect handshake.
@@ -2730,9 +3482,9 @@ class NativeIosClient:
                       or state.get("authorization_data")),
             auth_text(account.get("ios_token")),
         )
-        auth = "" if cookie_auth else next(
-            (value for value in auth_candidates if value), "")
-        if is_rupload_post and not cookie_auth:
+        auth = ("" if cookie_auth or auth_mode == "none"
+                else next((value for value in auth_candidates if value), ""))
+        if auth_mode == "igt2" or (is_rupload_post and not cookie_auth):
             def is_igt2(value):
                 text = auth_text(value)
                 if text.lower().startswith("bearer "):
@@ -2742,8 +3494,10 @@ class NativeIosClient:
             native_auth = next((value for value in auth_candidates
                                 if is_igt2(value)), "")
             if not native_auth:
+                endpoint_label = ("rupload" if is_rupload_post
+                                  else "media route")
                 raise RuntimeError(
-                    "Native rupload requires Bearer IGT:2 authorization")
+                    f"Native {endpoint_label} requires Bearer IGT:2 authorization")
             # A caller override may be stale/non-native while state still has
             # the account's live IGT:2 token; always send that native credential
             # with the canonical Bearer scheme.
@@ -2804,7 +3558,8 @@ class NativeIosClient:
             try:
                 from . import ios_session as _ios_session
                 claim = _ios_session.www_claim_from_sources(
-                    headers, state, account, auth)
+                    dict(headers or {}), state, account, auth,
+                    dict(getattr(self.private, "headers", {}) or {}))
             except Exception:  # noqa: BLE001
                 claim = ""
             claim = claim or "0"
@@ -2816,14 +3571,13 @@ class NativeIosClient:
             except Exception:  # noqa: BLE001
                 pass
 
-        # A Reels rupload authenticated by IGT:2 is cookie-free at the wire
-        # boundary. The full account cookie is used only by the explicit
-        # cookie-only fallback, never as a partial companion to Authorization.
+        # Cookie and IGT:2 are mutually exclusive on the routed media calls.
+        # In cookie mode attach the complete same-account set explicitly; in
+        # IGT:2 mode suppress even the persistent jar for rupload/configure.
         suppress_cookie_jar = False
         drop_private_headers = set()
-        igt2_rupload = bool(
-            is_rupload_post and not cookie_auth
-            and self._has_active_igt2_authorization(auth))
+        igt2_media_route = bool(
+            auth_mode == "igt2" and (is_rupload_post or is_native_configure_post))
         if cookie_auth:
             for key in tuple(headers):
                 if str(key).strip().lower() == "cookie":
@@ -2832,24 +3586,16 @@ class NativeIosClient:
                 cookie_values)
             cookie_parts = [f"{name}={value}"
                             for name, value in clean_cookie_values.items()]
-            if not cookie_parts:
+            if not clean_cookie_values.get("sessionid"):
                 raise RuntimeError(
-                    "cookie-only native upload requires account cookies")
+                    "cookie-only native media request requires account sessionid")
             headers["Cookie"] = "; ".join(cookie_parts)
             suppress_cookie_jar = True
             drop_private_headers.update(("authorization", "cookie"))
             drop_private_headers.add("ig-u-*")
-        elif force_no_cookie:
-            # The single IGT:2 configure probe must not inherit either a
-            # caller Cookie header or cookies from IosSession's persistent jar.
-            for key in tuple(headers):
-                if str(key).strip().lower() == "cookie":
-                    headers.pop(key, None)
-            suppress_cookie_jar = True
-            drop_private_headers.add("cookie")
-        elif igt2_rupload:
-            # Do not send even an empty or allowlisted subset of Cookie beside
-            # IGT:2. The jar is also suppressed for this single transport call.
+        elif force_no_cookie or igt2_media_route:
+            # The IGT:2 media request must not inherit either a caller Cookie
+            # header or cookies from IosSession's persistent jar.
             for key in tuple(headers):
                 if str(key).strip().lower() == "cookie":
                     headers.pop(key, None)
@@ -2892,14 +3638,13 @@ class NativeIosClient:
                     self.private.cookies, url)
             except Exception:  # noqa: BLE001
                 request_cookie_present = False
-        if cookie_auth:
-            auth_mode = "cookie"
-        elif self._has_active_igt2_authorization(auth):
-            auth_mode = "igt2"
-        elif auth:
-            auth_mode = "bearer"
-        else:
-            auth_mode = "none"
+        if auth_mode not in {"cookie", "igt2", "bearer", "none"}:
+            if self._has_active_igt2_authorization(auth):
+                auth_mode = "igt2"
+            elif auth:
+                auth_mode = "bearer"
+            else:
+                auth_mode = "none"
 
         # IosSession merges its persistent header/cookie jars with per-request
         # headers. Temporarily remove only auth/cookie state forbidden for this
@@ -2928,10 +3673,14 @@ class NativeIosClient:
                                 pass
                 if suppress_cookie_jar:
                     self._clear_cookie_jar(cookie_jar)
+                transport_kwargs = dict(kwargs)
+                # The NativeIosClient error path below writes the single
+                # complete structured HTTP failure record.
+                transport_kwargs["_kraken_defer_http_error_log"] = True
                 try:
                     response = self.private.request(
                         method, url, headers=headers,
-                        allow_redirects=False, **kwargs)
+                        allow_redirects=False, **transport_kwargs)
                 finally:
                     fresh_cookie_snapshot = (
                         self._snapshot_cookie_jar(cookie_jar)
@@ -2964,58 +3713,85 @@ class NativeIosClient:
             # `_redirect_error()` ниже для редиректов недостижим. Разбираем
             # категорию здесь и отдаём наружу ошибку с готовой причиной.
             self._prune_native_cookies(url, auth)
+            try:
+                from . import http_log
+                safe_location = http_log.mask_secrets(
+                    exc.location, max_length=512)
+            except Exception:  # noqa: BLE001
+                safe_location = "<redirect details redacted>"
             self.private._remember(method, url,
                                    int(exc.status_code), exc.category,
-                                   exc.location, 0)
+                                   safe_location, 0)
             log.error("Native API redirect (%s): %s", exc.category,
-                      exc.location)
-            raise NativeRedirectError(exc.category, exc.location,
+                      safe_location)
+            raise NativeRedirectError(exc.category, safe_location,
                                       int(exc.status_code)) from exc
         except Exception:
             self._prune_native_cookies(url, auth)
             raise
         status = int(getattr(response, "status_code", 0) or 0)
         endpoint = str(path or "")
+        raw_response_body = str(getattr(response, "text", "") or "")
+        # This bounded copy feeds auxiliary TLS lines/cache and the short
+        # HTTP 400 task step. The structured failure entry below re-reads and
+        # masks the response without this display cap.
+        try:
+            from . import http_log
+            if http_log.is_current_user_edit_url(url):
+                safe_response_body = json.dumps(
+                    http_log.current_user_edit_summary(raw_response_body),
+                    ensure_ascii=False, separators=(",", ":"))
+            else:
+                safe_response_body = http_log.mask_secrets(
+                    http_log.mask_trace_text(raw_response_body),
+                    max_length=8192)
+        except Exception:  # noqa: BLE001
+            safe_response_body = "<response redacted>"
         if is_native_configure_post:
-            raw_body = str(getattr(response, "text", "") or "")
             has_csrf = bool(str(headers.get("x-csrftoken") or "").strip())
             log.info("configure_to_clips response HTTP %s upload_id=%s "
                      "x-csrftoken=%s body=%s",
                      status, configure_upload_id or "<unknown>",
-                     "present" if has_csrf else "absent", raw_body)
+                     "present" if has_csrf else "absent", safe_response_body)
         is_reels_endpoint = ("rupload_" in endpoint.lower()
                              or "configure_to_clips" in endpoint.lower())
         if status == 400:
-            # Оставляем ответ и в ленте шага задачи, в том числе когда он
-            # содержит HTML/не-JSON. Полная диагностика ниже пишет сырой body.
-            body = str(response.text or "")
+            # Keep the short job-step excerpt for compatibility; the complete
+            # structured failure record is routed separately to the system feed.
             try:
                 step = getattr(self, "_kraken_step", None)
                 if callable(step):
-                    step(f"HTTP 400 {method} {path}: {body[:500]}",
+                    step(f"HTTP 400 {method} {path}: {safe_response_body[:500]}",
                          "http", "warn")
             except Exception:  # noqa: BLE001
                 pass
 
         redirect_error = _redirect_error(response)
         html_error = _html_error(response)
+
+        def native_http_error(message=None):
+            error = NativeHttpError(response, message)
+            if is_rupload_post:
+                try:
+                    error._kraken_rupload_endpoint = endpoint
+                except Exception:  # noqa: BLE001
+                    pass
+            return error
+
         if status >= 400:
             # The transport may have applied Set-Cookie before returning this
             # response. Prune again before diagnostics so the reported jar is
             # the one that would be eligible for the next i.instagram request.
             self._prune_native_cookies(url, auth)
-            raw_body = str(response.text or "")
             self.private._remember(method, endpoint, status, "http_error",
-                                   raw_body[:200], response.http_version)
-            log.error("Native API HTTP %s %s %s · raw Instagram response=%s",
-                      status, method, endpoint, raw_body)
+                                   safe_response_body[:200], response.http_version)
             self._diag_line(method, endpoint, headers, response,
                             body_size=rupload_body_size)
             if redirect_error:
-                raise NativeHttpError(response, redirect_error)
+                raise native_http_error(redirect_error)
             if html_error:
-                raise NativeHttpError(response, html_error)
-            raise NativeHttpError(response)
+                raise native_http_error(html_error)
+            raise native_http_error()
 
         if redirect_error:
             self._prune_native_cookies(url, auth)
@@ -3023,22 +3799,20 @@ class NativeIosClient:
             self.private._remember(method, response.url, status, kind,
                                    redirect_error, response.http_version)
             if is_reels_endpoint:
-                raw_body = str(response.text or "")
                 log.error("Native API HTTP %s %s %s · raw Instagram response=%s",
-                          status, method, endpoint, raw_body)
+                          status, method, endpoint, safe_response_body)
                 self._diag_line(method, endpoint, headers, response,
                                 body_size=rupload_body_size)
-            raise NativeHttpError(response, redirect_error)
+            raise native_http_error(redirect_error)
 
         if html_error:
             if is_reels_endpoint:
                 self._prune_native_cookies(url, auth)
-                raw_body = str(response.text or "")
                 log.error("Native API HTTP %s %s %s · raw Instagram response=%s",
-                          status, method, endpoint, raw_body)
+                          status, method, endpoint, safe_response_body)
                 self._diag_line(method, endpoint, headers, response,
                                 body_size=rupload_body_size)
-            raise NativeHttpError(response, html_error)
+            raise native_http_error(html_error)
 
         # Preserve request-local auth context without changing the historical
         # one-argument _sync(response) hook contract.
@@ -3062,8 +3836,19 @@ class NativeIosClient:
         if isinstance(payload, dict):
             from .engines.base import _has_challenge_response
             if _has_challenge_response(payload):
+                try:
+                    from . import http_log as _http_log
+                    if _http_log.is_current_user_edit_url(url):
+                        safe_payload = json.dumps(
+                            _http_log.current_user_edit_summary(response.text),
+                            ensure_ascii=False, separators=(",", ":"))
+                    else:
+                        safe_payload = _http_log.mask_trace_text(payload)
+                except Exception:  # noqa: BLE001
+                    safe_payload = "<challenge payload redacted>"
                 error = NativeHttpError(
-                    response, f"Instagram challenge response: {str(payload)[:300]}")
+                    response,
+                    f"Instagram challenge response: {safe_payload[:300]}")
                 try:
                     error._kraken_last_json = payload
                 except Exception:  # noqa: BLE001
@@ -3077,10 +3862,38 @@ class NativeIosClient:
                 and "configure_to_clips" in endpoint):
             self.private._remember(method, endpoint, status,
                                    "transcode_pending",
-                                   str(response.text or "")[:200],
+                                   safe_response_body[:200],
                                    response.http_version)
             raise NativeHttpError(response)
         return response
+
+    def _known_proxy_exit_ip(self) -> str:
+        """Return a known egress IP from this transport or proxy check cache."""
+        try:
+            from . import http_log
+            account = getattr(self, "account", {}) or {}
+            state = getattr(self, "state", {}) or {}
+            account = account if isinstance(account, dict) else {}
+            state = state if isinstance(state, dict) else {}
+            private = getattr(self, "private", None)
+            candidates = (
+                getattr(private, "exit_ip", ""),
+                getattr(private, "last_ip", ""),
+                account.get("proxy_exit_ip"),
+                account.get("exit_ip"),
+                account.get("proxy_ip"),
+                account.get("last_ip"),
+                state.get("proxy_exit_ip"),
+                state.get("exit_ip"),
+                state.get("proxy_ip"),
+            )
+            for candidate in candidates:
+                exit_ip = http_log._normalize_exit_ip(candidate)
+                if exit_ip:
+                    return exit_ip
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
 
     def _diag_line(self, method: str, path: str, headers, response,
                    *, body_size: int | None = None) -> str:
@@ -3098,16 +3911,21 @@ class NativeIosClient:
         """
         url = self.build_url(path)
         proxy = getattr(self.private, "proxy", "") or ""
-        ip = str(getattr(self.private, "last_ip", "") or "")
-        if not ip and proxy:
-            try:
-                from . import http_log
-                ip = http_log._resolve_ip(
-                    http_log._clean_proxy(proxy).rsplit(":", 1)[0])
-            except Exception:  # noqa: BLE001
-                ip = ""
-        auth = str(headers.get("Authorization") or
-                   self.headers.get("Authorization") or "")
+        http_log_module = None
+        try:
+            from . import http_log
+            http_log_module = http_log
+            exit_ip = self._known_proxy_exit_ip()
+            proxy_address = http_log._clean_proxy(proxy) if proxy else "—"
+        except Exception:  # noqa: BLE001
+            exit_ip = ""
+            proxy_address = "—"
+
+        def hvalue(source, name: str) -> str:
+            return _header_value_case_insensitive(source, name)
+
+        auth = (hvalue(headers, "Authorization")
+                or hvalue(self.headers, "Authorization"))
         # Исходящие заголовки — отдельной строкой и в лог, и в диагностике:
         # именно их не было видно, когда GET проходил, а POST получал
         # login_required. Bearer/cookie не раскрываем, WWW-Claim маскируем.
@@ -3120,13 +3938,15 @@ class NativeIosClient:
         except Exception:  # noqa: BLE001
             pass
         rur_value = ""
-        claim_value = str(headers.get("X-IG-WWW-Claim") or "").strip()
+        claim_value = hvalue(headers, "X-IG-WWW-Claim")
         claim_present = bool(claim_value)
         claim_masked = (f"present(masked,len={len(claim_value)})"
                         if claim_value else "absent")
-        rupload_params = str(
-            headers.get("X-Instagram-Rupload-Params") or "").strip()
-        cookie_header = str(headers.get("Cookie") or "")
+        claim_kind = ("zero" if claim_value == "0" else
+                      "real_hmac" if claim_value.lower().startswith("hmac.")
+                      else "real" if claim_value else "absent")
+        rupload_params_raw = hvalue(headers, "X-Instagram-Rupload-Params")
+        cookie_header = hvalue(headers, "Cookie")
         igt2_cookie_free = bool(
             is_rupload and not cookie_header.strip()
             and auth.lower().startswith("bearer igt:2:"))
@@ -3169,17 +3989,32 @@ class NativeIosClient:
                 auth_mode = "bearer" if auth else "none"
 
         def response_header_value(name: str) -> str:
-            wanted = name.lower()
-            for key, value in dict(getattr(response, "headers", {}) or {}).items():
-                if str(key).strip().lower() == wanted:
-                    text = " ".join(str(value or "").split())
-                    return text[:240] + ("…" if len(text) > 240 else "")
-            return ""
+            raw_value = _response_header_value(response, name)
+            # Preserve the standard, non-secret WWW-Authenticate challenge
+            # grammar (e.g. ``Bearer realm=upload``); mask any opaque token or
+            # credential-shaped value in all other response-header content.
+            safe_realm = bool(
+                name.lower() == "www-authenticate"
+                and re.fullmatch(
+                    r"(?i)\s*[a-z][a-z0-9_-]*\s+realm\s*=\s*"
+                    r"(?:\"[^\"\r\n]{0,160}\"|"
+                    r"'[^'\r\n]{0,160}'|[A-Za-z0-9._:/-]{1,160})"
+                    r"(?:\s*,\s*charset\s*=\s*[A-Za-z0-9_-]{1,24})?\s*",
+                    raw_value))
+            if not safe_realm and http_log_module:
+                raw_value = http_log_module.mask_secrets(raw_value)
+            text = " ".join(str(raw_value or "").split())
+            return text[:240] + ("…" if len(text) > 240 else "")
 
         response_debug = response_header_value("x-fb-debug") or "—"
         response_authenticate = response_header_value("www-authenticate") or "—"
         response_content_type = response_header_value("content-type") or "—"
-        rur_value = str(headers.get("ig-u-rur") or "").strip()
+        try:
+            rupload_params = (http_log_module.mask_secrets(rupload_params_raw)
+                              if http_log_module else rupload_params_raw)
+        except Exception:  # noqa: BLE001
+            rupload_params = "<redacted>" if rupload_params_raw else ""
+        rur_value = hvalue(headers, "ig-u-rur")
         rupload_field_names = {
             "has_rupload_offset": "offset",
             "has_rupload_entity_length": "x-entity-length",
@@ -3202,9 +4037,22 @@ class NativeIosClient:
             "has_igt2_sessionid": has_igt2_sessionid,
             "has_www_claim": claim_present,
             "www_claim_masked": claim_masked,
+            "www_claim_kind": claim_kind,
             "ig-u-rur": rur_value,
             "rupload_body_bytes": body_size,
             "rupload_params": rupload_params,
+            "request_user_agent": hvalue(headers, "User-Agent"),
+            "request_accept_language": hvalue(headers, "Accept-Language"),
+            "request_x_ig_app_id": hvalue(headers, "X-IG-App-ID"),
+            "request_x_ig_device_id": hvalue(headers, "X-IG-Device-ID"),
+            "request_x_ig_family_device_id": hvalue(
+                headers, "X-IG-Family-Device-ID"),
+            "request_x_mid": hvalue(headers, "X-MID"),
+            "request_ig_u_ds_user_id": hvalue(headers, "ig-u-ds-user-id"),
+            "request_x_entity_type": hvalue(headers, "X-Entity-Type"),
+            "request_x_entity_name": hvalue(headers, "X-Entity-Name"),
+            "request_x_entity_length": hvalue(headers, "X-Entity-Length"),
+            "request_offset": hvalue(headers, "Offset"),
             **rupload_presence,
         } if is_rupload else None)
         rupload_presence_line = (
@@ -3214,11 +4062,25 @@ class NativeIosClient:
                 for flag, name in rupload_field_names.items())
             + "]"
         ) if is_rupload else ""
+        rupload_fields_line = (
+            f"User-Agent={hvalue(headers, 'User-Agent') or '—'} · "
+            f"accept-language={hvalue(headers, 'Accept-Language') or '—'} · "
+            f"x-ig-app-id={hvalue(headers, 'X-IG-App-ID') or '—'} · "
+            f"x-ig-device-id={hvalue(headers, 'X-IG-Device-ID') or '—'} · "
+            f"x-ig-family-device-id={hvalue(headers, 'X-IG-Family-Device-ID') or '—'} · "
+            f"x-mid={hvalue(headers, 'X-MID') or '—'} · "
+            f"ig-u-ds-user-id={hvalue(headers, 'ig-u-ds-user-id') or '—'} · "
+            f"x-entity-type={hvalue(headers, 'X-Entity-Type') or '—'} · "
+            f"x-entity-name={hvalue(headers, 'X-Entity-Name') or '—'} · "
+            f"x-entity-length={hvalue(headers, 'X-Entity-Length') or '—'} · "
+            f"offset={hvalue(headers, 'Offset') or '—'}"
+        ) if is_rupload else ""
         rupload_debug_line = (
             f"auth_mode={auth_mode} · "
             f"Cookie={'present' if request_cookie_present else 'absent'} · "
             f"rupload_body_bytes={body_size if body_size is not None else 'unknown'} · "
             f"has_igt2_sessionid={has_igt2_sessionid} · "
+            f"www_claim_kind={claim_kind} · "
             f"x-instagram-rupload-params={rupload_params or '—'} · "
             f"x-ig-www-claim={claim_masked} · "
             f"response_headers[x-fb-debug={response_debug}, "
@@ -3229,37 +4091,57 @@ class NativeIosClient:
             from . import http_log
             outgoing = http_log.request_line(
                 method, url, headers, proxy=proxy,
-                status=int(response.status_code), cookie_jar=request_cookie_jar)
+                status=int(response.status_code), cookie_jar=request_cookie_jar,
+                exit_ip=exit_ip)
         except Exception:  # noqa: BLE001
             outgoing = ""
+        raw_response_body = str(getattr(response, "text", "") or "")
+        try:
+            response_status = int(getattr(response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            response_status = 0
+        full_failure = (response_status >= 400
+                        or response_status in {301, 302, 303, 307, 308})
+        try:
+            safe_response_body = (http_log_module.mask_secrets(
+                raw_response_body,
+                max_length=None if full_failure else 8192)
+                if http_log_module else "<response redacted>")
+        except Exception:  # noqa: BLE001
+            safe_response_body = "<response redacted>"
+        # Secondary human-readable TLS summary only: its body is deliberately
+        # limited to 400 characters; the complete masked body is recorded below.
         line = (
             f"HTTP {response.status_code} {method} {path} · "
             + (outgoing + " · " if outgoing else "")
             + (rupload_presence_line + " · " if rupload_presence_line else "")
+            + (rupload_fields_line + " · " if rupload_fields_line else "")
             + (rupload_debug_line + " · " if rupload_debug_line else "")
-            + f"Accept-Language={headers.get('Accept-Language', '—')} · "
-            f"X-IG-App-Locale={headers.get('X-IG-App-Locale', '—')} · "
-            f"X-IG-Device-Locale={headers.get('X-IG-Device-Locale', '—')} · "
-            f"X-IG-Timezone-Offset={headers.get('X-IG-Timezone-Offset', '—')} · "
+            + f"Accept-Language={hvalue(headers, 'Accept-Language') or '—'} · "
+            f"X-IG-App-Locale={hvalue(headers, 'X-IG-App-Locale') or '—'} · "
+            f"X-IG-Device-Locale={hvalue(headers, 'X-IG-Device-Locale') or '—'} · "
+            f"X-IG-Timezone-Offset={hvalue(headers, 'X-IG-Timezone-Offset') or '—'} · "
             f"Authorization={'есть' if auth else 'НЕТ'} · "
-            f"X-IG-App-ID={headers.get('X-IG-App-ID', '—')} · "
-            f"X-IG-WWW-Claim={'есть' if headers.get('X-IG-WWW-Claim') else 'НЕТ'} · "
-            f"X-MID={'есть' if headers.get('X-MID') else 'НЕТ'} · "
-            f"ig-u-ds-user-id={'есть' if headers.get('ig-u-ds-user-id') else 'НЕТ'} · "
-            f"ig-u-rur={'есть' if headers.get('ig-u-rur') else 'НЕТ'} · "
-            f"IP прокси={ip or http_log._clean_proxy(proxy) if proxy else '—'} · "
+            f"X-IG-App-ID={hvalue(headers, 'X-IG-App-ID') or '—'} · "
+            f"X-IG-WWW-Claim={claim_masked} · "
+            f"www_claim_kind={claim_kind} · "
+            f"X-MID={hvalue(headers, 'X-MID') or 'НЕТ'} · "
+            f"ig-u-ds-user-id={hvalue(headers, 'ig-u-ds-user-id') or 'НЕТ'} · "
+            f"ig-u-rur={hvalue(headers, 'ig-u-rur') or 'НЕТ'} · "
+            f"IP прокси={exit_ip or '—'} · "
+            f"шлюз прокси={proxy_address} · "
             f"cookies={sorted(self.private.cookies.get_dict())} · "
-            f"тело={str(response.text or '')[:400]}"
+            f"тело={safe_response_body[:400]}"
         )
         log.error("%s", line)
         try:
             from . import http_log
             # В подробный лог идут ОБА набора: исходящие заголовки (что ушло)
-            # и ответ при 4xx/5xx. Раньше записывался только ответ.
-            http_log.record(method, url, proxy=proxy,
+            # и ответ при 4xx/5xx; sensitive response fields are redacted.
+            http_log.record(method, url, proxy=proxy, exit_ip=exit_ip,
                             status=int(response.status_code),
                             headers=dict(headers or {}),
-                            body=str(response.text or "")[:1000], force=True,
+                            body=safe_response_body, force=True,
                             context=diagnostic_context)
         except Exception:  # noqa: BLE001
             pass
@@ -3279,6 +4161,8 @@ class NativeIosClient:
         ("x-ig-set-ig-u-ds-user-id", "ds_user_id", "ig-u-ds-user-id"),
         ("ig-set-ig-u-rur", "rur", "ig-u-rur"),
         ("x-ig-set-ig-u-rur", "rur", "ig-u-rur"),
+        ("ig-set-u-rur", "rur", "ig-u-rur"),
+        ("x-ig-set-u-rur", "rur", "ig-u-rur"),
         ("ig-set-ig-u-shbid", "shbid", "ig-u-shbid"),
         ("x-ig-set-ig-u-shbid", "shbid", "ig-u-shbid"),
         ("ig-set-ig-u-shbts", "shbts", "ig-u-shbts"),
@@ -3297,15 +4181,11 @@ class NativeIosClient:
         authorization и полный набор ig-u-*), чтобы их использовали rupload
         и последующие запуски. Пустые/невалидные значения игнорируем.
         """
-        headers = dict(getattr(response, "headers", {}) or {})
+        headers = _response_headers(response)
         saved: dict[str, str] = {}
         db_patch: dict[str, str] = {}
         for src, state_key, header_name in self._STATE_RESPONSE_HEADERS:
-            value = ""
-            for key, val in headers.items():
-                if str(key).lower() == src:
-                    value = str(val or "").strip()
-                    break
+            value = _header_value_case_insensitive(headers, src)
             if not value:
                 continue
             if (state_key == "authorization"
@@ -3355,7 +4235,7 @@ class NativeIosClient:
             self._kraken_current_user_checked_at = time.time()
         return payload
 
-    def _current_csrf_token(self) -> str:
+    def _current_csrf_token(self, fallback_cookies=None) -> str:
         """Read the latest csrf cookie, falling back to active cookie auth."""
         jar = getattr(getattr(self, "private", None), "cookies", None)
         values = {}
@@ -3373,12 +4253,16 @@ class NativeIosClient:
                     csrf = str(direct("csrftoken") or "").strip()
             except Exception:  # noqa: BLE001
                 csrf = ""
-        # Cookie-only uploads attach the account's full cookie set as a
+        # Cookie-mode media requests attach the full account cookie set as a
         # request-local Cookie header. Use that same set if the transport jar
         # doesn't contain csrftoken, so the CSRF header matches the wire cookie.
-        if not csrf and getattr(self, "_ios_cookie_upload_mode", False):
-            fallback = self._cookie_values_from_source(
-                getattr(self, "_ios_cookie_upload_cookies", {}))
+        if not csrf:
+            fallback_source = fallback_cookies
+            if fallback_source is None and getattr(
+                    self, "_ios_cookie_upload_mode", False):
+                fallback_source = getattr(
+                    self, "_ios_cookie_upload_cookies", {})
+            fallback = self._cookie_values_from_source(fallback_source)
             csrf = str(fallback.get("csrftoken") or "").strip()
         return csrf
 
@@ -3434,7 +4318,15 @@ class NativeIosClient:
         req_headers["X-IG-App-ID"] = req_headers.get("X-IG-App-ID",
                                                      self.APP_ID)
         req_headers.update(headers or {})
-        csrf = self._current_csrf_token()
+        request_kwargs = dict(request_options or {})
+        selected_mode = str(request_kwargs.get("_kraken_auth_mode") or "")
+        explicit_cookie_values = request_kwargs.get("_kraken_cookie_values")
+        if selected_mode.lower() == "cookie" or request_kwargs.get(
+                "_kraken_cookie_auth"):
+            if not isinstance(explicit_cookie_values, dict):
+                explicit_cookie_values = self._route_cookie_values()
+                request_kwargs["_kraken_cookie_values"] = explicit_cookie_values
+        csrf = self._current_csrf_token(explicit_cookie_values)
         if csrf:
             req_headers["X-CSRFToken"] = csrf
         req_headers["X-IG-WWW-Claim"] = self._current_www_claim(req_headers)
@@ -3443,7 +4335,6 @@ class NativeIosClient:
             if str(name).strip().lower() == "content-type":
                 req_headers.pop(name, None)
         req_headers["Content-Type"] = FORM_CONTENT_TYPE
-        request_kwargs = dict(request_options or {})
         return self.request("POST", path, data=body,
                             headers=req_headers, **request_kwargs).json()
 
@@ -3455,10 +4346,52 @@ class NativeIosClient:
     # `x-entity-type=application/json`, `x-entity-length=949` и ПУСТОЙ
     # `x-instagram-rupload-params` → HTTP 403 login_required на каждом POST.
     # Три этапа публикации: бинарный POST видео, бинарный POST обложки,
-    # затем POST configure. GET на rupload — только resume fallback после
-    # сетевого обрыва, не часть новой загрузки.
+    # затем POST configure. NativeIosClient отдельно делает лёгкий GET
+    # current_user до первого POST; GET на rupload остаётся только resume
+    # fallback после сетевого обрыва.
 
-    def _rupload_headers(self, extra: dict | None = None) -> dict:
+    def _apply_rupload_locale_context(self, headers) -> None:
+        """Pin every rupload locale/timezone field to this account's profile."""
+        base = CaseInsensitiveDict(getattr(self, "headers", {}) or {})
+        locale = self._account_device_locale()
+        try:
+            country = _proxy_country(getattr(self, "account", {}) or {})
+            locale_values = locale_headers(locale, country)
+        except Exception:  # noqa: BLE001
+            locale_values = {"X-IG-Timezone-Offset": "0"}
+        state = getattr(self, "state", {}) or {}
+        account = getattr(self, "account", {}) or {}
+        saved_timezone = ""
+        try:
+            from . import ios_session as _ios_session
+            saved_timezone = str(
+                _ios_session.state_headers_from_dump(account).get(
+                    "timezone_offset") or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+        timezone_offset = next((str(value).strip() for value in (
+            saved_timezone,
+            state.get("timezone_offset"),
+            base.get("X-IG-Timezone-Offset"),
+        ) if value is not None and str(value).strip()), "")
+        if not timezone_offset:
+            timezone_offset = locale_values.get("X-IG-Timezone-Offset", "0")
+        context = {
+            "Accept-Language": self._avatar_accept_language(),
+            "X-IG-App-Locale": locale,
+            "X-IG-Device-Locale": locale,
+            "X-IG-Mapped-Locale": locale,
+            "X-IG-Timezone-Offset": str(timezone_offset),
+        }
+        for name, value in context.items():
+            for key in tuple(headers):
+                if str(key).strip().lower() == name.lower():
+                    headers.pop(key, None)
+            if value:
+                headers[name] = value
+
+    def _rupload_headers(self, extra: dict | None = None, *,
+                         account_locale: bool = False) -> dict:
         """
         Заголовки бинарной загрузки: авторизация и состояние — гарантированы.
 
@@ -3537,6 +4470,9 @@ class NativeIosClient:
                     value = "Bearer " + value
                 headers[dest] = value
         headers.update(extra or {})
+        # This is now an invariant for all ruploads, not only avatars. Keep
+        # the old keyword for callers from earlier releases.
+        self._apply_rupload_locale_context(headers)
         try:
             from . import ios_session as _ios_session
             claim = _ios_session.www_claim_from_sources(
@@ -3564,6 +4500,77 @@ class NativeIosClient:
         """Нативное iOS-описание JPEG-кодека для rupload-параметров."""
         return json.dumps({"lib_name": "ios", "lib_version": "1.0",
                            "quality": "90"}, separators=(",", ":"))
+
+    def _account_device_locale(self) -> str:
+        """Resolve account locale first, then the assigned proxy's GEO locale."""
+        headers = getattr(self, "headers", {}) or {}
+        state = getattr(self, "state", {}) or {}
+        account = getattr(self, "account", {}) or {}
+        device_settings = state.get("device_settings")
+        device_settings = (device_settings if isinstance(device_settings, dict)
+                           else {})
+        try:
+            from . import ios_session as _ios_session
+            dump = _ios_session.dump_from_account(account)
+            dump_device = _ios_session.device_from_dump(dump)
+            dump_ua = _ios_session.ua_from_dump(dump)
+            dump_locale = dump_device.get("locale") or dump_ua.get("locale")
+        except Exception:  # noqa: BLE001
+            dump_locale = ""
+        ua_locale = _ios_user_agent_parts(
+            headers.get("User-Agent") or state.get("user_agent")
+            or state.get("ua") or "").get("locale", "")
+        state_locale = (state.get("locale")
+                        if str(state.get("locale_source") or "").lower()
+                        not in {"proxy", "default"} else "")
+        candidates = (
+            dump_locale,
+            account.get("locale"), account.get("device_locale"),
+            device_settings.get("locale"), state_locale,
+            headers.get("X-IG-Device-Locale"), ua_locale,
+            headers.get("X-IG-App-Locale"),
+        )
+        locale = next((norm_locale(value) for value in candidates
+                       if norm_locale(value)), "")
+        if not locale:
+            try:
+                from .geo_locale import DEFAULT_LOCALE, locale_for_country
+                locale = (locale_for_country(_proxy_country(account))
+                          or DEFAULT_LOCALE)
+            except Exception:  # noqa: BLE001
+                locale = "en_US"
+        return norm_locale(locale) or "en_US"
+
+    def _avatar_accept_language(self) -> str:
+        """Compatibility wrapper; every rupload uses the account device locale."""
+        from .geo_locale import accept_language_for
+        return accept_language_for(self._account_device_locale())
+
+    def _prepare_avatar_upload(self) -> None:
+        """Refresh IGT:2 routing state before native avatar uploads."""
+        language = self._avatar_accept_language()
+        self.headers["Accept-Language"] = language
+        try:
+            self.private.headers["Accept-Language"] = language
+        except Exception:  # noqa: BLE001
+            pass
+        if not self._has_active_igt2_authorization():
+            return
+        payload = self.get_current_user()
+        user = payload.get("user") if isinstance(payload, dict) else None
+        if not isinstance(user, dict) or not (user.get("pk") or user.get("username")):
+            raise RuntimeError(
+                "avatar session preflight did not confirm current_user")
+        # Native IGT:2 sessions may legitimately receive no claim header from
+        # current_user. The native fallback "0" is acceptable once the live
+        # response has confirmed the account.
+        claim = str(self._current_www_claim() or "0").strip() or "0"
+        self.headers["X-IG-WWW-Claim"] = claim
+        self.state["www_claim"] = claim
+        try:
+            self.private.headers["X-IG-WWW-Claim"] = claim
+        except Exception:  # noqa: BLE001
+            pass
 
     @staticmethod
     def _retry_context_params(num_step_manual_retry: int = 0) -> str:
@@ -3632,10 +4639,15 @@ class NativeIosClient:
         raw_body = str(getattr(response, "text", "") or "")
         full_endpoint = self.build_url(endpoint)
         try:
+            from . import http_log
+            safe_body = http_log.mask_secrets(raw_body, max_length=8192)
+        except Exception:  # noqa: BLE001
+            safe_body = "<response redacted>"
+        try:
             payload = response.json()
         except Exception:
             log.error("Native API HTTP %s POST %s · raw Instagram response=%s",
-                      status, endpoint, raw_body)
+                      status, endpoint, safe_body)
             raise
         if isinstance(payload, dict):
             from .engines.base import _has_challenge_response
@@ -3643,11 +4655,14 @@ class NativeIosClient:
             if (result_status in {"fail", "error"}
                     or _has_challenge_response(payload)):
                 log.error("Native API HTTP %s POST %s · raw Instagram response=%s",
-                          status, endpoint, raw_body or json.dumps(
-                              payload, ensure_ascii=False))
+                          status, endpoint, safe_body or "<empty>")
                 error = NativeHttpError(
                     response, f"rupload rejected at {full_endpoint}: "
-                    f"{raw_body[:300] or payload}")
+                    f"{safe_body[:300] or '<empty>'}")
+                try:
+                    error._kraken_rupload_endpoint = str(endpoint)
+                except Exception:  # noqa: BLE001
+                    pass
                 # Preserve the decoded payload as well as the response body.
                 # The classifier needs challenge.url even when a test or
                 # transport response has no textual JSON body.
@@ -3661,7 +4676,9 @@ class NativeIosClient:
     def _rupload_post_with_resume(self, url: str, media_bytes: bytes,
                                   headers: dict, *, segmented: bool = False,
                                   cookie_auth: bool = False,
-                                  cookie_values: dict | None = None):
+                                  cookie_values: dict | None = None,
+                                  auth_mode: str | None = None,
+                                  require_http_200: bool = False):
         """POST a validated bytes entity; GET only after transport break."""
         if isinstance(media_bytes, bytes):
             body = media_bytes
@@ -3670,7 +4687,9 @@ class NativeIosClient:
         else:
             raise TypeError("rupload body must be bytes-like, not a stream")
 
-        request_headers = dict(headers or {})
+        # Header-name updates on a resume must be case-insensitive; these
+        # dicts can contain lowercase `offset` from the native base headers.
+        request_headers = CaseInsensitiveDict(headers or {})
 
         def header_value(name):
             return next((value for key, value in request_headers.items()
@@ -3703,16 +4722,39 @@ class NativeIosClient:
         request_headers["Content-Length"] = str(body_size)
 
         def send(method, request_url, **request_kwargs):
+            selected_mode = str(auth_mode or "").strip().lower()
             if cookie_auth:
-                request_kwargs["_kraken_cookie_auth"] = True
-                request_kwargs["_kraken_cookie_values"] = cookie_values or {}
+                selected_mode = "cookie"
+            if selected_mode:
+                request_kwargs["_kraken_auth_mode"] = selected_mode
+            if selected_mode == "cookie" or cookie_auth:
+                request_kwargs["_kraken_cookie_values"] = (
+                    cookie_values if isinstance(cookie_values, dict)
+                    else self._route_cookie_values())
             return self.request(method, request_url, **request_kwargs)
+
+        def decode_upload_post(response):
+            if require_http_200:
+                try:
+                    status = int(getattr(response, "status_code", 0) or 0)
+                except (TypeError, ValueError):
+                    status = 0
+                if status != 200:
+                    error = NativeHttpError(
+                        response,
+                        f"rupload expected HTTP 200, received HTTP {status}")
+                    try:
+                        error._kraken_rupload_endpoint = str(url)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise error
+            return self._rupload_response_json(response, url)
 
         upload_error = None
         try:
             response = send("POST", url, data=body,
                             headers=request_headers)
-            return self._rupload_response_json(response, url)
+            return decode_upload_post(response)
         except Exception as exc:  # noqa: BLE001
             if not self._is_upload_network_interruption(exc):
                 raise
@@ -3720,7 +4762,7 @@ class NativeIosClient:
 
         # No preflight on a new upload. This GET is solely a resume probe after
         # a failed POST, so the server can tell us how many bytes it committed.
-        probe_headers = dict(request_headers)
+        probe_headers = request_headers.copy()
         probe_headers.pop("Content-Type", None)
         probe_headers.pop("Content-Length", None)
         probe_headers["Offset"] = "0"
@@ -3732,6 +4774,11 @@ class NativeIosClient:
         if offset is None:
             raise upload_error
         if offset == len(body):
+            # Avatar profile changes require a successful rupload POST response
+            # (HTTP 200) before the binding POST is sent. A resume GET cannot
+            # substitute for that acknowledgement.
+            if require_http_200:
+                raise upload_error
             # The original response may have been lost after the final byte.
             # Accept a completed GET payload only when it explicitly confirms
             # success; otherwise preserve the original transport exception.
@@ -3744,7 +4791,7 @@ class NativeIosClient:
                 pass
             raise upload_error
 
-        resume_headers = dict(request_headers)
+        resume_headers = request_headers.copy()
         resume_headers["Offset"] = str(offset)
         resume_headers["Content-Length"] = str(len(body) - offset)
         if segmented:
@@ -3756,32 +4803,10 @@ class NativeIosClient:
         response = send("POST", url,
                         data=body[offset:],
                         headers=resume_headers)
-        return self._rupload_response_json(response, url)
+        return decode_upload_post(response)
 
-    @staticmethod
-    def _is_login_required_video_rupload(exc: BaseException) -> bool:
-        """Whether first video rupload failed with a recoverable login 403."""
-        if not isinstance(exc, NativeHttpError):
-            return False
-        try:
-            from .engines.base import ErrorKind, classify_exception
-            if classify_exception(exc).kind in (
-                    ErrorKind.BANNED, ErrorKind.CHALLENGE):
-                return False
-        except Exception:  # noqa: BLE001
-            pass
-        response = getattr(exc, "response", None)
-        try:
-            status = int(getattr(response, "status_code", 0) or 0)
-        except (TypeError, ValueError):
-            status = 0
-        body = str(getattr(response, "text", "") or "")
-        text = f"{exc} {body}".lower()
-        return status == 403 and any(marker in text for marker in (
-            "login_required", "login required", "user_has_logged_out"))
-
-    def _current_user_live_for_cookie_fallback(self) -> str:
-        """Return the freshly confirmed current_user ID, or empty on failure."""
+    def _current_user_id_for_cookie_auth(self) -> str:
+        """Return a fresh current_user ID for a cookie-auth identity check."""
         now = time.time()
         try:
             checked_at = float(getattr(
@@ -3794,98 +4819,13 @@ class NativeIosClient:
         try:
             payload = self.get_current_user()
         except Exception as exc:  # noqa: BLE001
-            log.info("Native iOS cookie fallback skipped: current_user check failed (%s)",
+            log.info("Native iOS cookie auth check failed: current_user request (%s)",
                      type(exc).__name__)
             return ""
         user = payload.get("user") if isinstance(payload, dict) else None
         if not isinstance(user, dict) or not (user.get("pk") or user.get("username")):
             return ""
         return str(user.get("pk") or "").strip()
-
-    def _cookie_fallback_video_upload(self, upload_id: str, video_bytes: bytes,
-                                      waterfall_id: str, video_meta: dict,
-                                      original_error: BaseException):
-        """Retry one clean IGT:2 video 403 using this iOS transport and account cookies."""
-        if (not self._is_login_required_video_rupload(original_error)
-                or getattr(self, "_ios_cookie_fallback_attempted", False)
-                or getattr(self, "_ios_cookie_upload_mode", False)
-                or not self._has_active_igt2_authorization()):
-            return False, None
-        cookies = self._account_cookie_values()
-        if not cookies.get("sessionid"):
-            return False, None
-
-        # Do not retry a stale/expired account with its web cookies. The same
-        # NativeIosClient confirms current_user, using the still-active iOS TLS
-        # profile and sticky proxy, before switching authentication modes.
-        self._ios_cookie_fallback_attempted = True
-        live_user_id = self._current_user_live_for_cookie_fallback()
-        if not live_user_id:
-            return False, None
-        cookie_user_id = str(cookies.get("ds_user_id") or "").strip()
-        if not cookie_user_id:
-            try:
-                from .cookies import user_id as _cookie_user_id
-                cookie_user_id = str(_cookie_user_id(cookies) or "").strip()
-            except Exception:  # noqa: BLE001
-                cookie_user_id = ""
-        state = getattr(self, "state", {}) or {}
-        account = getattr(self, "account", {}) or {}
-        client_user_id = str(
-            getattr(self, "user_id", "")
-            or state.get("ds_user_id")
-            or account.get("ds_user_id")
-            or account.get("user_id")
-            or "").strip()
-        if (not cookie_user_id or cookie_user_id != live_user_id
-                or (client_user_id and client_user_id != live_user_id)):
-            log.warning(
-                "Native iOS cookie fallback skipped: current_user, client, "
-                "and account cookie identities do not match")
-            return False, None
-
-        body = (video_bytes if isinstance(video_bytes, bytes)
-                else bytes(video_bytes))
-        entity_name = f"{upload_id}_0_{int(time.time() * 1000)}"
-        meta = dict(video_meta or {})
-        duration_ms = int(meta.get("duration_ms")
-                          or round(float(meta.get("duration_sec") or 0) * 1000))
-        params = {
-            "media_type": "2",
-            "upload_id": str(upload_id),
-            "upload_media_height": str(meta.get("height") or 0),
-            "upload_media_width": str(meta.get("width") or 0),
-            "upload_media_duration_ms": str(duration_ms),
-            "is_clips_video": "1",
-            "is_unified_video": "1",
-            "xsharing_user_ids": "[]",
-            "retry_context": self._retry_context_params(),
-            "extract_audio_chunk": "0",
-        }
-        # The private i.instagram.com rupload contract is not publicly
-        # confirmed to accept a SHA-256 checksum. Do not infer checksum fields
-        # or headers from the separate Meta Graph API upload protocol.
-        fallback_headers = self._rupload_headers({
-            "X-Entity-Type": "video/mp4",
-            "X-Entity-Name": entity_name,
-            "X-Entity-Length": str(len(body)),
-            "Offset": "0",
-            "Segment-Start-Offset": "0",
-            "X_FB_VIDEO_WATERFALL_ID": str(waterfall_id or upload_id),
-            "X-Instagram-Rupload-Params": json.dumps(
-                params, separators=(",", ":")),
-            "Content-Type": "application/octet-stream",
-            "Content-Length": str(len(body)),
-        })
-        fallback_url = f"/rupload_igvideo/{entity_name}"
-        log.info("Native iOS video rupload: live current_user after IGT:2 "
-                 "403; retrying once in cookie-only mode")
-        result = self._rupload_post_with_resume(
-            fallback_url, body, fallback_headers, segmented=True,
-            cookie_auth=True, cookie_values=cookies)
-        self._ios_cookie_upload_mode = True
-        self._ios_cookie_upload_cookies = dict(cookies)
-        return True, result
 
     def upload_photo(self, entity_name, image_bytes, upload_id, video_meta=None):
         """
@@ -3901,13 +4841,14 @@ class NativeIosClient:
                   "upload_id": str(upload_id),
                   "image_compression": self._image_compression_params()}
         if reels_cover:
-            # The JPEG is a frame attached to a video (media_type 2), not an
-            # independent photo post. The native Reels flow ties it to the
-            # same upload ID and video dimensions.
+            # Keep Reels-only rupload fields off standalone photo/avatar
+            # uploads. A cover is a frame attached to a video (media_type 2)
+            # and shares the video upload ID and dimensions.
             params.update({
+                "retry_context": self._retry_context_params(),
+                "xsharing_user_ids": "[]",
                 "upload_media_width": str(meta.get("width") or 0),
                 "upload_media_height": str(meta.get("height") or 0),
-                "retry_context": self._retry_context_params(),
             })
         entity_name = str(entity_name)
         url = f"/rupload_igphoto/{entity_name}"
@@ -3922,8 +4863,15 @@ class NativeIosClient:
             "Content-Type": "application/octet-stream",
             "Content-Length": str(len(image_bytes)),
         })
-        return self._rupload_post_with_resume(
-            url, image_bytes, post_headers, segmented=False)
+        def send_with_mode(auth_mode):
+            return self._rupload_post_with_resume(
+                url, image_bytes, post_headers, segmented=False,
+                auth_mode=auth_mode,
+                cookie_values=(self._route_cookie_values()
+                              if auth_mode == "cookie" else None))
+
+        return self._call_with_auth_fallback(
+            "POST", url, send_with_mode)
 
     def upload_video(self, entity_name, video_bytes, upload_id, waterfall_id,
                      video_meta):
@@ -3942,6 +4890,7 @@ class NativeIosClient:
                   "upload_media_width": str(m.get("width") or 0),
                   "upload_media_duration_ms": str(ms),
                   "is_clips_video": "1",
+                  "is_unified_video": "1",
                   "xsharing_user_ids": "[]",
                   "retry_context": self._retry_context_params(),
                   "extract_audio_chunk": "0"}
@@ -3959,16 +4908,15 @@ class NativeIosClient:
             "Content-Type": "application/octet-stream",
             "Content-Length": str(len(video_bytes)),
         })
-        try:
+        def send_with_mode(auth_mode):
             return self._rupload_post_with_resume(
-                url, video_bytes, post_headers, segmented=True)
-        except Exception as exc:  # noqa: BLE001
-            used_fallback, fallback_result = self._cookie_fallback_video_upload(
-                str(upload_id), video_bytes, str(waterfall_id or upload_id),
-                m, exc)
-            if used_fallback:
-                return fallback_result
-            raise
+                url, video_bytes, post_headers, segmented=True,
+                auth_mode=auth_mode,
+                cookie_values=(self._route_cookie_values()
+                              if auth_mode == "cookie" else None))
+
+        return self._call_with_auth_fallback(
+            "POST", url, send_with_mode)
 
 
 
@@ -4055,18 +5003,26 @@ class NativeIosClient:
             payload = scrub_payload(payload)
         except Exception:  # noqa: BLE001
             pass
-        request_options = {
-            "_kraken_configure_upload_id": str(upload_id),
-        }
+        path = "/api/v1/media/configure_to_clips/?video=1"
+
+        def send_with_mode(auth_mode):
+            request_options = {
+                "_kraken_configure_upload_id": str(upload_id),
+                "_kraken_auth_mode": auth_mode or "igt2",
+            }
+            if auth_mode == "cookie":
+                request_options["_kraken_cookie_values"] = (
+                    self._route_cookie_values())
+            if force_igt2:
+                # Retain the compatibility probe while guaranteeing that the
+                # IGT:2 request cannot inherit cookies from the transport jar.
+                request_options["_kraken_no_cookie"] = True
+            return self._form(path, payload, request_options=request_options)
+
         if force_igt2:
-            # Exactly one caller-controlled probe can override the surrounding
-            # cookie-mode chain and suppress Cookie at both header and jar.
-            request_options.update({
-                "_kraken_cookie_auth": False,
-                "_kraken_no_cookie": True,
-            })
-        return self._form("/api/v1/media/configure_to_clips/?video=1",
-                          payload, request_options=request_options)
+            return send_with_mode("igt2")
+        return self._call_with_auth_fallback(
+            "POST", path, send_with_mode)
 
     def configure_photo(self, upload_id, caption, photo_meta=None, location=None):
         """Одиночный фото-пост: `POST /api/v1/media/configure/`."""
@@ -4161,38 +5117,127 @@ class NativeIosClient:
         response = self.get_current_user()  # GET current_user/?edit=true
         user = response.get("user") if isinstance(response, dict) else {}
         user = user if isinstance(user, dict) else {}
-        return {key: str(user.get(key) or "")
-                for key in ("first_name", "username", "email", "phone_number",
-                            "biography", "external_url")
-                if key in user}
+        fields = ("username", "first_name", "biography", "external_url",
+                  "email", "phone_number", "gender")
+        # Instagram may omit first_name while still returning full_name. Keep
+        # every other edit_profile field strict, but resolve this one from the
+        # full name (or an empty string if neither value is available).
+        required_fields = tuple(key for key in fields if key != "first_name")
+        missing = [key for key in required_fields if key not in user]
+        if missing:
+            # Never turn an omitted response field into an empty form value:
+            # edit_profile may interpret that as a request to erase it.
+            raise RuntimeError(
+                "current_user/?edit=true omitted required profile fields: "
+                + ", ".join(missing))
+
+        first_name = user.get("first_name")
+        if not str(first_name or "").strip():
+            full_name = user.get("full_name")
+            if str(full_name or "").strip():
+                first_name = full_name
+                log.info(
+                    "Native iOS profile edit: current_user first_name was "
+                    "missing or empty; using full_name fallback")
+            else:
+                first_name = ""
+                log.info(
+                    "Native iOS profile edit: current_user first_name and "
+                    "full_name were missing or empty; using empty first_name")
+
+        result = {key: str(user[key] if user[key] is not None else "")
+                  for key in required_fields}
+        result["first_name"] = str(first_name if first_name is not None else "")
+        return result
+
+    def _account_edit_headers(self) -> dict[str, str]:
+        """Build the routing headers required by native edit_profile POSTs."""
+        sources = (
+            getattr(self, "headers", None),
+            getattr(self, "state", None),
+            getattr(self, "account", None),
+            getattr(self, "uuids", None),
+        )
+
+        def value_for(*names: str) -> str:
+            wanted = {str(name).strip().lower() for name in names}
+            for source in sources:
+                if not hasattr(source, "items"):
+                    continue
+                for key, value in source.items():
+                    if (str(key).strip().lower() in wanted
+                            and str(value or "").strip()):
+                        return str(value).strip()
+            return ""
+
+        ds_user_id = (value_for("ig-u-ds-user-id", "ds_user_id", "user_id")
+                      or str(getattr(self, "_kraken_current_user_id", "")
+                             or getattr(self, "user_id", "") or "").strip())
+        session_headers = {
+            "ig-u-rur": value_for("ig-u-rur", "rur"),
+            "ig-u-ds-user-id": ds_user_id,
+            "X-MID": value_for("X-MID", "mid"),
+            # Native IGT:2 sessions allow the protocol fallback "0" when the
+            # live current_user response did not issue a claim.
+            "X-IG-WWW-Claim": self._current_www_claim(),
+        }
+        missing = [name for name in ("ig-u-rur", "ig-u-ds-user-id", "X-MID")
+                   if not session_headers[name]]
+        if missing:
+            raise RuntimeError(
+                "Native iOS edit_profile blocked: missing required session "
+                "headers " + ", ".join(missing))
+        return session_headers
 
     def account_edit(self, **fields):
+        updates = dict(fields or {})
+        if not updates:
+            log.info("Native iOS profile edit skipped: no fields requested")
+            return {"status": "ok", "skipped": True}
+
         u = dict(self.uuids)
         payload = self._current_edit_fields()
-        updates = dict(fields or {})
-        biography_matches = (
-            "biography" in updates and "biography" in payload
-            and str(updates.get("biography") or "") == payload["biography"])
-        other_fields_match = all(
-            key == "biography" or
-            (key in payload and str(value or "") == payload[key])
-            for key, value in updates.items())
-        if biography_matches and other_fields_match:
-            log.info("Native iOS profile edit skipped: biography unchanged")
+        if all(
+                key in payload
+                and str(value if value is not None else "") == payload[key]
+                for key, value in updates.items()):
+            log.info("Native iOS profile edit skipped: requested values unchanged")
             return {"status": "ok", "skipped": True}
+
         payload.update(updates)
         payload.setdefault("_uid", str(self.user_id or u.get("ds_user_id") or ""))
         payload.setdefault("_uuid", str(u.get("device_id") or ""))
         payload.setdefault("device_id", str(u.get("phone_id") or u.get("device_id") or ""))
-        return self._form("/api/v1/accounts/edit_profile/", payload)
+        return self._form("/api/v1/accounts/edit_profile/", payload,
+                           headers=self._account_edit_headers())
 
     def set_biography(self, biography):
         """Compatibility alias for the native edit_profile biography update."""
         return self.account_edit(biography=str(biography or ""))
 
-    def upload_avatar(self, image_bytes, upload_id, *, width=0, height=0):
+    def upload_avatar(self, image_bytes, upload_id, *, width=0, height=0,
+                      retry_context=None, xsharing_user_ids=None):
         """Upload one profile photo with the native iOS media_type=1 flow."""
         upload_id = str(upload_id or int(time.time() * 1000))
+        if retry_context is None:
+            retry_context_value = self._retry_context_params()
+        elif isinstance(retry_context, str):
+            retry_context_value = retry_context
+        else:
+            retry_context_value = json.dumps(
+                retry_context, separators=(",", ":"))
+        if xsharing_user_ids is None:
+            xsharing_user_ids_value = "[]"
+        elif isinstance(xsharing_user_ids, str):
+            xsharing_user_ids_value = xsharing_user_ids
+        else:
+            xsharing_user_ids_value = json.dumps(
+                xsharing_user_ids, separators=(",", ":"))
+        # Refresh account-bound routing headers immediately before the first
+        # upload POST. This GET captures x-ig-set-www-claim and ig-set-u-rur;
+        # when no fresh claim is returned, confirmed IGT:2 may use the native
+        # default claim "0".
+        self._prepare_avatar_upload()
         entity_name = f"{upload_id}_0_{uuid.uuid4().hex[:12]}"
         params = {
             "media_type": "1",
@@ -4200,6 +5245,8 @@ class NativeIosClient:
             "upload_media_height": str(int(height or 0)),
             "upload_media_width": str(int(width or 0)),
             "image_compression": self._image_compression_params(),
+            "retry_context": retry_context_value,
+            "xsharing_user_ids": xsharing_user_ids_value,
         }
         url = f"/rupload_igphoto/{entity_name}"
         headers = self._rupload_headers({
@@ -4212,11 +5259,20 @@ class NativeIosClient:
                 params, separators=(",", ":")),
             "Content-Type": "application/octet-stream",
             "Content-Length": str(len(image_bytes)),
-        })
-        return self._rupload_post_with_resume(
-            url, image_bytes, headers, segmented=False)
+        }, account_locale=True)
+        def send_with_mode(auth_mode):
+            return self._rupload_post_with_resume(
+                url, image_bytes, headers, segmented=False,
+                auth_mode=auth_mode,
+                cookie_values=(self._route_cookie_values()
+                              if auth_mode == "cookie" else None),
+                require_http_200=True)
 
-    def change_profile_picture(self, image_bytes, upload_id):
+        return self._call_with_auth_fallback(
+            "POST", url, send_with_mode)
+
+    def change_profile_picture(self, image_bytes, upload_id, *,
+                               retry_context=None, xsharing_user_ids=None):
         """Upload the avatar, then bind the same upload_id to the profile."""
         upload_id = str(upload_id or int(time.time() * 1000))
         try:
@@ -4227,7 +5283,9 @@ class NativeIosClient:
         except Exception:  # noqa: BLE001
             width = height = 0
         upload_result = self.upload_avatar(
-            image_bytes, upload_id, width=width, height=height)
+            image_bytes, upload_id, width=width, height=height,
+            retry_context=retry_context,
+            xsharing_user_ids=xsharing_user_ids)
         if (isinstance(upload_result, dict)
                 and str(upload_result.get("status") or "").lower() == "fail"):
             raise RuntimeError(f"rupload_igphoto rejected avatar: {upload_result}")
