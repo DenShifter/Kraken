@@ -67,33 +67,44 @@ def read_version() -> str:
 
 
 def write_build_info(version: str) -> Path:
-    """Write source identity into the Windows app bundle before PyInstaller."""
-    git_hash = "unknown"
+    """Write build metadata that the frozen application can include.
+
+    Git commands are deliberately local-only: release builds record the
+    exact commit and whether the checkout contained source changes without
+    requiring network access or making a missing Git executable fatal.
+    """
+    git_hash = ""
     tree_state = "unknown"
     try:
         head = subprocess.run(
             ["git", "rev-parse", "--short=12", "HEAD"], cwd=str(ROOT),
             **no_console_kwargs(
-                capture_output=True, text=True, timeout=3, check=False))
+                capture_output=True, text=True, timeout=2, check=False))
         if head.returncode == 0:
-            git_hash = str(head.stdout or "").strip()[:12] or "unknown"
-            status = subprocess.run(
-                ["git", "status", "--porcelain", "--untracked-files=all"],
-                cwd=str(ROOT), **no_console_kwargs(
-                    capture_output=True, text=True, timeout=3, check=False))
-            if status.returncode == 0:
-                tree_state = "dirty" if str(status.stdout or "").strip() else "clean"
+            git_hash = str(head.stdout or "").strip()[:12]
     except (OSError, subprocess.SubprocessError):
         pass
 
-    DIST.mkdir(parents=True, exist_ok=True)
-    output = DIST / "kraken_build_info.json"
-    output.write_text(json.dumps({
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=str(ROOT), **no_console_kwargs(
+                capture_output=True, text=True, timeout=3, check=False))
+        if status.returncode == 0:
+            tree_state = "dirty" if str(status.stdout or "").strip() else "clean"
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    metadata = {
         "git_hash": git_hash,
         "tree_state": tree_state,
         "built_at": _now_iso(),
         "version": str(version),
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    }
+    DIST.mkdir(parents=True, exist_ok=True)
+    output = DIST / "kraken_build_info.json"
+    output.write_text(json.dumps(metadata, ensure_ascii=False, indent=2),
+                      encoding="utf-8")
     return output
 
 
@@ -118,11 +129,12 @@ def copy_program_files() -> None:
         encoding="utf-8")
 
 
-def build_executables() -> None:
+def build_executables(version: str | None = None) -> None:
     import importlib.util
     if importlib.util.find_spec("PyInstaller") is None:
         fail("PyInstaller не установлен: pip install pyinstaller")
     prepare_brand()
+    write_build_info(version or read_version())
 
     py = sys.executable
     # --specpath с .spec не сочетается (это опция makespec), поэтому спеки
@@ -285,8 +297,7 @@ def run_step(step: str, version: str) -> None:
     # копирует в неё собранный exe, и без папки падает shutil.copy2
     APP.mkdir(parents=True, exist_ok=True)
     if step == "pyinstaller":
-        write_build_info(version)
-        build_executables()
+        build_executables(version)
     elif step == "files":
         copy_program_files()
     elif step == "zip":
@@ -325,10 +336,9 @@ def main() -> int:
     if DIST.exists():
         shutil.rmtree(DIST)
     APP.mkdir(parents=True)
-    write_build_info(version)
 
     print("\n[1/5] PyInstaller: KRAKEN.exe + KRAKENUpdater.exe")
-    build_executables()
+    build_executables(version)
 
     print("\n[2/5] Program files (web, scripts, docs)")
     copy_program_files()
