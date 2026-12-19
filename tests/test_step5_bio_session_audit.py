@@ -251,6 +251,67 @@ class Step5BioSessionAuditTests(unittest.TestCase):
                         messages)
         self.assertTrue(any("био обновлено" in msg for msg in messages), messages)
 
+    def test_avatar_http_400_stops_the_rest_of_profile_edits(self):
+        acc = self._account("avatar-400-profile")
+        avatar_dir = self.root / "avatar-400"
+        avatar_dir.mkdir()
+        (avatar_dir / "avatar.jpg").write_bytes(b"fake image")
+        response = SimpleNamespace(
+            status_code=400, reason="Bad Request",
+            url="https://i.instagram.com/api/v1/accounts/"
+                "change_profile_picture/",
+            text='{"status":"fail","message":"invalid upload"}')
+        rejected = NativeHttpError(response)
+        preset = {
+            "id": 0, "avatar_on": 1, "avatar_folder": str(avatar_dir),
+            "profile_name_on": 1, "profile_name_template": "New Name",
+            "bio_on": 1, "bio_mode": "template", "bio_template": "new bio",
+        }
+        engine = SimpleNamespace(
+            change_avatar=Mock(side_effect=rejected),
+            change_name=Mock(return_value=True),
+            change_bio=Mock(return_value=True),
+        )
+
+        self.runner._profile_prepare(engine, acc, preset, jid=0)
+
+        engine.change_avatar.assert_called_once()
+        engine.change_name.assert_not_called()
+        engine.change_bio.assert_not_called()
+        messages = [row["message"] for row in self.store.steps(
+            account_id=acc["id"], limit=100)]
+        self.assertTrue(any(
+            "change_profile_picture отклонён HTTP 400" in message
+            and "остальные изменения профиля пропущены" in message
+            for message in messages), messages)
+
+    def test_avatar_to_edit_profile_has_random_five_to_fifteen_second_pause(self):
+        acc = self._account("avatar-profile-pause")
+        avatar_dir = self.root / "avatar-pause"
+        avatar_dir.mkdir()
+        (avatar_dir / "avatar.jpg").write_bytes(b"fake image")
+        events = []
+        engine = SimpleNamespace(
+            change_avatar=lambda _path: events.append("avatar") or True,
+            change_bio=lambda _bio: events.append("edit_profile") or True,
+        )
+        preset = {
+            "id": 0, "avatar_on": 1, "avatar_folder": str(avatar_dir),
+            "bio_on": 1, "bio_mode": "template", "bio_template": "new bio",
+        }
+
+        def interruptible_pause(delay, _should_stop):
+            events.append(("pause", delay))
+            return True
+
+        with patch("kraken.worker.random.uniform", return_value=9.5) as choose, \
+                patch("kraken.worker.interruptible_wait",
+                      side_effect=interruptible_pause):
+            self.runner._profile_prepare(engine, acc, preset, jid=0)
+
+        choose.assert_called_once_with(5.0, 15.0)
+        self.assertEqual(events, ["avatar", ("pause", 9.5), "edit_profile"])
+
     def test_profile_actions_log_empty_avatar_folder_and_bio_template(self):
         acc = self._account("empty-profile")
         preset_id = self.store.add_preset(

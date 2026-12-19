@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 from kraken.egress_locale import (  # noqa: E402
     EgressLocaleResolver,
     apply_profile_to_client,
+    manual_overrides,
     timezone_offset_for_iana,
 )
 from kraken.engines.api_engine import ApiEngine  # noqa: E402
@@ -112,6 +113,41 @@ class EgressLocaleResolverTests(unittest.TestCase):
         self.assertEqual(fallback["tz_offset_source"], "fallback")
         self.assertEqual(fallback["source"], "fallback")
         self.assertIn("GeoIP lookup failed", fallback["warning"])
+
+    def test_imported_ios_meta_timezone_precedes_geo_but_manual_override_wins(self):
+        winter = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        account = {"ios_meta_json": json.dumps({
+            "timezone_offset": "-21600"})}
+        overrides = manual_overrides({}, account)
+        self.assertEqual(overrides["session_timezone_offset"], "-21600")
+
+        resolver = EgressLocaleResolver()
+        imported = resolver.resolve(
+            geo_result("198.51.100.29", "UA", "Europe/Kyiv"),
+            session_timezone_offset=overrides["session_timezone_offset"],
+            at=winter)
+        self.assertEqual(imported["iana_tz"], "Europe/Kyiv")
+        self.assertEqual(imported["tz_offset_sec"], -21600)
+        self.assertEqual(imported["tz_offset_source"], "ios_meta_json")
+
+        manual = resolver.resolve(
+            geo_result("198.51.100.29", "UA", "Europe/Kyiv"),
+            manual_timezone_offset=3600,
+            session_timezone_offset=overrides["session_timezone_offset"],
+            at=winter)
+        self.assertEqual(manual["tz_offset_sec"], 3600)
+        self.assertEqual(manual["tz_offset_source"], "manual")
+
+        zero_override = manual_overrides(
+            {"timezone_offset_override": 0}, account)
+        self.assertEqual(zero_override["timezone_offset"], 0)
+        zero = resolver.resolve(
+            geo_result("198.51.100.29", "UA", "Europe/Kyiv"),
+            manual_timezone_offset=zero_override["timezone_offset"],
+            session_timezone_offset=overrides["session_timezone_offset"],
+            at=winter)
+        self.assertEqual(zero["tz_offset_sec"], 0)
+        self.assertEqual(zero["tz_offset_source"], "manual")
 
     def test_zoneinfo_offsets_follow_winter_and_summer_dst(self):
         winter = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)

@@ -43,6 +43,7 @@ import copy
 import logging
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -67,12 +68,11 @@ def _safe_log_text(value, *, max_length: int = 8192) -> str:
 FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=UTF-8"
 
 # Authentication policy for the Native iOS media pipeline. The order is the
-# preferred order, not a session-wide mode: ruploads prefer the account Cookie
-# (including sessionid), while clips finalization prefers its IGT:2 bearer.
-# Rupload Cookie auth is gated by live current_user/account identity matching;
-# if no sessionid is available, IGT:2 is the first available-mode caveat.
-# Each routed operation may try the other mode once after the error classes
-# described below. Unrelated API requests are deliberately unaffected.
+# preferred order, not a session-wide mode: generic photo/video ruploads prefer
+# account Cookie auth, while avatar upload explicitly pins IGT:2 in
+# upload_avatar(). Clips finalization also prefers IGT:2. Cookie auth remains
+# gated by live current_user/account identity matching; unrelated API requests
+# are deliberately unaffected.
 _NATIVE_AUTH_MODE_ROUTING = (
     ("/rupload_igphoto/", {
         "modes": ("cookie", "igt2"),
@@ -947,9 +947,10 @@ class IosResponse:
         safe_content_type = _safe_log_text(content_type, max_length=160)
         try:
             from . import http_log
-            if http_log.is_current_user_edit_url(self.url):
+            if http_log.is_profile_edit_url(self.url):
                 safe_body = json.dumps(
-                    http_log.current_user_edit_summary(self.decoded_body),
+                    http_log.profile_edit_response_summary(
+                        self.decoded_body, url=self.url),
                     ensure_ascii=False, separators=(",", ":"))
             else:
                 safe_body = _safe_log_text(self.decoded_body[:500], max_length=500)
@@ -1412,9 +1413,12 @@ class IosSession:
                     response_headers)
                 response_values = header_summary["response_header_values"]
                 detail_body = body
-                if (http_log.is_current_user_edit_url(final_url)
-                        or http_log.is_current_user_edit_url(url)):
-                    detail_body = http_log.current_user_edit_summary(body)
+                if (http_log.is_profile_edit_url(final_url)
+                        or http_log.is_profile_edit_url(url)):
+                    profile_url = (final_url if http_log.is_profile_edit_url(final_url)
+                                   else url)
+                    detail_body = http_log.profile_edit_response_summary(
+                        body, url=profile_url)
                 elif int(status or 0) >= 400:
                     detail_body = http_log.mask_trace_text(body)
                 context = {
@@ -1564,11 +1568,12 @@ class NativeHttpError(RuntimeError):
             body = str(getattr(response, "text", "") or "")[:300]
             try:
                 from . import http_log
-                if http_log.is_current_user_edit_url(
-                        str(getattr(response, "url", "") or "")):
+                response_url = str(getattr(response, "url", "") or "")
+                if http_log.is_profile_edit_url(response_url):
                     body = json.dumps(
-                        http_log.current_user_edit_summary(
-                            str(getattr(response, "text", "") or "")),
+                        http_log.profile_edit_response_summary(
+                            str(getattr(response, "text", "") or ""),
+                            url=response_url),
                         ensure_ascii=False, separators=(",", ":"))
             except Exception:  # noqa: BLE001
                 body = "<profile response omitted>"
@@ -3737,9 +3742,10 @@ class NativeIosClient:
         # masks the response without this display cap.
         try:
             from . import http_log
-            if http_log.is_current_user_edit_url(url):
+            if http_log.is_profile_edit_url(url):
                 safe_response_body = json.dumps(
-                    http_log.current_user_edit_summary(raw_response_body),
+                    http_log.profile_edit_response_summary(
+                        raw_response_body, url=url),
                     ensure_ascii=False, separators=(",", ":"))
             else:
                 safe_response_body = http_log.mask_secrets(
@@ -3838,9 +3844,10 @@ class NativeIosClient:
             if _has_challenge_response(payload):
                 try:
                     from . import http_log as _http_log
-                    if _http_log.is_current_user_edit_url(url):
+                    if _http_log.is_profile_edit_url(url):
                         safe_payload = json.dumps(
-                            _http_log.current_user_edit_summary(response.text),
+                            _http_log.profile_edit_response_summary(
+                                response.text, url=url),
                             ensure_ascii=False, separators=(",", ":"))
                     else:
                         safe_payload = _http_log.mask_trace_text(payload)
@@ -4096,6 +4103,7 @@ class NativeIosClient:
         except Exception:  # noqa: BLE001
             outgoing = ""
         raw_response_body = str(getattr(response, "text", "") or "")
+        response_url = str(getattr(response, "url", "") or url)
         try:
             response_status = int(getattr(response, "status_code", 0) or 0)
         except (TypeError, ValueError):
@@ -4103,10 +4111,21 @@ class NativeIosClient:
         full_failure = (response_status >= 400
                         or response_status in {301, 302, 303, 307, 308})
         try:
-            safe_response_body = (http_log_module.mask_secrets(
-                raw_response_body,
-                max_length=None if full_failure else 8192)
-                if http_log_module else "<response redacted>")
+            if (http_log_module
+                    and (http_log_module.is_profile_edit_url(response_url)
+                         or http_log_module.is_profile_edit_url(url))):
+                profile_url = (response_url
+                               if http_log_module.is_profile_edit_url(response_url)
+                               else url)
+                safe_response_body = json.dumps(
+                    http_log_module.profile_edit_response_summary(
+                        raw_response_body, url=profile_url),
+                    ensure_ascii=False, separators=(",", ":"))
+            else:
+                safe_response_body = (http_log_module.mask_secrets(
+                    raw_response_body,
+                    max_length=None if full_failure else 8192)
+                    if http_log_module else "<response redacted>")
         except Exception:  # noqa: BLE001
             safe_response_body = "<response redacted>"
         # Secondary human-readable TLS summary only: its body is deliberately
@@ -4361,6 +4380,15 @@ class NativeIosClient:
             locale_values = {"X-IG-Timezone-Offset": "0"}
         state = getattr(self, "state", {}) or {}
         account = getattr(self, "account", {}) or {}
+        private_headers = CaseInsensitiveDict(
+            getattr(getattr(self, "private", None), "headers", {}) or {})
+        # Startup resolves one authoritative profile before NativeIosClient
+        # hydration and stores it on the client. Reuse that exact offset rather
+        # than re-reading account metadata here: the API header and account dump
+        # may have arrived from different generations of a saved session.
+        profile = getattr(self, "_kraken_egress_locale_profile", {}) or {}
+        resolved_timezone = (profile.get("tz_offset_sec")
+                             if isinstance(profile, dict) else None)
         saved_timezone = ""
         try:
             from . import ios_session as _ios_session
@@ -4369,10 +4397,13 @@ class NativeIosClient:
                     "timezone_offset") or "").strip()
         except Exception:  # noqa: BLE001
             pass
+        active_timezone = (base.get("X-IG-Timezone-Offset")
+                           or private_headers.get("X-IG-Timezone-Offset"))
         timezone_offset = next((str(value).strip() for value in (
+            resolved_timezone,
             saved_timezone,
             state.get("timezone_offset"),
-            base.get("X-IG-Timezone-Offset"),
+            active_timezone,
         ) if value is not None and str(value).strip()), "")
         if not timezone_offset:
             timezone_offset = locale_values.get("X-IG-Timezone-Offset", "0")
@@ -5132,22 +5163,39 @@ class NativeIosClient:
                 + ", ".join(missing))
 
         first_name = user.get("first_name")
-        if not str(first_name or "").strip():
+        first_name_text = str(first_name or "").strip()
+        # Some current_user/edit responses serialize an absent display name as
+        # the literal sentinel "missing". It is not a profile value and must
+        # never be echoed back in a signed edit_profile form.
+        if (not first_name_text
+                or first_name_text.lower() == "missing"):
             full_name = user.get("full_name")
-            if str(full_name or "").strip():
+            full_name_text = str(full_name or "").strip()
+            if full_name_text and full_name_text.lower() != "missing":
                 first_name = full_name
                 log.info(
                     "Native iOS profile edit: current_user first_name was "
                     "missing or empty; using full_name fallback")
             else:
-                first_name = ""
+                first_name = None
                 log.info(
                     "Native iOS profile edit: current_user first_name and "
-                    "full_name were missing or empty; using empty first_name")
+                    "full_name were missing or empty; omitting first_name")
 
-        result = {key: str(user[key] if user[key] is not None else "")
-                  for key in required_fields}
-        result["first_name"] = str(first_name if first_name is not None else "")
+        # Preserve real, non-empty profile values so the endpoint does not
+        # erase them, but don't turn absent/null/empty response fields into
+        # destructive empty-string form values. Explicit caller updates are
+        # applied later and may intentionally clear a field.
+        result = {}
+        for key in required_fields:
+            value = user[key]
+            if value is None:
+                continue
+            text = str(value)
+            if text.strip():
+                result[key] = text
+        if first_name is not None and str(first_name).strip():
+            result["first_name"] = str(first_name)
         return result
 
     def _account_edit_headers(self) -> dict[str, str]:
@@ -5205,9 +5253,15 @@ class NativeIosClient:
             return {"status": "ok", "skipped": True}
 
         payload.update(updates)
-        payload.setdefault("_uid", str(self.user_id or u.get("ds_user_id") or ""))
-        payload.setdefault("_uuid", str(u.get("device_id") or ""))
-        payload.setdefault("device_id", str(u.get("phone_id") or u.get("device_id") or ""))
+        uid = str(self.user_id or u.get("ds_user_id") or "").strip()
+        device_uuid = str(u.get("device_id") or "").strip()
+        phone_device_id = str(u.get("phone_id") or u.get("device_id") or "").strip()
+        if uid:
+            payload.setdefault("_uid", uid)
+        if device_uuid:
+            payload.setdefault("_uuid", device_uuid)
+        if phone_device_id:
+            payload.setdefault("device_id", phone_device_id)
         return self._form("/api/v1/accounts/edit_profile/", payload,
                            headers=self._account_edit_headers())
 
@@ -5260,16 +5314,13 @@ class NativeIosClient:
             "Content-Type": "application/octet-stream",
             "Content-Length": str(len(image_bytes)),
         }, account_locale=True)
-        def send_with_mode(auth_mode):
-            return self._rupload_post_with_resume(
-                url, image_bytes, headers, segmented=False,
-                auth_mode=auth_mode,
-                cookie_values=(self._route_cookie_values()
-                              if auth_mode == "cookie" else None),
-                require_http_200=True)
-
-        return self._call_with_auth_fallback(
-            "POST", url, send_with_mode)
+        # Avatar upload belongs to the same native IGT:2 session as its
+        # /api/v1/accounts/change_profile_picture binding request. Bypass the
+        # generic cookie-first rupload fallback here only; Reels covers and
+        # other photo/video uploads keep their established route policy.
+        return self._rupload_post_with_resume(
+            url, image_bytes, headers, segmented=False,
+            auth_mode="igt2", require_http_200=True)
 
     def change_profile_picture(self, image_bytes, upload_id, *,
                                retry_context=None, xsharing_user_ids=None):
@@ -5286,17 +5337,27 @@ class NativeIosClient:
             image_bytes, upload_id, width=width, height=height,
             retry_context=retry_context,
             xsharing_user_ids=xsharing_user_ids)
-        if (isinstance(upload_result, dict)
-                and str(upload_result.get("status") or "").lower() == "fail"):
+        upload_status = (str(upload_result.get("status") or "").lower()
+                         if isinstance(upload_result, dict) else "")
+        if upload_status in {"fail", "error"}:
             raise RuntimeError(f"rupload_igphoto rejected avatar: {upload_result}")
+
+        # Instagram needs a short propagation window after rupload before the
+        # same upload_id is bound to the profile. Keep this delay specific to
+        # avatar setup; Reels cover/video upload timing is unchanged.
+        time.sleep(random.uniform(1.0, 3.0))
+
         u = dict(self.uuids)
-        payload = {
-            "use_fbuploader": "true",
-            "upload_id": upload_id,
-            "_uid": str(self.user_id or u.get("ds_user_id") or ""),
-            "_uuid": str(u.get("device_id") or ""),
-            "device_id": str(u.get("phone_id") or u.get("device_id") or ""),
-        }
+        payload = {"use_fbuploader": "true", "upload_id": upload_id}
+        native_uid = str(self.user_id or u.get("ds_user_id") or "").strip()
+        device_uuid = str(u.get("device_id") or "").strip()
+        phone_device_id = str(u.get("phone_id") or u.get("device_id") or "").strip()
+        if native_uid:
+            payload["_uid"] = native_uid
+        if device_uuid:
+            payload["_uuid"] = device_uuid
+        if phone_device_id:
+            payload["device_id"] = phone_device_id
         try:
             from .ios_upload import scrub_payload
             payload = scrub_payload(payload)

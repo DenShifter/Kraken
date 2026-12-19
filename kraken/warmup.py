@@ -379,6 +379,7 @@ class IosWarmupEngine:
             pk = self._media_pk(media)
             if not pk:
                 continue
+            seen_succeeded = False
             try:
                 view_seconds = random.uniform(vmin, vmax)
                 duration = float(media.get("video_duration") or
@@ -391,7 +392,8 @@ class IosWarmupEngine:
                 # interval for sequential write_seen_state calls.
                 self._wait_for_next_seen(vmin, vmax)
                 self.stats["reels"] += 1
-                self._write_seen_state(pk, int(view_seconds * 1000))
+                seen_succeeded = self._write_seen_state(
+                    pk, int(view_seconds * 1000))
             except EngineError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -400,6 +402,8 @@ class IosWarmupEngine:
 
             if like_pct and random.random() * 100 < like_pct:
                 try:
+                    if seen_succeeded:
+                        self._pause(2.0, 5.0)
                     result = self._post_form(f"media/{pk}/like/",
                                              {"media_id": pk})
                     if str(result.get("status") or "").lower() == "ok":

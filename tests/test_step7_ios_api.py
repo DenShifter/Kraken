@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -268,7 +268,9 @@ class Step7IosApiTests(unittest.TestCase):
             engine.cl = client
             engine.save = Mock()
 
-            self.assertTrue(engine.change_avatar(source))
+            with patch("kraken.tls.time.sleep"), \
+                    patch("kraken.tls.random.uniform", return_value=2.0):
+                self.assertTrue(engine.change_avatar(source))
             calls = client.private.calls
             self.assertEqual(len(calls), 3, calls)
             init_get, rupload, change = calls
@@ -276,6 +278,9 @@ class Step7IosApiTests(unittest.TestCase):
             self.assertIn("/accounts/current_user/", init_get["url"])
             self.assertEqual(rupload["method"], "POST")
             self.assertIn("/rupload_igphoto/", rupload["url"])
+            self.assertTrue(header(rupload, "Authorization").startswith(
+                "Bearer IGT:2:"))
+            self.assertEqual(header(rupload, "Cookie"), "")
             params = json.loads(rupload["headers"]["X-Instagram-Rupload-Params"])
             self.assertEqual(params["media_type"], "1")
             self.assertTrue(params["upload_id"])
@@ -339,9 +344,9 @@ class Step7IosApiTests(unittest.TestCase):
         self.assertEqual(header(calls[1], "X-IG-WWW-Claim"),
                          "hmac.profile-claim")
 
-    def test_bio_update_uses_full_name_when_current_user_omits_first_name(self):
-        profile = {key: value for key, value in PROFILE.items()
-                   if key != "first_name"}
+    def test_bio_update_uses_full_name_for_literal_missing_first_name(self):
+        profile = dict(PROFILE)
+        profile["first_name"] = "missing"
         profile["full_name"] = "Ada Lovelace"
 
         def respond(method, url, kwargs):
@@ -367,6 +372,25 @@ class Step7IosApiTests(unittest.TestCase):
         self.assertTrue(any(
             "first_name was missing or empty; using full_name fallback" in line
             for line in captured.output), captured.output)
+
+    def test_edit_profile_omits_missing_first_name_and_empty_unchanged_fields(self):
+        profile = dict(PROFILE)
+        profile.update({"first_name": "missing", "external_url": "",
+                        "phone_number": ""})
+        client = make_client(
+            lambda method, _url, _kwargs: FakeResponse({"user": profile})
+            if method == "GET" else FakeResponse({"status": "ok"}))
+
+        result = client.account_edit(biography="new bio")
+
+        self.assertEqual(result, {"status": "ok"})
+        signed = parse_qs(client.private.calls[-1]["data"])["signed_body"][0]
+        payload = json.loads(signed.split(".", 1)[1])
+        self.assertEqual(payload["biography"], "new bio")
+        self.assertNotIn("first_name", payload)
+        self.assertNotIn("external_url", payload)
+        self.assertNotIn("phone_number", payload)
+        self.assertNotIn("", payload.values())
 
     def test_account_edit_without_requested_fields_does_not_make_requests(self):
         client = make_client()

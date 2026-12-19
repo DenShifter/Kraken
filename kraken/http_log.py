@@ -1027,6 +1027,21 @@ def is_current_user_edit_url(url: str) -> bool:
         return False
 
 
+def is_edit_profile_url(url: str) -> bool:
+    """True for the profile-value-bearing accounts/edit_profile endpoint."""
+    try:
+        parsed = urlsplit(str(url or ""))
+        path = (parsed.path or "").lower().rstrip("/")
+        return path.endswith("/accounts/edit_profile")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def is_profile_edit_url(url: str) -> bool:
+    """True for either private profile read/write response endpoint."""
+    return is_current_user_edit_url(url) or is_edit_profile_url(url)
+
+
 def _json_parse(body):
     if isinstance(body, (dict, list)):
         return body
@@ -1102,6 +1117,14 @@ def current_user_edit_summary(body) -> dict:
     }
 
 
+def profile_edit_response_summary(body, *, url: str = "") -> dict:
+    """Summarize either profile endpoint without logging any profile values."""
+    summary = current_user_edit_summary(body)
+    if is_edit_profile_url(url):
+        summary["body_kind"] = "edit_profile_response"
+    return summary
+
+
 def _request_safe_body_values(payload) -> dict[str, str]:
     values = {}
 
@@ -1167,8 +1190,8 @@ def trace_http_response(request_id: str, method: str, requested_url: str, *,
     body_text = (body.decode("utf-8", "replace") if isinstance(body, bytes)
                  else str(body or ""))
     response_url = str(final_url or requested_url or "")
-    is_profile_edit = is_current_user_edit_url(
-        response_url) or is_current_user_edit_url(requested_url)
+    is_profile_edit = (is_profile_edit_url(response_url)
+                       or is_profile_edit_url(requested_url))
     payload = _json_parse(body_text)
     semantic_error = False
     if isinstance(payload, dict):
@@ -1203,7 +1226,9 @@ def trace_http_response(request_id: str, method: str, requested_url: str, *,
                   if error else ""),
     }
     if is_profile_edit:
-        fields["response_body_summary"] = current_user_edit_summary(body_text)
+        fields["response_body_summary"] = profile_edit_response_summary(
+            body_text, url=response_url if is_profile_edit_url(response_url)
+            else requested_url)
         fields["response_body_policy"] = "profile_values_omitted"
     elif is_error:
         # No maximum length here: the trace file and trace task_log are full

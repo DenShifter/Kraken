@@ -346,6 +346,69 @@ class HttpTraceTests(unittest.TestCase):
                               "+381600000", "private.example"):
             self.assertNotIn(private_value, self.records[-1][1])
 
+    def test_edit_profile_responses_never_log_profile_values(self):
+        http_log.set_trace_enabled(True)
+        private_values = (
+            "edit-private-user", "Edit Private Name", "Edit Private Bio",
+            "edit-private@example.test", "+381601234567",
+            "https://edit-private.example/",
+        )
+        payload = {
+            "status": "ok",
+            "user": {
+                "pk": "edit-private-pk", "username": private_values[0],
+                "first_name": private_values[1], "biography": private_values[2],
+                "email": private_values[3], "phone_number": private_values[4],
+                "external_url": private_values[5],
+            },
+        }
+        url = "https://i.instagram.com/api/v1/accounts/edit_profile/"
+        self.assertTrue(http_log.is_edit_profile_url(url))
+        self.assertTrue(http_log.is_profile_edit_url(url))
+        self.assertFalse(http_log.is_edit_profile_url(
+            "https://i.instagram.com/api/v1/accounts/edit_profile_extra/"))
+
+        for status in (200, 400):
+            http_log.trace_http_response(
+                f"r-edit-profile-{status}", "POST", url, status=status,
+                final_url=url, headers={"Content-Type": "application/json"},
+                body=json.dumps(payload))
+            row = json.loads(self.records[-1][1])
+            self.assertEqual(row["response_body_policy"],
+                             "profile_values_omitted")
+            self.assertEqual(row["response_body_summary"]["body_kind"],
+                             "edit_profile_response")
+            self.assertIn("first_name",
+                          row["response_body_summary"]["user_keys"])
+            for value in private_values + ("edit-private-pk",):
+                self.assertNotIn(value, self.records[-1][1])
+
+        from kraken.tls import NativeHttpError
+        response = SimpleNamespace(
+            status_code=400, reason="Bad Request", url=url,
+            text=json.dumps(payload))
+        native_error = NativeHttpError(response)
+        self.assertIn("edit_profile_response", str(native_error))
+        for value in private_values + ("edit-private-pk",):
+            self.assertNotIn(value, str(native_error))
+
+        from kraken import tls
+        client = tls.NativeIosClient.__new__(tls.NativeIosClient)
+        client.private = SimpleNamespace(
+            proxy="", cookies=SimpleNamespace(get_dict=lambda: {}))
+        client.headers = tls.CaseInsensitiveDict()
+        client.build_url = lambda _path: url
+        client._known_proxy_exit_ip = lambda: ""
+        with patch.object(http_log, "record") as record, \
+                self.assertLogs("kraken.tls", level="ERROR") as captured:
+            client._diag_line(
+                "POST", "/api/v1/accounts/edit_profile/", {}, response)
+        safe_body = record.call_args.kwargs["body"]
+        self.assertIn("edit_profile_response", safe_body)
+        self.assertNotIn("edit-private-user", safe_body)
+        for value in private_values + ("edit-private-pk",):
+            self.assertNotIn(value, "\n".join(captured.output))
+
     def test_requests_wrapper_emits_linked_events_with_millisecond_timestamps(self):
         http_log.set_trace_enabled(True)
         url = "https://api.example.test/v1/ping"

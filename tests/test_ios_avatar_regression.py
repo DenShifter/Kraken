@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from threading import RLock
@@ -145,7 +146,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
         with patch.object(client, "_prepare_avatar_upload"), \
                 patch.object(client, "_rupload_headers", side_effect=build_headers), \
                 patch.object(client, "_rupload_post_with_resume",
-                             return_value={"status": "ok"}):
+                             return_value={"status": "ok"}) as upload_post:
             client.upload_avatar(b"jpeg-bytes", "UPLOAD-42", width=640,
                                  height=480)
             defaults = json.loads(
@@ -166,6 +167,9 @@ class IosAvatarRegressionTests(unittest.TestCase):
                 "num_step_manual_retry": 0})
             self.assertEqual(json.loads(custom["xsharing_user_ids"]),
                              ["123", "456"])
+            self.assertEqual(
+                [call.kwargs.get("auth_mode")
+                 for call in upload_post.call_args_list], ["igt2", "igt2"])
 
     def test_igt2_preflight_refreshes_claim_and_rur_before_avatar_posts(self):
         fresh_claim = "hmac.avatar-live-claim"
@@ -185,14 +189,24 @@ class IosAvatarRegressionTests(unittest.TestCase):
             self.fail(f"unexpected request: {method} {url}")
 
         client = make_client(respond, locale="en_GB", claim="0")
-        # The routed avatar rupload should prefer the account session cookie;
-        # the following profile-binding POST keeps its existing IGT:2 route.
+        # Avatar rupload is explicitly pinned to the same IGT:2 context as the
+        # API form; a stored sessionid must not turn this one upload into a
+        # Cookie-auth request. Other generic ruploads retain their route policy.
         client.private.cookies.set("sessionid", "123456%3Acookie-session")
-        # Simulate an OS/transport default leaking into the client. Avatar
-        # requests must replace it with the account device locale.
+        # Keep the imported offset available as a fallback for a client with
+        # no resolved API timezone yet; the startup integration below verifies
+        # that the fully resolved value is shared by API and avatar rupload.
+        client.account["ios_meta_json"] = json.dumps({
+            "timezone_offset": "-21600"})
+        # Simulate an OS/transport language default leaking into the client.
         client.headers["Accept-Language"] = "uk-UA,uk;q=0.9"
         client.private.headers["Accept-Language"] = "uk-UA,uk;q=0.9"
-        result = client.change_profile_picture(b"binary-jpeg", "AVATAR-UPLOAD-1")
+        with patch("kraken.tls.time.sleep") as sleep, \
+                patch("kraken.tls.random.uniform", return_value=2.0) as pause:
+            result = client.change_profile_picture(
+                b"binary-jpeg", "AVATAR-UPLOAD-1")
+        pause.assert_called_once_with(1.0, 3.0)
+        sleep.assert_called_once_with(2.0)
         calls = client.private.calls
 
         self.assertEqual(result, {"status": "ok"})
@@ -212,9 +226,10 @@ class IosAvatarRegressionTests(unittest.TestCase):
         self.assertEqual(header(upload, "Offset"), "0")
         self.assertEqual(upload["kwargs"]["data"], b"binary-jpeg")
         self.assertEqual(upload["cookies_at_request"], {})
-        self.assertIn("sessionid=123456%3Acookie-session",
-                      header(upload, "Cookie"))
-        self.assertEqual(header(upload, "Authorization"), "")
+        self.assertEqual(header(upload, "Cookie"), "")
+        self.assertEqual(header(upload, "Authorization"),
+                         "Bearer IGT:2:avatar-regression-token")
+        self.assertEqual(header(upload, "X-IG-Timezone-Offset"), "-21600")
         self.assertEqual(params["upload_id"], "AVATAR-UPLOAD-1")
         self.assertEqual(params["media_type"], "1")
         self.assertEqual(params["xsharing_user_ids"], "[]")
@@ -222,11 +237,12 @@ class IosAvatarRegressionTests(unittest.TestCase):
             "num_step_auto_retry": 0, "num_reupload": 0,
             "num_step_manual_retry": 0,
         })
+        self.assertEqual(json.loads(params["image_compression"]), {
+            "lib_name": "ios", "lib_version": "1.0", "quality": "90",
+        })
         self.assertEqual(header(upload, "X-IG-WWW-Claim"), fresh_claim)
         self.assertNotEqual(header(upload, "X-IG-WWW-Claim"), "0")
-        # Cookie-mode rupload omits routing headers, while the Set-Cookie /
-        # ig-set-* state rotation remains available to the next IGT:2 request.
-        self.assertEqual(header(upload, "ig-u-rur"), "")
+        self.assertEqual(header(upload, "ig-u-rur"), fresh_rur)
         self.assertEqual(header(upload, "Accept-Language"),
                          "en-GB,en;q=0.9")
         self.assertEqual(header(calls[0], "Accept-Language"),
@@ -238,9 +254,156 @@ class IosAvatarRegressionTests(unittest.TestCase):
         changed = calls[2]
         body = signed_body(changed)
         self.assertEqual(body["upload_id"], "AVATAR-UPLOAD-1")
+        self.assertIsInstance(body["upload_id"], str)
         self.assertEqual(body["use_fbuploader"], "true")
+        self.assertIsInstance(body["use_fbuploader"], str)
+        self.assertEqual(header(changed, "Authorization"),
+                         "Bearer IGT:2:avatar-regression-token")
+        self.assertEqual(header(changed, "Cookie"), "")
         self.assertEqual(header(changed, "X-IG-WWW-Claim"), fresh_claim)
         self.assertEqual(header(changed, "ig-u-rur"), fresh_rur)
+
+    def test_api_engine_startup_timezone_precedence_reaches_api_and_avatar_rupload(self):
+        profile_data = {
+            "pk": "123456", "username": "avatar_user",
+            "first_name": "Ada", "biography": "old bio",
+            "external_url": "https://example.test/profile",
+            "email": "ada@example.test", "phone_number": "+38160000000",
+            "gender": 2,
+        }
+        fresh_claim = "hmac.startup-claim"
+        geo = {
+            "status": "online", "exit_ip": "172.112.22.17",
+            "country": "Ukraine", "country_code": "UA",
+            "iana_tz": "Europe/Kyiv", "timezone": "Europe/Kyiv",
+            "error": "",
+        }
+
+        def respond(method, url, _kwargs):
+            if method == "GET" and "/accounts/current_user/" in url:
+                return FakeResponse(
+                    {"status": "ok", "user": profile_data},
+                    headers={"x-ig-set-www-claim": fresh_claim,
+                             "ig-set-u-rur": "RVA,STARTUP"})
+            if method == "POST":
+                return FakeResponse({"status": "ok"})
+            self.fail(f"unexpected request: {method} {url}")
+
+        cases = (
+            ({}, "-21600", "ios_meta_json"),
+            ({"timezone_offset_override": "3600"}, "3600", "manual"),
+        )
+        for index, (settings, expected_offset, expected_source) in enumerate(cases):
+            with self.subTest(settings=settings), tempfile.TemporaryDirectory(
+                    prefix=f"kr-avatar-startup-tz-{index}-") as td:
+                meta = {
+                    "session": {
+                        "timezone_offset": "-21600", "ds_user_id": "123456",
+                        "mid": "MID-STARTUP", "rur": "RVA,STARTUP",
+                    },
+                    "device": {"locale": "en_US", "tz_name": "Europe/Kyiv"},
+                }
+                account = {
+                    "id": 310, "name": "avatar-timezone",
+                    "username": "avatar_user", "platform": "ios",
+                    "ios_token": "Bearer IGT:2:avatar-regression-token",
+                    "ios_meta_json": json.dumps(meta),
+                }
+                engine = ApiEngine(
+                    account, Path(td), "http://proxy.example:8080",
+                    settings=settings)
+                # A same-account session file can carry a stale egress offset.
+                # Imported metadata wins by default; a manual override wins
+                # over both the imported value and GeoIP when one is set.
+                engine.session_file.write_text(json.dumps({
+                    "authorization": account["ios_token"],
+                    "user_id": "123456", "ds_user_id": "123456",
+                    "timezone_offset": "7200", "locale": "en_US",
+                }), encoding="utf-8")
+
+                with (patch("kraken.proxy_precheck.check_proxy",
+                            return_value=geo) as check_proxy,
+                      patch("kraken.egress_locale.timezone_offset_for_iana",
+                            return_value=7200)):
+                    started = engine._build()
+
+                check_proxy.assert_called_once_with(
+                    engine.proxy_dsn, timeout_seconds=5)
+                self.assertIsInstance(started, tls.NativeIosClient)
+                self.assertEqual(engine._egress_locale_profile["tz_offset_sec"],
+                                 int(expected_offset))
+                self.assertEqual(engine._egress_locale_profile[
+                    "tz_offset_source"], expected_source)
+                self.assertEqual(started.headers["X-IG-Timezone-Offset"],
+                                 expected_offset)
+                self.assertEqual(started.state["timezone_offset"],
+                                 expected_offset)
+                updated_meta = json.loads(started.account["ios_meta_json"])
+                self.assertEqual(updated_meta["timezone_offset"], expected_offset)
+                self.assertEqual(updated_meta["session"]["timezone_offset"],
+                                 expected_offset)
+
+                # Keep startup and construction real; replace only the network
+                # transport with an offline recorder for API/rupload requests.
+                native_transport = started.private
+                native_transport.close()
+                started.private = FakeHttpSession(respond)
+                started.private.headers.update(started.headers)
+
+                with patch("kraken.tls.time.sleep"), \
+                        patch("kraken.tls.random.uniform", return_value=2.0):
+                    result = started.change_profile_picture(
+                        b"binary-jpeg", "STARTUP-AVATAR-ID")
+                self.assertEqual(result, {"status": "ok"})
+                self.assertEqual(started.account_edit(biography="new bio"),
+                                 {"status": "ok"})
+
+                calls = started.private.calls
+                api_read = next(call for call in calls
+                                if call["method"] == "GET"
+                                and "/accounts/current_user/" in call["url"])
+                avatar_upload = next(call for call in calls
+                                     if "/rupload_igphoto/" in call["url"])
+                avatar_bind = next(call for call in calls
+                                   if "/accounts/change_profile_picture/"
+                                   in call["url"])
+                profile_edit = next(call for call in calls
+                                    if "/accounts/edit_profile/" in call["url"])
+                for call in (api_read, avatar_upload, avatar_bind, profile_edit):
+                    self.assertEqual(header(call, "X-IG-Timezone-Offset"),
+                                     expected_offset, call)
+                # current_user issues the fresh claim; rupload and binding use it.
+                self.assertEqual(header(avatar_upload, "X-IG-WWW-Claim"),
+                                 fresh_claim)
+                self.assertEqual(header(avatar_upload, "Authorization"),
+                                 account["ios_token"])
+                self.assertEqual(header(avatar_upload, "Cookie"), "")
+                self.assertEqual(avatar_upload["cookies_at_request"], {})
+
+    def test_avatar_rupload_reuses_startup_timezone_over_stale_meta_dump(self):
+        def respond(method, url, _kwargs):
+            if method == "GET":
+                return FakeResponse(
+                    {"status": "ok", "user": {"pk": "123456"}},
+                    headers={"x-ig-set-www-claim": "hmac.timezone-refresh"})
+            return FakeResponse({"status": "ok"})
+
+        client = make_client(respond, locale="en_US", claim="0")
+        # Reproduce the split that yielded job 310's two wire values: API state
+        # already selected the imported -21600, while the account dump still
+        # carries +7200 from the egress zone. Rupload must not re-resolve it.
+        client.account["ios_meta_json"] = json.dumps({
+            "timezone_offset": "7200"})
+        client.state["timezone_offset"] = "-21600"
+        client.headers["X-IG-Timezone-Offset"] = "-21600"
+        client.private.headers["X-IG-Timezone-Offset"] = "-21600"
+        client._kraken_egress_locale_profile = {"tz_offset_sec": -21600}
+
+        result = client.upload_avatar(b"binary-jpeg", "STALE-META-TZ")
+        self.assertEqual(result, {"status": "ok"})
+        api_read, avatar_upload = client.private.calls
+        self.assertEqual(header(api_read, "X-IG-Timezone-Offset"), "-21600")
+        self.assertEqual(header(avatar_upload, "X-IG-Timezone-Offset"), "-21600")
 
     def test_confirmed_igt2_avatar_uses_zero_claim_when_current_user_omits_it(self):
         def respond(method, url, kwargs):
@@ -250,7 +413,10 @@ class IosAvatarRegressionTests(unittest.TestCase):
             return FakeResponse({"status": "ok"})
 
         client = make_client(respond, locale="en_US", claim="0")
-        result = client.change_profile_picture(b"binary-jpeg", "ZERO-CLAIM")
+        with patch("kraken.tls.time.sleep") as sleep, \
+                patch("kraken.tls.random.uniform", return_value=2.0):
+            result = client.change_profile_picture(b"binary-jpeg", "ZERO-CLAIM")
+        sleep.assert_called_once_with(2.0)
 
         self.assertEqual(result, {"status": "ok"})
         self.assertEqual([call["method"] for call in client.private.calls],
@@ -260,6 +426,57 @@ class IosAvatarRegressionTests(unittest.TestCase):
         self.assertEqual(header(change, "X-IG-WWW-Claim"), "0")
         self.assertIn("rupload_igphoto", upload["url"])
         self.assertIn("change_profile_picture", change["url"])
+
+    def test_avatar_rupload_response_claim_is_used_by_binding_post(self):
+        fresh_claim = "hmac.avatar-rupload-response"
+
+        def respond(method, url, kwargs):
+            if method == "GET":
+                return FakeResponse({"status": "ok",
+                                     "user": {"pk": "123456"}})
+            if method == "POST" and "/rupload_igphoto/" in url:
+                self.assertEqual(header({"kwargs": kwargs}, "X-IG-WWW-Claim"),
+                                 "0")
+                return FakeResponse(
+                    {"status": "ok"},
+                    headers={"x-ig-set-www-claim": fresh_claim})
+            if method == "POST" and "change_profile_picture" in url:
+                return FakeResponse({"status": "ok"})
+            self.fail(f"unexpected request: {method} {url}")
+
+        client = make_client(respond, locale="en_US", claim="0")
+        with patch("kraken.tls.time.sleep"), \
+                patch("kraken.tls.random.uniform", return_value=2.0):
+            result = client.change_profile_picture(
+                b"binary-jpeg", "AVATAR-RUPLOAD-CLAIM")
+
+        self.assertEqual(result, {"status": "ok"})
+        calls = client.private.calls
+        self.assertEqual(header(calls[1], "X-IG-WWW-Claim"), "0")
+        self.assertEqual(header(calls[2], "X-IG-WWW-Claim"), fresh_claim)
+        self.assertEqual(client.state["www_claim"], fresh_claim)
+        persisted = [call.args[0].get("X-IG-WWW-Claim")
+                     for call in client._on_state_update.call_args_list
+                     if call.args and isinstance(call.args[0], dict)]
+        self.assertIn(fresh_claim, persisted)
+
+    def test_generic_photo_rupload_keeps_cookie_first_route(self):
+        client = make_client(lambda *_: FakeResponse({"status": "ok"}))
+        client.private.cookies.set("sessionid", "123456%3Ageneric-photo")
+        client.private.cookies.set("ds_user_id", "123456")
+        client._kraken_current_user_live = True
+        client._kraken_current_user_id = "123456"
+        client._kraken_current_user_checked_at = tls.time.time()
+
+        result = client.upload_photo(
+            "GENERIC-PHOTO-ENTITY", b"binary-jpeg", "GENERIC-PHOTO-ID")
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(len(client.private.calls), 1)
+        upload = client.private.calls[0]
+        self.assertIn("sessionid=123456%3Ageneric-photo",
+                      header(upload, "Cookie"))
+        self.assertEqual(header(upload, "Authorization"), "")
 
     def test_avatar_still_requires_confirmed_current_user(self):
         client = make_client(
@@ -462,59 +679,42 @@ class IosAvatarRegressionTests(unittest.TestCase):
                             for message in messages), messages)
         engine.save.assert_not_called()
 
-    def test_profile_photo_rupload_403_retries_through_shared_cookie_route(self):
-        import tempfile
+    def test_avatar_rupload_403_does_not_fallback_to_cookie_auth(self):
+        holder = {}
 
-        with tempfile.TemporaryDirectory(prefix="kraken-avatar-cookie-fallback-") as td:
-            source = Path(td) / "profile.png"
-            source.write_bytes(b"fake avatar input")
-            holder = {}
-            upload_posts = 0
+        def respond(method, url, _kwargs):
+            if method == "GET" and "current_user" in url:
+                return FakeResponse(
+                    {"status": "ok", "user": {"pk": "123456",
+                                                  "username": "avatar_user"}})
+            if method == "POST" and "/rupload_igphoto/" in url:
+                # A cookie appearing after the rejected request must not cause
+                # this avatar flow to retry under a different identity context.
+                holder["client"].private.cookies.set(
+                    "sessionid", "123456%3Aavatar-cookie")
+                holder["client"].private.cookies.set("ds_user_id", "123456")
+                return FakeResponse(
+                    {"message": "login_required", "status": "fail"},
+                    status=403,
+                    text='{"message":"login_required","status":"fail"}')
+            self.fail(f"unexpected avatar request: {method} {url}")
 
-            def respond(method, url, kwargs):
-                nonlocal upload_posts
-                if method == "GET" and "current_user" in url:
-                    return FakeResponse(
-                        {"status": "ok", "user": {"pk": "123456",
-                                                      "username": "avatar_user"}})
-                if method == "POST" and "/rupload_igphoto/" in url:
-                    upload_posts += 1
-                    if upload_posts == 1:
-                        # The account Cookie becomes available after the
-                        # primary IGT:2 request is rejected.
-                        holder["client"].private.cookies.set(
-                            "sessionid", "123456%3Aavatar-cookie")
-                        holder["client"].private.cookies.set(
-                            "ds_user_id", "123456")
-                        return FakeResponse(
-                            {"message": "login_required", "status": "fail"},
-                            status=403,
-                            text='{"message":"login_required","status":"fail"}')
-                    return FakeResponse({"status": "ok"})
-                if method == "POST" and "change_profile_picture" in url:
-                    return FakeResponse({"status": "ok"})
-                self.fail(f"unexpected avatar request: {method} {url}")
+        client = make_client(respond, locale="en_US", claim="0")
+        client.private.cookies.set("sessionid", "123456%3Ainitial-cookie")
+        holder["client"] = client
+        with self.assertRaises(tls.NativeHttpError):
+            client.change_profile_picture(b"binary-jpeg", "AVATAR-IGT2-ONLY")
 
-            client = make_client(respond, locale="en_US", claim="0")
-            holder["client"] = client
-            with patch("kraken.ios_avatar._image_bytes",
-                       return_value=(b"binary-jpeg", "image/jpeg")):
-                result = client.change_profile_picture(
-                    b"binary-jpeg", "AVATAR-COOKIE-FALLBACK")
-
-        self.assertEqual(result, {"status": "ok"})
-        self.assertEqual(upload_posts, 2)
         calls = client.private.calls
-        uploads = [call for call in calls if "/rupload_igphoto/" in call["url"]]
-        self.assertEqual(len(uploads), 2)
-        self.assertTrue(header(uploads[0], "Authorization").startswith(
+        self.assertEqual([call["method"] for call in calls], ["GET", "POST"])
+        upload = calls[-1]
+        self.assertIn("/rupload_igphoto/", upload["url"])
+        self.assertTrue(header(upload, "Authorization").startswith(
             "Bearer IGT:2:"))
-        self.assertEqual(header(uploads[0], "Cookie"), "")
-        self.assertIn("sessionid=123456%3Aavatar-cookie",
-                      header(uploads[1], "Cookie"))
-        self.assertEqual(header(uploads[1], "Authorization"), "")
-        self.assertEqual(uploads[0]["url"], uploads[1]["url"])
-        self.assertIn("change_profile_picture", calls[-1]["url"])
+        self.assertEqual(header(upload, "Cookie"), "")
+        self.assertNotIn("sessionid=", header(upload, "Cookie"))
+        self.assertFalse(any("change_profile_picture" in call["url"]
+                             for call in calls))
 
     def test_standalone_photo_rupload_403_runs_control_get_before_classification(self):
         import tempfile

@@ -2,9 +2,10 @@
 
 The GeoIP probe itself is supplied by ``proxy_precheck.check_proxy``. This
 module is deliberately network-free: it normalizes/caches that response,
-selects explicit overrides over GeoIP over the existing explicit fallback,
-and can seed the account profile before client hydration or apply it to the
-constructed client before its first Instagram request.
+selects explicit overrides, then an imported iOS timezone, then GeoIP and
+the existing explicit fallback. It can seed the account profile before
+client hydration or apply it to the constructed client before its first
+Instagram request.
 """
 from __future__ import annotations
 
@@ -101,8 +102,22 @@ def _profile_blocks(mapping) -> list[dict]:
         "profile") if isinstance(mapping.get(key), dict)]
 
 
+def _ios_meta_timezone_offset(account: dict) -> str:
+    """Read an imported offset from ios_meta_json without using other fields."""
+    raw_meta = account.get("ios_meta_json")
+    if raw_meta is None or raw_meta == "":
+        return ""
+    try:
+        from . import ios_session
+        state = ios_session.state_headers_from_dump(
+            {"ios_meta_json": raw_meta})
+        return str(state.get("timezone_offset") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def manual_overrides(settings=None, account=None) -> dict:
-    """Read only explicit device/network overrides, not the app scheduler TZ.
+    """Read explicit overrides separately from an imported session timezone.
 
     Top-level ``settings.locale`` is safe (there is no global locale setting).
     The top-level ``settings.timezone`` is intentionally excluded because it
@@ -114,20 +129,23 @@ def manual_overrides(settings=None, account=None) -> dict:
     account = account if isinstance(account, dict) else {}
     blocks = _profile_blocks(settings) + _profile_blocks(account)
 
+    def has_value(value) -> bool:
+        return value is not None and bool(str(value).strip())
+
     def first(sources, names):
         for source in sources:
             if not isinstance(source, dict):
                 continue
             for name in names:
                 value = source.get(name)
-                if value is not None and str(value).strip():
+                if has_value(value):
                     return value
         return ""
 
     locale = first([settings, *_profile_blocks(settings)], (
         "locale_override", "profile_locale", "device_locale",
         "device_locale_override", "ios_locale", "locale", "manual_locale"))
-    if not locale:
+    if not has_value(locale):
         locale = first([*_profile_blocks(account), account], (
             "locale_override", "profile_locale", "device_locale",
             "device_locale_override", "ios_locale", "manual_locale"))
@@ -136,17 +154,18 @@ def manual_overrides(settings=None, account=None) -> dict:
         "timezone_override", "profile_timezone", "device_timezone",
         "ios_timezone", "iana_timezone", "timezone_name", "tz_name",
         "manual_timezone"))
-    if not timezone_value:
+    if not has_value(timezone_value):
         timezone_value = first(blocks, (
             "timezone_override", "timezone", "iana_timezone", "timezone_name",
             "tz_name", "manual_timezone"))
     offset = first([settings, account], (
         "timezone_offset_override", "profile_timezone_offset",
         "tz_offset_sec", "manual_timezone_offset"))
-    if not offset:
+    if not has_value(offset):
         offset = first(blocks, ("timezone_offset", "offset_sec"))
     return {"locale": locale, "timezone": timezone_value,
-            "timezone_offset": offset}
+            "timezone_offset": offset,
+            "session_timezone_offset": _ios_meta_timezone_offset(account)}
 
 
 class EgressLocaleResolver:
@@ -162,7 +181,9 @@ class EgressLocaleResolver:
 
     def resolve(self, geo_result=None, *, manual_locale="",
                 manual_timezone="", manual_timezone_offset=None,
+                session_timezone_offset=None,
                 at: datetime | None = None) -> dict:
+        """Resolve one profile; offset precedence is manual, session, GeoIP."""
         result = geo_result if isinstance(geo_result, dict) else {}
         exit_ip = _valid_ip(result.get("exit_ip"))
         status = str(result.get("status") or "").strip().lower()
@@ -191,9 +212,11 @@ class EgressLocaleResolver:
 
         manual_locale_raw = str(manual_locale or "").strip()
         manual_locale_value = _manual_locale(manual_locale_raw)
-        manual_timezone_raw = str(manual_timezone or "").strip()
+        manual_timezone_raw = str(
+            manual_timezone if manual_timezone is not None else "").strip()
         manual_timezone_value = normalize_iana_timezone(manual_timezone_raw)
         manual_offset_value = _manual_offset(manual_timezone_offset)
+        session_offset_value = _manual_offset(session_timezone_offset)
         # A fixed offset may be supplied through the timezone field itself.
         if manual_timezone_raw and not manual_timezone_value:
             parsed_fixed = _manual_offset(manual_timezone_raw)
@@ -226,14 +249,20 @@ class EgressLocaleResolver:
             if manual_offset_value is not None:
                 offset = manual_offset_value
                 offset_source = "manual"
+            elif session_offset_value is not None:
+                # The imported iOS metadata is more authoritative than the
+                # current proxy geolocation. Manual overrides still win above.
+                offset = session_offset_value
+                offset_source = "ios_meta_json"
         if not iana_timezone:
             # This is the same explicit en_US default zone used by the existing
             # locale helpers, not the machine's local timezone.
             iana_timezone = _DEFAULT_TIMEZONE
             timezone_source = "fallback"
-            if offset is None and manual_offset_value is None:
+            if (offset is None and manual_offset_value is None
+                    and session_offset_value is None):
                 offset = timezone_offset_for_iana(iana_timezone, at)
-            if offset_source != "manual":
+            if offset_source not in ("manual", "ios_meta_json"):
                 offset_source = "fallback"
 
         if offset is None:
@@ -332,6 +361,13 @@ def apply_profile_to_account(account: dict, profile: dict) -> None:
     meta, _was_text = _read_json_dict(account.get("ios_meta_json"))
     meta.update({"locale": locale, "tz_name": timezone_name,
                  "timezone_offset": str(offset)})
+    session = meta.get("session")
+    if isinstance(session, dict):
+        meta["session"] = _overlay_profile_node(
+            session, locale, timezone_name, offset)
+    elif session is None:
+        meta["session"] = _overlay_profile_node(
+            {}, locale, timezone_name, offset)
     meta["device"] = _overlay_profile_node(
         meta.get("device") if isinstance(meta.get("device"), dict) else {},
         locale, timezone_name, offset)

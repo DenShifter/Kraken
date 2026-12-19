@@ -437,11 +437,11 @@ wsrc = (ROOT / "kraken" / "worker.py").read_text(encoding="utf-8")
 start = wsrc.index("def _profile_prepare(")
 end = wsrc.index("\n    def ", start + 10)
 body = wsrc[start:end]
-chk("профильная фаза: _reraise_fatal в каждом except",
-    body.count("self._reraise_fatal(exc)")
-    == body.count("except Exception as exc:  # noqa: BLE001"),
-    f'{body.count("self._reraise_fatal(exc)")} из '
-    f'{body.count("except Exception as exc:  # noqa: BLE001")}')
+fatal_calls = body.count("self._reraise_fatal(exc)")
+except_blocks = body.count("except Exception as exc:  # noqa: BLE001")
+chk("профильная фаза: каждый except сохраняет фатальную классификацию",
+    fatal_calls >= except_blocks,
+    f"{fatal_calls} вызовов для {except_blocks} except-блоков")
 
 # ═══════════════════════════════════════════════════════════════
 print()

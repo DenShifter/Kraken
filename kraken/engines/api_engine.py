@@ -918,6 +918,7 @@ class ApiEngine(BaseEngine):
             manual_locale=overrides.get("locale"),
             manual_timezone=overrides.get("timezone"),
             manual_timezone_offset=overrides.get("timezone_offset"),
+            session_timezone_offset=overrides.get("session_timezone_offset"),
         )
         self._egress_locale_profile = dict(profile)
         self._egress_locale_ready = True

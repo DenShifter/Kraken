@@ -61,6 +61,8 @@ class FakeNativeClient:
         self.request_seconds = float(request_seconds)
         self.discover_requests = []
         self.seen_ids = []
+        self.likes = []
+        self.events = []
         self.seen_starts = []
         self.seen_completions = []
 
@@ -73,12 +75,19 @@ class FakeNativeClient:
             return self.pages.get(cursor, {"status": "ok", "items": []})
         if endpoint == "clips/write_seen_state":
             self.seen_ids.extend(json.loads(payload.get("impressions") or "[]"))
+            media_id = str(json.loads(payload.get("impressions") or "[]")[0])
+            self.events.append(("seen", media_id))
             if self.clock is not None:
                 self.seen_starts.append(self.clock.now)
                 self.clock.now += self.request_seconds
                 self.seen_completions.append(self.clock.now)
             status = self.seen_statuses.pop(0) if self.seen_statuses else "ok"
             return {"status": status}
+        if endpoint.startswith("media/") and endpoint.endswith("/like"):
+            media_id = endpoint.split("/")[1]
+            self.likes.append(media_id)
+            self.events.append(("like", media_id))
+            return {"status": "ok"}
         raise AssertionError(f"unexpected endpoint: {endpoint}")
 
 
@@ -168,6 +177,33 @@ class IosWarmupRegressionTests(unittest.TestCase):
             client.seen_starts[1] - client.seen_completions[0])
         self.assertGreaterEqual(completion_to_next_start, 15.0 - 1e-6)
         self.assertAlmostEqual(completion_to_next_start, 15.0, delta=1e-6)
+
+    def test_like_waits_two_to_five_seconds_only_after_successful_seen(self):
+        for seen_status, expect_like_pause in (("ok", True), ("fail", False)):
+            with self.subTest(seen_status=seen_status):
+                client = FakeNativeClient(
+                    {"": media_page([501])}, seen_statuses=[seen_status])
+                engine = make_engine(
+                    client, posts_min=1, posts_max=1,
+                    view_min=1, view_max=1)
+                engine.settings["warmup_like"] = 100
+                engine._pause = lambda lo, hi: client.events.append(
+                    ("pause", lo, hi))
+                engine._pause_until = lambda _deadline: None
+
+                with patch("kraken.warmup.random.randint", return_value=1), \
+                        patch("kraken.warmup.random.random", return_value=0.0):
+                    result = engine.run()
+
+                self.assertEqual(result["likes"], 1)
+                self.assertEqual(client.likes, ["501"])
+                self.assertEqual(client.events[1], ("seen", "501"))
+                if expect_like_pause:
+                    self.assertEqual(client.events[2], ("pause", 2.0, 5.0))
+                    self.assertEqual(client.events[3], ("like", "501"))
+                else:
+                    self.assertEqual(client.events[2], ("like", "501"))
+                    self.assertEqual(len(client.events), 3)
 
     def test_discovery_stops_on_missing_repeated_empty_and_capped_pages(self):
         cases = [

@@ -3465,6 +3465,22 @@ class Runner:
                     "bio_link_on", "pro_on"))
                 or self._profile_csv_needed(preset))
 
+    @staticmethod
+    def _is_avatar_bind_http_400(exc: Exception) -> bool:
+        """Whether an avatar's change_profile_picture POST got HTTP 400."""
+        response = getattr(exc, "response", None)
+        try:
+            status = int(getattr(response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            status = 0
+        endpoint = (getattr(exc, "_kraken_endpoint", "")
+                    or getattr(exc, "_kraken_request_path", "")
+                    or getattr(response, "url", "")
+                    or getattr(response, "final_url", ""))
+        path = str(endpoint or "").split("?", 1)[0].rstrip("/").lower()
+        return (status == 400 and
+                path.endswith("/api/v1/accounts/change_profile_picture"))
+
     def _profile_prepare(self, engine, acc: dict, preset: dict,
                          jid: int) -> None:
         """Упаковка профиля: очистка, аватар, био из CSV или шаблона.
@@ -3475,6 +3491,21 @@ class Runner:
         if not preset:
             return
         aid = acc["id"]
+        avatar_updated = False
+
+        def pause_before_profile_edit() -> None:
+            nonlocal avatar_updated
+            if not avatar_updated:
+                return
+            delay = random.uniform(5.0, 15.0)
+            self.store.step(
+                aid, f"профиль: пауза {delay:.1f}с после обновления аватара",
+                stage="profile", job_id=jid)
+            if not interruptible_wait(delay, getattr(engine, "should_stop", None)):
+                raise EngineError(
+                    "операция остановлена пользователем", ErrorKind.UNKNOWN,
+                    retryable=False)
+            avatar_updated = False
 
         # ---- 1. очистка старых постов ----
         if (_int_flag(preset.get("clean_on"))
@@ -3564,6 +3595,7 @@ class Runner:
                                  f"результат; {Path(path).name} оставлен",
                             stage="profile", level="warn", job_id=jid)
                     else:
+                        avatar_updated = True
                         self.store.step(
                             aid, f"аватарка обновлена: {Path(path).name}",
                             stage="profile", job_id=jid)
@@ -3580,6 +3612,18 @@ class Runner:
                                     stage="profile", level="warn",
                                     job_id=jid)
                 except Exception as exc:  # noqa: BLE001
+                    if self._is_avatar_bind_http_400(exc):
+                        # A rejected avatar bind is not a reason to fire the
+                        # next edit_profile form immediately. Stop this profile
+                        # sequence; content work may still continue separately.
+                        self._reraise_fatal(exc)
+                        self.store.step(
+                            aid,
+                            "аватарка не обновлена: change_profile_picture "
+                            "отклонён HTTP 400; остальные изменения профиля "
+                            "пропущены",
+                            stage="profile", level="warn", job_id=jid)
+                        return
                     self.store.step(
                         aid, f"аватарка не обновлена: {str(exc)[:160]}",
                         stage="profile", level="warn", job_id=jid)
@@ -3596,6 +3640,7 @@ class Runner:
                 try:
                     change_name = getattr(engine, "change_name", None)
                     if callable(change_name):
+                        pause_before_profile_edit()
                         ok_name = change_name(display_name)
                         self.store.step(
                             aid, ("имя профиля обновлено" if ok_name is not False
@@ -3658,6 +3703,7 @@ class Runner:
                     stage="profile", level="warn", job_id=jid)
             else:
                 try:
+                    pause_before_profile_edit()
                     ok_bio = engine.change_bio(text)
                     if ok_bio is False:
                         self.store.step(
@@ -3700,6 +3746,7 @@ class Runner:
                     account=acc["username"], index=0, filename="",
                     use_spintax=self.store.sbool("caption_spintax"))
                 try:
+                    pause_before_profile_edit()
                     ok = engine.set_bio_link(url, title)
                     self.store.step(
                         aid, ("ссылка в шапке установлена" if ok
