@@ -308,6 +308,8 @@ chk("_save_state: пустое состояние не затирает живо
 # signed_body — URL-кодированный JSON
 cl2 = tls.NativeIosClient(tmp / "session2.json", acc_ios,
                           proxy="http://u:p@127.0.0.1:8000")
+# This check is scoped to signed-form encoding after successful login.
+cl2._kraken_current_user_live = True
 captured = {}
 
 

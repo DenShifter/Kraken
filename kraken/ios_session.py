@@ -22,6 +22,7 @@ import base64
 import json
 import logging
 import re
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import unquote
 
@@ -739,6 +740,7 @@ DEVICE_KEYS = (
     "reg_flow_id", "aac_jid", "machine_id", "cloud_trust", "idfa", "adid",
     "advertising_id", "ds_user_id", "model", "device_model", "ios_version",
     "android_release", "os_version", "os_build", "resolution", "scale",
+    "w_logical", "h_logical",
     "manufacturer", "platform", "locale", "tz_name", "app_version",
     "build_number", "version_code", "app_id", "bloks_version",
     "bloks_versioning_id",
@@ -765,6 +767,10 @@ DEVICE_PROFILE_ALIASES = {
     "ios_version": ("ios_ver", "ios_version", "os_version", "android_release"),
     "os_build": ("os_build", "build_id", "system_build"),
     "resolution": ("resolution", "screen_resolution"),
+    "w_logical": ("w_logical", "wlogical", "logical_width",
+                  "width_points", "viewport_width", "bounds_width"),
+    "h_logical": ("h_logical", "hlogical", "logical_height",
+                  "height_points", "viewport_height", "bounds_height"),
     "scale": ("scale", "display_scale"),
     "manufacturer": ("manufacturer", "manufacture", "brand"),
     "platform": ("platform", "os_type"),
@@ -840,6 +846,55 @@ def _first_field(blocks, aliases) -> str:
             if value:
                 return value
     return ""
+
+
+def ios_logical_viewport_dimensions(resolution, scale, model):
+    """Return logical iPhone viewport dimensions derived from pixel resolution.
+
+    ``resolution`` is the physical panel size and must remain unchanged for
+    the native HTTP User-Agent.  This helper is only for explicit logical-size
+    fields such as ``w_logical``/``h_logical`` (or viewport/bounds aliases).
+    Values that already look like points are retained; incomplete or
+    non-integral conversions return ``None`` instead of guessing.
+    """
+    raw = _scalar_text(resolution)
+    if not raw or not str(model or "").strip().lower().startswith("iphone"):
+        return None
+    match = re.fullmatch(r"\s*(\d{2,5})\s*[x×]\s*(\d{2,5})\s*", raw,
+                         re.IGNORECASE)
+    if not match:
+        return None
+    width, height = int(match.group(1)), int(match.group(2))
+    # Short edges below 500 px are already logical iPhone point dimensions.
+    if min(width, height) < 500:
+        return width, height
+    try:
+        factor = Decimal(_scalar_text(scale).replace(",", "."))
+        if not factor.is_finite() or factor <= 1:
+            return None
+        width_points = Decimal(width) / factor
+        height_points = Decimal(height) / factor
+        if (width_points != width_points.to_integral_value()
+                or height_points != height_points.to_integral_value()):
+            return None
+        return int(width_points), int(height_points)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def ios_resolution_for_user_agent(resolution, scale=None, model=None) -> str:
+    """Compatibility helper: preserve native physical pixels in the iOS UA.
+
+    Screen ``resolution`` is expressed in physical pixels in imported KODA
+    and device profiles.  Point conversion belongs only in logical viewport
+    or bounds fields, never in this HTTP header value.
+    """
+    return _scalar_text(resolution)
+
+
+def normalize_ios_user_agent_resolution(user_agent) -> str:
+    """Compatibility helper: do not rewrite physical dimensions in a UA."""
+    return str(user_agent or "")
 
 
 def _normalized_cookie_value(name: object, value: object) -> str:
@@ -949,6 +1004,15 @@ def normalize_device_profile(raw: dict | str | None) -> dict[str, str]:
         out.setdefault("manufacturer", "Apple")
     if platform:
         out["platform"] = platform
+
+    # Keep the panel's physical ``resolution`` untouched.  If a profile needs
+    # a logical viewport/bounds size, expose it in the explicitly logical
+    # fields instead of overloading the UA's physical resolution field.
+    logical_size = ios_logical_viewport_dimensions(
+        out.get("resolution"), out.get("scale"), model)
+    if logical_size:
+        out.setdefault("w_logical", str(logical_size[0]))
+        out.setdefault("h_logical", str(logical_size[1]))
     return out
 
 
@@ -1204,7 +1268,8 @@ def ua_from_dump(dump: dict) -> dict[str, str]:
     # canonical aliases used by device.json and the native client.
     normalized = normalize_device_profile(out)
     for key in ("model", "ios_version", "os_build", "resolution", "scale",
-                "manufacturer", "platform", "locale", "tz_name", "app_version",
+                "w_logical", "h_logical", "manufacturer", "platform", "locale",
+                "tz_name", "app_version",
                 "build_number", "app_id", "bloks_version", "android_release",
                 "version_code", "bloks_versioning_id", "ua", "user_agent",
                 "timezone_offset", "accept_language"):
@@ -1216,7 +1281,6 @@ def ua_from_dump(dump: dict) -> dict[str, str]:
         out.setdefault("os_version", out["ios_version"])
     if out.get("app_version"):
         out.setdefault("ua_version", out["app_version"])
-
     # App exporters disagree about where the version/build live. Keep the
     # canonical values beside the profile and use them to construct a native
     # User-Agent when the dump does not already contain one.
@@ -1264,6 +1328,9 @@ def ua_from_dump(dump: dict) -> dict[str, str]:
             if ready_ua:
                 out["ua"] = ready_ua
                 out["user_agent"] = ready_ua
+    if ready_ua:
+        out["ua"] = ready_ua
+        out["user_agent"] = ready_ua
     return out
 
 

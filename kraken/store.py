@@ -50,6 +50,24 @@ def _decode_legacy_row(row: Any) -> dict:
 
 log = logging.getLogger("kraken.store")
 
+
+def _is_full_http_diagnostic(message: str) -> bool:
+    """Keep complete, redacted HTTP failures/redirects and rupload diagnostics."""
+    text = str(message or "")
+    if not text.startswith("ПОДРОБНЫЕ ЛОГИ ·"):
+        return False
+    low = text.lower()
+    status_match = re.search(r"·\s*http\s+([0-9]{3})(?:\D|$)", low)
+    http_status = int(status_match.group(1)) if status_match else 0
+    http_failure = (http_status >= 400
+                    or http_status in {301, 302, 303, 307, 308})
+    transport_failure = " · ошибка:" in low
+    rupload_diagnostic = (
+        ("/rupload_igphoto/" in low or "/rupload_igvideo/" in low)
+        and "x-instagram-rupload-params=" in low)
+    return http_failure or transport_failure or rupload_diagnostic
+
+
 from . import dbaudit
 
 SCHEMA = """
@@ -130,6 +148,7 @@ CREATE TABLE IF NOT EXISTS creatives (
     uniq_path    TEXT,
     file_hash    TEXT NOT NULL,
     caption      TEXT DEFAULT '',
+    source_kind  TEXT DEFAULT 'media',
     duration     REAL DEFAULT 0,
     width        INTEGER DEFAULT 0,
     height       INTEGER DEFAULT 0,
@@ -172,7 +191,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     -- ЗАДАНИИ, а не в настройках, ровно потому, что это разовое «сейчас»,
     -- а не новый режим работы: следующий запуск пресета пойдёт по
     -- расписанию, как обычно.
-    force_now     INTEGER DEFAULT 0
+    force_now     INTEGER DEFAULT 0,
+    intro_creative_id INTEGER DEFAULT 0,
+    intro_key     TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status, scheduled_at);
 
@@ -262,10 +283,12 @@ CREATE TABLE IF NOT EXISTS presets (
     covers_per_acc INTEGER DEFAULT 0,
     delete_covers  INTEGER DEFAULT 0,
     -- уникализация
-    uniq_on        INTEGER DEFAULT 0,
+    uniq_on        INTEGER DEFAULT 1,
     uniq_policy    TEXT DEFAULT 'always',
     -- папки на диске (главный способ работы: пресет указывает на папку)
     video_folder   TEXT DEFAULT '',
+    intro_on       INTEGER DEFAULT 0,
+    intro_folder   TEXT DEFAULT '',
     cover_folder   TEXT DEFAULT '',
     story_folder   TEXT DEFAULT '',
     -- фото-посты и карусели берут файлы из своей папки: держать их
@@ -285,9 +308,12 @@ CREATE TABLE IF NOT EXISTS presets (
     -- НЕ рандомизируются: иначе в ленте каждый ролик с оверлеем
     -- разного размера выглядит как брак
     overlay_folder  TEXT DEFAULT '',
-    overlay_on      INTEGER DEFAULT 0,
+    overlay_on      INTEGER DEFAULT 1,
+    -- legacy combined deletion flag; copied once into independent fields
     delete_render_assets INTEGER DEFAULT 0,
-    overlay_opacity INTEGER DEFAULT 100,
+    delete_bg_used  INTEGER DEFAULT 0,
+    delete_overlay_used INTEGER DEFAULT 0,
+    overlay_opacity INTEGER DEFAULT 25,
     overlay_scale   INTEGER DEFAULT 100,
     overlay_pos     TEXT DEFAULT 'center',
     overlay_x       INTEGER DEFAULT 0,
@@ -296,6 +322,7 @@ CREATE TABLE IF NOT EXISTS presets (
     uniq_rotate    INTEGER DEFAULT 1,
     uniq_speed     INTEGER DEFAULT 1,
     uniq_audio     INTEGER DEFAULT 1,
+    uniq_rgbshift  INTEGER DEFAULT 1,
     -- тумблер обложек: единственный выключатель кастомного превью
     cover_enabled  INTEGER DEFAULT 0,
     shuffle_files  INTEGER DEFAULT 0,
@@ -406,6 +433,20 @@ CREATE TABLE IF NOT EXISTS published_history (
     is_post       INTEGER DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_pub_login ON published_history (account_login);
+
+-- Интро публикуется один раз на профиль/пресет/папку с интро.
+-- Запись создаётся атомарно вместе с успешным прогрессом account-job.
+CREATE TABLE IF NOT EXISTS preset_intro_history (
+    account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    preset_id    INTEGER NOT NULL REFERENCES presets(id) ON DELETE CASCADE,
+    intro_key    TEXT NOT NULL,
+    task_id      INTEGER DEFAULT 0,
+    creative_id  INTEGER DEFAULT 0,
+    published_at REAL NOT NULL,
+    PRIMARY KEY (account_id, preset_id, intro_key)
+);
+CREATE INDEX IF NOT EXISTS idx_intro_history_preset
+    ON preset_intro_history (preset_id, account_id);
 
 -- ============ Волна 6: кэш геометок ============
 -- Поиск локации в Instagram — дорогой запрос. Кэшируем по строке запроса.
@@ -562,6 +603,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # заголовки, тело ответа при ошибке. Только по тумблеру, по умолчанию
     # выключено — иначе лента событий тонет в шум.
     "log_http_detail": "0",
+    # Полная worker/HTTP trace: отдельный JSONL-файл на задачу и строки
+    # без UI-лимитов. Отдельно от подробного HTTP-лога, выключено по умолчанию.
+    "log_trace": "0",
     "totp_max_attempts": "2",
     "totp_clock_check": "1",
     "browser_login_headless": "0",
@@ -837,7 +881,10 @@ class Store:
                      "error": "TEXT",
                      "created_at": "REAL",
             # force_now: ручной запуск без ожидания (см. CREATE TABLE)
-                     "force_now": "INTEGER DEFAULT 0"},
+                     "force_now": "INTEGER DEFAULT 0",
+                     "intro_creative_id": "INTEGER DEFAULT 0",
+                     "intro_key": "TEXT DEFAULT ''"},
+            "creatives": {"source_kind": "TEXT DEFAULT 'media'"},
             "media_stats": {"engine": "TEXT DEFAULT ''"},
             "published_history": {"ready_sha256": "TEXT DEFAULT ''",
                                   # перцептивный хеш готового файла:
@@ -968,12 +1015,14 @@ class Store:
                         "cover_on": "INTEGER DEFAULT 0",
                         "covers_per_acc": "INTEGER DEFAULT 0",
                         "delete_covers": "INTEGER DEFAULT 0",
-                        "uniq_on": "INTEGER DEFAULT 0",
+                        "uniq_on": "INTEGER DEFAULT 1",
                         "uniq_policy": "TEXT DEFAULT 'always'",
                         "warmup_on": "INTEGER DEFAULT 1",
                         "created_at": "REAL",
                         "updated_at": "REAL",
                         "video_folder": "TEXT DEFAULT ''",
+                        "intro_on": "INTEGER DEFAULT 0",
+                        "intro_folder": "TEXT DEFAULT ''",
                         "cover_folder": "TEXT DEFAULT ''",
                         "story_folder": "TEXT DEFAULT ''",
                         # фото-посты / карусели: своя папка и число слайдов
@@ -989,9 +1038,11 @@ class Store:
                         "bg_dark": "INTEGER DEFAULT 10",
                         # статический оверлей (позиция/размер фиксированы)
                         "overlay_folder": "TEXT DEFAULT ''",
-                        "overlay_on": "INTEGER DEFAULT 0",
+                        "overlay_on": "INTEGER DEFAULT 1",
                         "delete_render_assets": "INTEGER DEFAULT 0",
-                        "overlay_opacity": "INTEGER DEFAULT 100",
+                        "delete_bg_used": "INTEGER DEFAULT 0",
+                        "delete_overlay_used": "INTEGER DEFAULT 0",
+                        "overlay_opacity": "INTEGER DEFAULT 25",
                         "overlay_scale": "INTEGER DEFAULT 100",
                         "overlay_pos": "TEXT DEFAULT 'center'",
                         "overlay_x": "INTEGER DEFAULT 0",
@@ -1000,6 +1051,7 @@ class Store:
                         "uniq_rotate": "INTEGER DEFAULT 1",
                         "uniq_speed": "INTEGER DEFAULT 1",
                         "uniq_audio": "INTEGER DEFAULT 1",
+                        "uniq_rgbshift": "INTEGER DEFAULT 1",
                         "cover_enabled": "INTEGER DEFAULT 0",
                         "shuffle_files": "INTEGER DEFAULT 0",
                         "show_in_grid": "INTEGER DEFAULT 1",
@@ -1140,6 +1192,25 @@ class Store:
                 if col not in have:
                     self.conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        # Переносим старый общий opt-in удаления в оба независимых флага
+        # ровно один раз, сохраняя выбор существующих пресетов.
+        try:
+            self.conn.execute("""
+                UPDATE presets SET
+                    delete_bg_used = CASE
+                        WHEN COALESCE(delete_bg_used, 0) = 0
+                        THEN COALESCE(delete_render_assets, 0)
+                        ELSE delete_bg_used END,
+                    delete_overlay_used = CASE
+                        WHEN COALESCE(delete_overlay_used, 0) = 0
+                        THEN COALESCE(delete_render_assets, 0)
+                        ELSE delete_overlay_used END,
+                    delete_render_assets = 0
+                WHERE COALESCE(delete_render_assets, 0) != 0
+            """)
+        except sqlite3.Error as exc:  # noqa: BLE001
+            log.debug("миграция удаления ресурсов пресета: %s", exc)
+
         # Старые версии хранили ready-хеши слайдов в той же таблице,
         # что и факт публикации. Задаём им явную служебную метку, иначе
         # карусель из N кадров отображается как N+1 опубликованных постов.
@@ -1309,6 +1380,8 @@ class Store:
                 " preset_id    INTEGER DEFAULT 0,"
                 " task_id      INTEGER DEFAULT 0,"
                 " force_now    INTEGER DEFAULT 0,"
+                " intro_creative_id INTEGER DEFAULT 0,"
+                " intro_key   TEXT DEFAULT '',"
                 " error        TEXT,"
                 " created_at   REAL)")
 
@@ -1317,7 +1390,8 @@ class Store:
                          "attempts", "scheduled_at", "started_at",
                          "published_at", "media_pk", "media_code", "engine",
                          "upload_sec", "verified", "config_id", "preset_id", "task_id",
-                         "force_now", "error", "created_at"}
+                         "force_now", "intro_creative_id", "intro_key",
+                         "error", "created_at"}
             copy_cols = [c for c in cols if c in supported]
             collist = ", ".join(f'"{c}"' for c in copy_cols)
             self.conn.execute(
@@ -1443,6 +1517,16 @@ class Store:
             self._task_context_local = local
         return local
 
+    def current_task_id(self) -> int:
+        """Return this thread's active task ID, or 0 outside a task context."""
+        local = self._task_context()
+        if not getattr(local, "active", False):
+            return 0
+        try:
+            return max(0, int(getattr(local, "task_id", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
     @contextmanager
     def task_context(self, task_id: int | None):
         """Route implicit ``step`` log entries to this job's task only.
@@ -1468,6 +1552,33 @@ class Store:
                     if hasattr(local, name):
                         delattr(local, name)
 
+    def trace_step(self, account_id: int | None, message: str, *,
+                   stage: str = "", job_id: int | None = None,
+                   level: str = "info", task_id: int | None = None) -> None:
+        """Persist one full worker step to the opt-in per-task trace sinks."""
+        try:
+            from . import http_log
+            if not http_log.is_trace_enabled():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        if task_id is not None:
+            try:
+                tid = int(task_id or 0)
+            except (TypeError, ValueError):
+                tid = 0
+        else:
+            local = self._task_context()
+            tid = (int(getattr(local, "task_id", 0) or 0)
+                   if getattr(local, "active", False) else 0)
+        if not tid or not self._task_exists(tid):
+            return
+        http_log.trace_event(
+            "worker.step", task_id=tid, level=level,
+            stage=str(stage or ""), job_id=int(job_id or 0) or None,
+            account_id=int(account_id or 0) or None,
+            message=str(message or ""))
+
     def step(self, account_id: int | None, message: str, *,
              stage: str = "", job_id: int | None = None,
              level: str = "info", task_id: int | None = None) -> None:
@@ -1480,10 +1591,12 @@ class Store:
         должны направлять строки друг другу.
         """
         message = str(message or "")
+        stored_message = (message if _is_full_http_diagnostic(message)
+                          else message[:500])
         self._exec(
             "INSERT INTO steps (account_id, job_id, stage, message, level,"
             " created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (account_id, job_id, stage, message[:500], level, time.time()))
+            (account_id, job_id, stage, stored_message, level, time.time()))
         # держим последние 2000, чтобы база не пухла
         self._exec("DELETE FROM steps WHERE id < (SELECT MAX(id) - 2000 FROM steps)")
 
@@ -1496,6 +1609,8 @@ class Store:
         if tid and not self._task_exists(tid):
             log.warning("шаг не в лог задания: задания #%s больше нет", tid)
             tid = 0
+        self.trace_step(account_id, message, stage=stage, job_id=job_id,
+                        level=level, task_id=tid)
         if tid:
             login = ""
             if account_id:
@@ -2020,6 +2135,21 @@ class Store:
         sets = {k: v for k, v in fields.items() if k in allowed}
         if not sets:
             return
+        if "dsn" in sets:
+            current = self._one("SELECT dsn FROM proxies WHERE id = ?", (pid,))
+            if current:
+                from .proxies import proxy_identity_key
+                if (proxy_identity_key(current.get("dsn") or "")
+                        != proxy_identity_key(sets.get("dsn") or "")):
+                    # last_ip is a cache for this exact endpoint identity. A
+                    # changed username/password/scheme must not inherit the
+                    # old route's IP; explicit new check results in this same
+                    # update call still take precedence over the reset.
+                    sets = {
+                        "last_ip": "", "last_check": None,
+                        "status": "unknown", "latency_ms": None,
+                        **sets,
+                    }
         clause = ", ".join(f"{k} = ?" for k in sets)
         self._exec(f"UPDATE proxies SET {clause} WHERE id = ?",
                    (*sets.values(), pid))
@@ -2038,7 +2168,16 @@ class Store:
             " VALUES (?, ?, 'running', ?, ?, ?, ?)",
             (config_id, config_name, schedule_mode, scheduled_at, total,
              time.time()))
-        return int(cur.lastrowid)
+        task_id = int(cur.lastrowid)
+        try:
+            from . import http_log
+            http_log.trace_event(
+                "task.created", task_id=task_id, config_id=int(config_id or 0),
+                schedule_mode=str(schedule_mode or "now"),
+                scheduled=bool(scheduled_at), total=int(total or 0))
+        except Exception:  # noqa: BLE001
+            pass
+        return task_id
 
     def task(self, tid: int) -> dict | None:
         r = self.conn.execute("SELECT * FROM tasks WHERE id = ?",
@@ -2188,7 +2327,8 @@ class Store:
     # ================= логи задания =================
 
     def task_log(self, tid: int, level: str, message: str,
-                 account_login: str = "", is_detail: int = 0) -> None:
+                 account_login: str = "", is_detail: int = 0,
+                 is_trace: bool = False) -> None:
         """Строка лога строго для конкретного запуска (task_id)."""
         # task_logs.task_id — FK на tasks(id). Если задание уже удалили,
         # строка не пишется вовсе: падать на FOREIGN KEY нельзя, лог —
@@ -2196,12 +2336,15 @@ class Store:
         if not self._task_exists(tid):
             return
         message = str(message or "")
+        stored_message = (message if is_trace or
+                          _is_full_http_diagnostic(message)
+                          else message[:2000])
         self._exec(
             "INSERT INTO task_logs (task_id, level, account_login, message,"
             " is_detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (tid, level if level in ("info", "success", "warn", "error")
-             else "info", account_login, str(message)[:2000],
-             int(bool(is_detail)), time.time()))
+             else "info", account_login, stored_message,
+             int(bool(is_detail or is_trace)), time.time()))
 
     def task_logs(self, tid: int, after_id: int = 0,
                   limit: int = 2000) -> list[dict]:
@@ -2294,23 +2437,25 @@ class Store:
     # ================= списки аккаунтов =================
 
     def account_lists(self) -> list[dict]:
-        """Все списки аккаунтов + счётчики (сколько всего и сколько живых)."""
+        """All account lists with counts from the canonical readiness check."""
+        from .account_readiness import evaluate_account_readiness
+
         rows = [dict(r) for r in self.conn.execute(
             "SELECT * FROM account_lists ORDER BY id").fetchall()]
-        for r in rows:
-            stats = self.conn.execute(
-                "SELECT COUNT(*) AS total,"
-                " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS live,"
-                " SUM(CASE WHEN status IN ('error','challenge','checkpoint',"
-                "                           'ban','banned','suspended',"
-                "                           'login_required')"
-                "          THEN 1 ELSE 0 END) AS bad,"
-                " SUM(CASE WHEN status='new' THEN 1 ELSE 0 END) AS fresh "
-                "FROM accounts WHERE list_id = ?", (r["id"],)).fetchone()
-            r["total"] = int(stats["total"] or 0)
-            r["live"] = int(stats["live"] or 0)
-            r["bad"] = int(stats["bad"] or 0)
-            r["unchecked"] = int(stats["fresh"] or 0)
+        for row in rows:
+            accounts = self._all(
+                "SELECT * FROM accounts WHERE list_id = ?", (row["id"],))
+            readiness = [evaluate_account_readiness(account)
+                         for account in accounts]
+            row["total"] = len(accounts)
+            # The configuration picker uses `live` as its preflight count;
+            # include structurally valid, not-yet-checked sessions too.
+            row["live"] = sum(1 for result in readiness if result["ok"])
+            row["bad"] = sum(1 for result in readiness if not result["ok"])
+            row["unchecked"] = sum(
+                1 for result in readiness
+                if result["ok"]
+                and result["status"] in ("", "new", "unchecked"))
         return rows
 
     def add_account_list(self, name: str, note: str = "") -> int:
@@ -2621,10 +2766,22 @@ class Store:
         self.log(aid, "info" if status == "ok" else "warning",
                  f"{status}: {detail}" if detail else status)
 
-    def cooldown(self, aid: int, minutes: int) -> None:
+    def cooldown(self, aid: int, minutes: int, reason: str = "") -> None:
+        # Preserve the reason written immediately before the pause. Callers
+        # that know the classified cause can pass it explicitly so an old
+        # network detail can never turn a new Instagram throttle releasable.
+        current = self.account(aid) or {}
+        reason = str(reason or current.get("status_detail") or "").strip()
+        low = reason.lower()
+        if low.startswith("пауза "):
+            reason = reason.partition(" · ")[2].strip()
+        elif low.startswith("пауза снята"):
+            reason = ""
+        detail = f"пауза {minutes} мин"
+        if reason:
+            detail += f" · {reason}"
         self.update_account(aid, cooldown_until=time.time() + minutes * 60,
-                            status="cooldown",
-                            status_detail=f"пауза {minutes} мин")
+                            status="cooldown", status_detail=detail[:500])
 
     # ═══════════════════════════════════════════════════════════════
     #  Ручной запуск: снятие сетевых пауз
@@ -2652,7 +2809,7 @@ class Store:
         "сеть", "прокси", "proxy", "network", "таймаут", "timeout",
         "curl:", "connect", "туннел", "tunnel", "dns", "resolve",
         "обрыв", "соединен", "ssl", "tls", "html-заглушк", "заглушка",
-        "429", "parse", "разбор", "unknown", "неизвестн",
+        "parse", "разбор",
     )
 
     # Признаки антиспама Instagram — такие паузы НЕ снимаем.
@@ -2774,14 +2931,17 @@ class Store:
 
     def add_creative(self, filename: str, path: str, file_hash: str,
                      caption: str = "", duration: float = 0, width: int = 0,
-                     height: int = 0, size_mb: float = 0) -> int | None:
+                     height: int = 0, size_mb: float = 0, *,
+                     enabled: int = 1,
+                     source_kind: str = "media") -> int | None:
         try:
             cur = self._exec(
                 "INSERT INTO creatives (filename, path, file_hash, caption,"
-                " duration, width, height, size_mb, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " duration, width, height, size_mb, enabled, source_kind,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (filename, path, file_hash, caption, duration, width, height,
-                 size_mb, time.time()),
+                 size_mb, int(bool(enabled)), str(source_kind or "media"),
+                 time.time()),
             )
             return int(cur.lastrowid)
         except sqlite3.IntegrityError as exc:
@@ -2797,9 +2957,19 @@ class Store:
     def creative(self, cid: int) -> dict | None:
         return self._one("SELECT * FROM creatives WHERE id = ?", (cid,))
 
+    def preset_intro_published(self, account_id: int, preset_id: int,
+                               intro_key: str) -> bool:
+        if not intro_key:
+            return False
+        return bool(self._one(
+            "SELECT 1 AS found FROM preset_intro_history"
+            " WHERE account_id=? AND preset_id=? AND intro_key=? LIMIT 1",
+            (int(account_id), int(preset_id), str(intro_key))))
+
     def update_creative(self, cid: int, **fields) -> None:
         allowed = {"caption", "uniq_path", "uniq_status", "uniq_error",
-                   "enabled", "duration", "width", "height", "size_mb"}
+                   "enabled", "source_kind", "duration", "width", "height",
+                   "size_mb"}
         sets = {k: v for k, v in fields.items() if k in allowed}
         if not sets:
             return
@@ -2819,7 +2989,9 @@ class Store:
                 force_now: bool = False,
                 creative_ids: list[int] | None = None,
                 total_count: int | None = None,
-                config_id: int = 0) -> int | None:
+                config_id: int = 0,
+                intro_creative_id: int = 0,
+                intro_key: str = "") -> int | None:
         """Create one queue row for an account, optionally containing a batch.
 
         ``creative_ids`` preserves the ordered N-post plan in one job row;
@@ -2876,12 +3048,14 @@ class Store:
             cur = self._exec(
                 "INSERT INTO jobs (account_id, creative_id, creative_ids,"
                 " total_count, completed_count, scheduled_at, config_id,"
-                " preset_id, task_id, force_now, created_at)"
-                " VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
+                " preset_id, task_id, force_now, intro_creative_id, intro_key,"
+                " created_at)"
+                " VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (account_id, creative_id, ids_json, count,
                  scheduled_at if scheduled_at is not None else time.time(),
                  int(config_id or 0), int(preset_id or 0), int(task_id or 0),
-                 1 if force_now else 0, time.time()),
+                 1 if force_now else 0, int(intro_creative_id or 0),
+                 str(intro_key or ""), time.time()),
             )
             return int(cur.lastrowid)
         except sqlite3.IntegrityError as exc:
@@ -3117,9 +3291,10 @@ class Store:
                " AND (COALESCE(j.task_id, 0) = 0"
                "      OR t.status IN ('running', 'scheduled'))"
                " AND (j.scheduled_at <= ? OR COALESCE(j.force_now, 0) = 1)"
-               " AND a.enabled = 1 AND a.cooldown_until <= ?"
+               " AND a.enabled = 1 AND COALESCE(a.exhausted,0) = 0"
+               " AND a.cooldown_until <= ?"
                " AND LOWER(COALESCE(a.status,'')) NOT IN"
-               " ('challenge','checkpoint','ban','banned','suspended',"
+               " ('error','challenge','checkpoint','ban','banned','suspended',"
                "  'login_required')")
         params: list = [time.time(), time.time()]
         if exclude_accounts:
@@ -3142,24 +3317,47 @@ class Store:
 
     def record_job_post(self, jid: int, *, media_pk: str = "",
                          media_code: str = "", engine: str = "",
-                         upload_sec: float = 0, verified: int = 0) -> int:
-        """Persist one successful publication inside an account-level job."""
+                         upload_sec: float = 0, verified: int = 0,
+                         creative_id: int | None = None) -> int:
+        """Persist a successful post and, for intro, its profile marker atomically."""
         now = time.time()
-        self._exec(
-            "UPDATE jobs SET completed_count=COALESCE(completed_count,0)+1,"
-            " media_pk=COALESCE(NULLIF(?,''),media_pk),"
-            " media_code=COALESCE(NULLIF(?,''),media_code),"
-            " engine=COALESCE(NULLIF(?,''),engine),"
-            " upload_sec=COALESCE(upload_sec,0)+?,"
-            " verified=MAX(COALESCE(verified,0),?), published_at=?"
-            " WHERE id=? AND status='running'",
-            (media_pk, media_code, engine, float(upload_sec or 0),
-             int(bool(verified)), now, int(jid)))
-        row = self.job(jid)
-        if row:
-            self.update_account(row["account_id"], last_post=now)
-            return int(row.get("completed_count") or 0)
-        return 0
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT account_id,preset_id,task_id,completed_count,"
+                " intro_creative_id,intro_key FROM jobs"
+                " WHERE id=? AND status='running'", (int(jid),)
+            ).fetchone()
+            if not row:
+                return 0
+            cur = self.conn.execute(
+                "UPDATE jobs SET completed_count=COALESCE(completed_count,0)+1,"
+                " media_pk=COALESCE(NULLIF(?,''),media_pk),"
+                " media_code=COALESCE(NULLIF(?,''),media_code),"
+                " engine=COALESCE(NULLIF(?,''),engine),"
+                " upload_sec=COALESCE(upload_sec,0)+?,"
+                " verified=MAX(COALESCE(verified,0),?), published_at=?"
+                " WHERE id=? AND status='running'",
+                (media_pk, media_code, engine, float(upload_sec or 0),
+                 int(bool(verified)), now, int(jid)))
+            if cur.rowcount != 1:
+                self.conn.commit()
+                return 0
+            completed = int(row["completed_count"] or 0) + 1
+            intro_id = int(row["intro_creative_id"] or 0)
+            intro_key = str(row["intro_key"] or "")
+            if (completed == 1 and creative_id is not None
+                    and int(creative_id) == intro_id and intro_id > 0
+                    and intro_key and int(row["preset_id"] or 0) > 0):
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO preset_intro_history"
+                    " (account_id,preset_id,intro_key,task_id,creative_id,published_at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (int(row["account_id"]), int(row["preset_id"]), intro_key,
+                     int(row["task_id"] or 0), intro_id, now))
+            self.conn.execute("UPDATE accounts SET last_post=? WHERE id=?",
+                              (now, int(row["account_id"])))
+            self.conn.commit()
+            return completed
 
     def finish_job(self, jid: int, status: str, *, media_pk: str = "",
                    media_code: str = "", error: str = "", engine: str = "",
@@ -3496,10 +3694,12 @@ class Store:
 
     def log(self, account_id: int | None, level: str, message: str) -> None:
         message = str(message or "")
+        stored_message = (message if _is_full_http_diagnostic(message)
+                          else message[:1000])
         self._exec(
             "INSERT INTO events (account_id, level, message, created_at)"
             " VALUES (?, ?, ?, ?)",
-            (account_id, level, message[:1000], time.time()))
+            (account_id, level, stored_message, time.time()))
 
     def events(self, limit: int = 100, account_id: int | None = None) -> list[dict]:
         if account_id:

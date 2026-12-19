@@ -173,7 +173,8 @@ check(dev1.get("device_id") == "GUID-AAAA"
       and not str(dev1.get("device_id") or "").lower().startswith("android-"),
       "движок 1: Android device_id отброшен, сохранён iOS guid",
       dev1.get("device_id"))
-check(dev1.get("resolution") == "1242x2688", "движок 1: экран из сессии",
+check(dev1.get("resolution") == "1242x2688",
+      "движок 1: физическое разрешение из сессии",
       dev1.get("resolution"))
 check(dev1.get("tz_name") == "America/New_York", "движок 1: таймзона",
       dev1.get("tz_name"))
@@ -186,7 +187,8 @@ check(dev2.get("app_version") == "449.0.0.52.84", "движок 2: IG из се�
       dev2.get("app_version"))
 check(dev2.get("phone_id") == "99999999-8888-7777-6666-555555555555",
       "движок 2: phone_id 1-в-1", str(dev2.get("phone_id"))[:20])
-check(dev2.get("resolution") == "1125x2436", "движок 2: экран из сессии",
+check(dev2.get("resolution") == "1125x2436",
+      "движок 2: физическое разрешение из сессии",
       dev2.get("resolution"))
 
 check(dev1.get("model") != dev2.get("model"),
@@ -296,10 +298,18 @@ if c1 and c2:
     check(c2["model"] == "iPhone10,6" and c2["os"] == "16.7.2",
           "поток 2: device_settings из сессии",
           f"{c2['model']} / {c2['os']}")
-    check(c1["resolution"] == "1242x2688", "поток 1: экран 1242x2688",
+    check(c1["resolution"] == "1242x2688",
+          "поток 1: device_settings сохраняет физические пиксели",
           str(c1["resolution"]))
-    check(c2["resolution"] == "1125x2436", "поток 2: экран 1125x2436",
+    check(c2["resolution"] == "1125x2436",
+          "поток 2: device_settings сохраняет физические пиксели",
           str(c2["resolution"]))
+    check("scale=3.00; 1242x2688;" in c1["private_ua"],
+          "поток 1: HTTP User-Agent сохраняет физические пиксели",
+          c1["private_ua"])
+    check("scale=3.00; 1125x2436;" in c2["private_ua"],
+          "поток 2: HTTP User-Agent сохраняет физические пиксели",
+          c2["private_ua"])
     check(c1["app_version"] == "456.0.0.36.62",
           "поток 1: версия IG в клиенте", str(c1["app_version"]))
     check(c2["app_version"] == "449.0.0.52.84",

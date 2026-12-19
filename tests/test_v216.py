@@ -51,8 +51,10 @@ def head(title):
     print("=" * 70)
 
 
+# These v2.1.6 wire-shape checks exercise the IGT:2-only route; routed Cookie
+# auth and same-account identity validation have dedicated Step 8 regressions.
 TOKEN = ("Bearer IGT:2:" + base64.b64encode(json.dumps(
-    {"ds_user_id": "5522113344", "sessionid": "5522113344%3Asess%3A1",
+    {"ds_user_id": "5522113344",
      "uuid": "UUID-1", "device_id": "DEV-1", "phone_id": "PH-1",
      "mid": "MID-DUMP", "www_claim": ""}).encode()).decode())
 
@@ -104,7 +106,11 @@ def make_client(tmp, account_extra=None, state=None):
     sf = tmp / f"s{len(list(tmp.glob('s*.json')))}.json"
     if state:
         sf.write_text(json.dumps(state), encoding="utf-8")
-    return tls.NativeIosClient(sf, acc, proxy="http://127.0.0.1:8000")
+    client = tls.NativeIosClient(sf, acc, proxy="http://127.0.0.1:8000")
+    # Wire-shape checks begin after the login/current_user preflight. The
+    # separate Step 8 regression test exercises the required first-POST GET.
+    client._kraken_current_user_live = True
+    return client
 
 
 def hdr(call, name):
@@ -360,8 +366,11 @@ cl2.headers["X-Bloks-Version-Id"] = "BLOKS-1"
 def profile_response(method, url, **kwargs):
     if "current_user" in url:
         return FakeResp(200, {"status": "ok", "user": {
-            "pk": 5522113344, "first_name": "Live Name", "username": "t",
+            "pk": 5522113344, "username": "t", "first_name": "Live Name",
+            "biography": "Live biography",
+            "external_url": "https://example.test/profile",
             "email": "t@example.test", "phone_number": "+38160000000",
+            "gender": "2",
         }})
     return FakeResp(200, {"status": "ok"})
 

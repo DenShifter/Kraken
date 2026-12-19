@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -58,7 +58,9 @@ class FakeHttpSession:
                                        FakeResponse(url=url))
 
     def request(self, method, url, **kwargs):
-        self.calls.append({"method": method.upper(), "url": url, **kwargs})
+        self.calls.append({"method": method.upper(), "url": url,
+                           "cookies_at_request": self.cookies.get_dict(),
+                           **kwargs})
         response = self.responder(method.upper(), url, kwargs)
         response.url = url
         return response
@@ -74,28 +76,46 @@ class FakeHttpSession:
 
 
 PROFILE = {
-    "first_name": "Ada",
     "username": "ada_ios",
-    "email": "ada@example.test",
-    "phone_number": "+38160000000",
+    "first_name": "Ada",
     "biography": "old bio",
     "external_url": "https://example.test/profile",
+    "email": "ada@example.test",
+    "phone_number": "+38160000000",
+    "gender": "2",
 }
+
+
+def header(call, name):
+    wanted = str(name).lower()
+    return next((str(value) for key, value in
+                 (call.get("headers") or {}).items()
+                 if str(key).lower() == wanted), "")
 
 
 def make_client(responder=None, cookies=None):
     client = tls.NativeIosClient.__new__(tls.NativeIosClient)
     client.account = {}
-    client.state = {"authorization": "Bearer IGT:2:test", "cookies": {}}
+    client.state = {
+        "authorization": "Bearer IGT:2:test", "cookies": {},
+        "ds_user_id": "123456", "www_claim": "hmac.profile-claim",
+        "rur": "RVA,EDIT", "mid": "MID-EDIT",
+    }
     client.uuids = {
         "ds_user_id": "123456",
         "device_id": "device-uuid",
         "phone_id": "phone-uuid",
     }
     client.user_id = "123456"
+    # These API form tests model a client after its startup current_user GET.
+    client._kraken_current_user_live = True
     client.headers = tls.CaseInsensitiveDict({
         "Authorization": "Bearer IGT:2:test",
         "X-IG-App-ID": tls.NativeIosClient.APP_ID,
+        "X-IG-WWW-Claim": "hmac.profile-claim",
+        "X-MID": "MID-EDIT",
+        "ig-u-ds-user-id": "123456",
+        "ig-u-rur": "RVA,EDIT",
     })
     client.private = FakeHttpSession(responder, cookies)
     client.private.headers.update(client.headers)
@@ -237,18 +257,32 @@ class Step7IosApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kraken-native-avatar-") as td:
             source = Path(td) / "profile.png"
             Image.new("RGBA", (1600, 1200), (20, 80, 140, 180)).save(source)
-            client = make_client()
+            def responder(method, url, _kwargs):
+                if method == "GET" and "/accounts/current_user/" in url:
+                    return FakeResponse(
+                        {"user": {"pk": "123456", "username": "ada_ios"}},
+                        headers={"ig-set-www-claim": "hmac.avatar-init"})
+                return FakeResponse({"status": "ok"})
+
+            client = make_client(responder=responder)
             engine = ApiEngine.__new__(ApiEngine)
             engine._logged_in = True
             engine.cl = client
             engine.save = Mock()
 
-            self.assertTrue(engine.change_avatar(source))
+            with patch("kraken.tls.time.sleep"), \
+                    patch("kraken.tls.random.uniform", return_value=2.0):
+                self.assertTrue(engine.change_avatar(source))
             calls = client.private.calls
-            self.assertEqual(len(calls), 2, calls)
-            rupload, change = calls
+            self.assertEqual(len(calls), 3, calls)
+            init_get, rupload, change = calls
+            self.assertEqual(init_get["method"], "GET")
+            self.assertIn("/accounts/current_user/", init_get["url"])
             self.assertEqual(rupload["method"], "POST")
             self.assertIn("/rupload_igphoto/", rupload["url"])
+            self.assertTrue(header(rupload, "Authorization").startswith(
+                "Bearer IGT:2:"))
+            self.assertEqual(header(rupload, "Cookie"), "")
             params = json.loads(rupload["headers"]["X-Instagram-Rupload-Params"])
             self.assertEqual(params["media_type"], "1")
             self.assertTrue(params["upload_id"])
@@ -297,7 +331,7 @@ class Step7IosApiTests(unittest.TestCase):
                          "https://i.instagram.com/api/v1/accounts/current_user/?edit=true")
         self.assertEqual(calls[1]["url"],
                          "https://i.instagram.com/api/v1/accounts/edit_profile/")
-        self.assertEqual(calls[1]["headers"]["Content-Type"], tls.FORM_CONTENT_TYPE)
+        self.assertEqual(header(calls[1], "Content-Type"), tls.FORM_CONTENT_TYPE)
         signed = parse_qs(calls[1]["data"])["signed_body"][0]
         payload = json.loads(signed[len("SIGNATURE."):])
         for key, value in PROFILE.items():
@@ -305,6 +339,180 @@ class Step7IosApiTests(unittest.TestCase):
         self.assertEqual(payload["_uid"], "123456")
         self.assertEqual(payload["_uuid"], "device-uuid")
         self.assertEqual(payload["device_id"], "phone-uuid")
+        self.assertTrue(signed.startswith("SIGNATURE."))
+        self.assertEqual(header(calls[1], "ig-u-rur"), "RVA,EDIT")
+        self.assertEqual(header(calls[1], "ig-u-ds-user-id"), "123456")
+        self.assertEqual(header(calls[1], "X-MID"), "MID-EDIT")
+        self.assertEqual(header(calls[1], "X-IG-WWW-Claim"),
+                         "hmac.profile-claim")
+
+    def test_bio_update_uses_full_name_for_literal_missing_first_name(self):
+        profile = dict(PROFILE)
+        profile["first_name"] = "missing"
+        profile["full_name"] = "Ada Lovelace"
+
+        def respond(method, url, kwargs):
+            if "/accounts/current_user/" in url:
+                return FakeResponse({"user": profile})
+            return FakeResponse({"status": "ok"})
+
+        client = make_client(respond)
+        with self.assertLogs("kraken.tls", level="INFO") as captured:
+            result = client.set_biography("updated bio")
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual([call["method"] for call in client.private.calls],
+                         ["GET", "POST"])
+        self.assertIn("current_user/?edit=true", client.private.calls[0]["url"])
+        signed = parse_qs(client.private.calls[1]["data"])["signed_body"][0]
+        payload = json.loads(signed[len("SIGNATURE."):])
+        self.assertEqual(payload["first_name"], "Ada Lovelace")
+        self.assertEqual(payload["biography"], "updated bio")
+        for key, value in PROFILE.items():
+            if key not in {"first_name", "biography"}:
+                self.assertEqual(payload[key], value)
+        self.assertTrue(any(
+            "first_name was missing or empty; using full_name fallback" in line
+            for line in captured.output), captured.output)
+
+    def test_edit_profile_omits_missing_first_name_and_empty_unchanged_fields(self):
+        profile = dict(PROFILE)
+        profile.pop("first_name")
+        profile.update({"external_url": "", "phone_number": ""})
+        client = make_client(
+            lambda method, _url, _kwargs: FakeResponse({"user": profile})
+            if method == "GET" else FakeResponse({"status": "ok"}))
+
+        result = client.account_edit(biography="new bio")
+
+        self.assertEqual(result, {"status": "ok"})
+        signed = parse_qs(client.private.calls[-1]["data"])["signed_body"][0]
+        payload = json.loads(signed.split(".", 1)[1])
+        self.assertEqual(payload["biography"], "new bio")
+        self.assertNotIn("first_name", payload)
+        self.assertNotIn("external_url", payload)
+        self.assertNotIn("phone_number", payload)
+        self.assertNotIn("", payload.values())
+
+    def test_bio_only_edit_profile_payload_and_cookie_names_are_exact(self):
+        profile = {
+            "username": "ada_ios", "full_name": "Ada Lovelace",
+            "biography": "old bio", "external_url": "",
+            "email": "ada@example.test", "phone_number": "", "gender": 2,
+        }
+
+        def respond(method, _url, _kwargs):
+            return FakeResponse({"status": "ok", "user": profile}) \
+                if method == "GET" else FakeResponse({"status": "ok"})
+
+        client = make_client(
+            respond, cookies={"ds_user_id": "123456", "mid": "MID-EDIT",
+                     "rur": "RVA,EDIT"})
+        client.account["cookies"] = []
+        client.account["cookies_json"] = "[]"
+        token = ios_session.encode_token({
+            "ds_user_id": "123456", "sessionid": "123456:payload-session",
+            "mid": "MID-EDIT", "rur": "RVA,EDIT",
+        })
+        client.account["ios_token"] = token
+        client.state["authorization"] = token
+        client.headers["Authorization"] = token
+        client.private.headers["Authorization"] = token
+
+        result = client.account_edit(biography="new bio")
+
+        self.assertEqual(result, {"status": "ok"})
+        post = client.private.calls[-1]
+        signed = parse_qs(post["data"])["signed_body"][0]
+        payload = json.loads(signed.split(".", 1)[1])
+        self.assertEqual(set(payload), {
+            "_uid", "_uuid", "biography", "device_id", "email",
+            "first_name", "gender", "username",
+        })
+        self.assertEqual(payload["biography"], "new bio")
+        self.assertEqual(payload["first_name"], "Ada Lovelace")
+        self.assertEqual(payload["email"], "ada@example.test")
+        self.assertEqual(set(post["cookies_at_request"]),
+                         {"ds_user_id", "mid", "rur"})
+        self.assertNotIn("sessionid", post["cookies_at_request"])
+        self.assertNotIn("csrftoken", post["cookies_at_request"])
+        self.assertEqual(header(post, "Cookie"), "")
+        request_authorization = header(post, "Authorization")
+        self.assertTrue(request_authorization.startswith("Bearer IGT:2:"))
+        self.assertEqual(
+            ios_session.decode_token(
+                request_authorization.split("IGT:2:", 1)[1]),
+            ios_session.decode_token(token.split("IGT:2:", 1)[1]))
+
+    def test_account_edit_without_requested_fields_does_not_make_requests(self):
+        client = make_client()
+
+        result = client.account_edit()
+
+        self.assertEqual(result, {"status": "ok", "skipped": True})
+        self.assertEqual(client.private.calls, [])
+
+    def test_account_edit_adds_required_headers_from_session_state(self):
+        def respond(method, url, kwargs):
+            if "current_user/" in url:
+                return FakeResponse({"user": PROFILE})
+            return FakeResponse({"status": "ok"})
+
+        client = make_client(respond)
+        required = {"ig-u-rur", "ig-u-ds-user-id", "x-mid",
+                    "x-ig-www-claim"}
+        for container in (client.headers, client.private.headers):
+            for key in tuple(container):
+                if str(key).lower() in required:
+                    container.pop(key)
+
+        result = client.account_edit(biography="new bio")
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual([call["method"] for call in client.private.calls],
+                         ["GET", "POST"])
+        post = client.private.calls[-1]
+        self.assertEqual(header(post, "ig-u-rur"), "RVA,EDIT")
+        self.assertEqual(header(post, "ig-u-ds-user-id"), "123456")
+        self.assertEqual(header(post, "x-mid"), "MID-EDIT")
+        self.assertEqual(header(post, "x-ig-www-claim"),
+                         "hmac.profile-claim")
+
+    def test_account_edit_refuses_missing_required_headers_before_post(self):
+        client = make_client(lambda *_: FakeResponse({"user": PROFILE}))
+        client.state.pop("rur")
+        client.state.pop("mid")
+        for container in (client.headers, client.private.headers):
+            for key in tuple(container):
+                if str(key).lower() in {"ig-u-rur", "x-mid"}:
+                    container.pop(key)
+
+        with self.assertRaisesRegex(
+                RuntimeError,
+                "missing required session headers ig-u-rur, X-MID"):
+            client.account_edit(biography="new bio")
+
+        self.assertEqual([call["method"] for call in client.private.calls], ["GET"])
+
+    def test_account_edit_refuses_incomplete_current_user_without_post(self):
+        partial_profile = {key: value for key, value in PROFILE.items()
+                           if key not in {"email", "gender"}}
+        client = make_client(lambda *_: FakeResponse({"user": partial_profile}))
+
+        with self.assertRaisesRegex(RuntimeError,
+                                    "omitted required profile fields: email, gender"):
+            client.account_edit(biography="new bio")
+
+        self.assertEqual([call["method"] for call in client.private.calls], ["GET"])
+        self.assertIn("current_user/?edit=true", client.private.calls[0]["url"])
+
+    def test_account_edit_with_unchanged_profile_value_skips_post(self):
+        client = make_client(lambda *_: FakeResponse({"user": PROFILE}))
+
+        result = client.account_edit(external_url=PROFILE["external_url"])
+
+        self.assertEqual(result, {"status": "ok", "skipped": True})
+        self.assertEqual([call["method"] for call in client.private.calls], ["GET"])
 
     def test_api_engine_bio_update_uses_account_edit_profile(self):
         engine = ApiEngine.__new__(ApiEngine)
@@ -328,7 +536,8 @@ class Step7IosApiTests(unittest.TestCase):
         self.assertTrue(result.get("skipped"))
         self.assertEqual(len(client.private.calls), 1)
         self.assertEqual(client.private.calls[0]["method"], "GET")
-        self.assertTrue(any("biography unchanged" in line for line in logs.output))
+        self.assertTrue(any("requested values unchanged" in line
+                            for line in logs.output))
 
 
 if __name__ == "__main__":

@@ -73,6 +73,42 @@ try:
     chk("манифест без version отвергнут", False)
 except ValueError:
     chk("манифест без version отвергнут", True)
+try:
+    updater.validate_manifest({
+        "version": "2.2.0",
+        "assets": {"portable": {"url": "https://example.com/KRAKEN.zip"}},
+    })
+    chk("манифест без SHA256 отвергнут", False)
+except ValueError:
+    chk("манифест без SHA256 отвергнут", True)
+try:
+    updater.validate_manifest({
+        "version": "../../evil",
+        "assets": {"portable": {
+            "url": "https://example.com/KRAKEN.zip", "sha256": "ab" * 32,
+        }},
+    })
+    chk("манифест с небезопасной версией отвергнут", False)
+except ValueError:
+    chk("манифест с небезопасной версией отвергнут", True)
+
+full_notes = (
+    "## v2.2.0 — новая версия\n\n"
+    "- Текущая функция готова.\n\n"
+    "### Установка\n- Установить поверх 2.1.9.\n\n"
+    "## v2.1.9 — старая версия\n\n"
+    "- Старое исправление не должно попасть в диалог."
+)
+summary = updater.compact_release_notes(full_notes, "2.2.0")
+chk("release notes: оставлена только текущая версия",
+    "Текущая функция" in summary and "Старое исправление" not in summary)
+chk("release notes: вложенный раздел установки сохранён",
+    "Установить поверх 2.1.9" in summary)
+chk("release notes: версия без секции использует первую",
+    "Текущая функция" in updater.compact_release_notes(full_notes, "9.9.9"))
+chk("release notes: длинный plain text ограничен",
+    len(updater.compact_release_notes("x" * 10000))
+    <= updater.MAX_RELEASE_NOTES_CHARS)
 
 print()
 print("═" * 66)
@@ -142,6 +178,9 @@ zpath = make_zip(tmp / "upd.zip", {
     "storage/presets/mine/media/x.mp4": b"USER PRESET",
     "logs/kraken.log": b"USER LOG",
     "../evil.txt": b"attack",
+    "D:/evil-drive.txt": b"absolute drive path",
+    "D:evil-drive-relative.txt": b"drive-relative path",
+    "//server/share/evil-unc.txt": b"UNC path",
 })
 target = tmp / "install"
 target.mkdir()
@@ -153,7 +192,8 @@ target.mkdir()
 (target / "old-program.dll").write_text("удалится? нет — наложение")
 
 applied = updater.apply_zip(zpath, target)
-chk("apply_zip: файлы записаны", applied >= 4, f"{applied} файлов")
+chk("apply_zip: только 4 безопасных файла записаны",
+    applied == 4, f"{applied} файлов")
 chk("apply_zip: код обновлён",
     (target / "web" / "index.html").read_text() == "<html>new</html>")
 chk("apply_zip: state.db не тронут",
@@ -166,6 +206,24 @@ chk("apply_zip: пользовательский пресет цел",
 chk("apply_zip: старый файл остался (наложение)",
     (target / "old-program.dll").exists())
 chk("apply_zip: путь ../ отвергнут", not (tmp / "evil.txt").exists())
+chk("apply_zip: drive-relative/absolute и UNC пути отвергнуты",
+    not (target / "D:" / "evil-drive.txt").exists() and
+    not (target / "D:evil-drive-relative.txt").exists() and
+    not (target / "server" / "share" / "evil-unc.txt").exists())
+outside = tmp / "outside-install"
+outside.mkdir()
+link = target / "external-dir"
+try:
+    link.symlink_to(outside, target_is_directory=True)
+except (OSError, NotImplementedError):
+    print("[SKIP] apply_zip: symlink containment (symlink creation unavailable)")
+else:
+    symlink_zip = make_zip(tmp / "symlink.zip", {
+        "external-dir/escaped.txt": b"attack",
+    })
+    symlink_applied = updater.apply_zip(symlink_zip, target)
+    chk("apply_zip: existing symlink outside install rejected",
+        symlink_applied == 0 and not (outside / "escaped.txt").exists())
 
 print()
 print("═" * 66)
@@ -273,8 +331,26 @@ chk("check: ссылка и sha разобраны",
 chk("cached_status отдаёт тот же результат",
     updater.cached_status().get("latest") == "2.2.0")
 
+long_manifest = dict(manifest)
+long_manifest["notes"] = full_notes
+updater.fetch_manifest = lambda url=None, timeout=10: long_manifest
+try:
+    summarized = updater.check()
+finally:
+    updater.fetch_manifest = orig_fetch
+chk("check: в доступном обновлении только его release notes",
+    "Текущая функция" in summarized.get("notes", "") and
+    "Старое исправление" not in summarized.get("notes", ""))
+chk("cached_status: не отправляет ссылки и хеши в каждый /api/state",
+    not ({"portable_url", "installer_url", "sha256", "size"}
+         & set(updater.cached_status())))
+
 updater.fetch_manifest = lambda url=None, timeout=10: {
-    "version": "2.1.0", "assets": {"portable": {"url": "https://x/y.zip"}}}
+    "version": updater.current_version(),
+    "assets": {"portable": {
+        "url": "https://x/y.zip", "sha256": "aa" * 32,
+    }},
+}
 try:
     same = updater.check()
 finally:
@@ -311,7 +387,8 @@ chk("update_helper.py как процесс: код 0", proc.returncode == 0,
 chk("update_helper.py установил файл",
     (t3 / "kraken" / "new_module.py").exists())
 
-orig_check, orig_download = updater.check, updater.download
+orig_check, orig_download, orig_schedule = (
+    updater.check, updater.download, updater.schedule_apply)
 updater.check = lambda force=False, url=None: {
     "ok": True, "current": "2.1.0", "latest": "2.2.0", "available": True,
     "notes": "", "portable_url": "https://example.com/k.zip", "sha256": "",
@@ -327,7 +404,17 @@ def _fake_download(url, dest, expected_sha256="", progress=None, timeout=0):
     return Path(dest)
 
 
+captured_apply = {}
+
+
+def _fake_schedule(zip_path, target_dir, wait_pid=None):
+    captured_apply.update(zip=Path(zip_path), target=Path(target_dir),
+                          wait_pid=wait_pid)
+    return ["fake-updater", str(zip_path)]
+
+
 updater.download = _fake_download
+updater.schedule_apply = _fake_schedule
 try:
     started = updater.begin_update(apply=False, exit_process=False)
     chk("begin_update: принял работу", started.get("ok") is True)
@@ -342,8 +429,26 @@ try:
     chk("begin_update: пока идёт — отказ",
         updater.begin_update(apply=False, exit_process=False).get("ok") is False)
     updater._set_job(state="idle")
+
+    started_apply = updater.begin_update(apply=True, exit_process=False)
+    chk("begin_update: принял установку", started_apply.get("ok") is True)
+    state = ""
+    for _ in range(100):
+        state = updater.job_status().get("state")
+        if state in ("restarting", "error"):
+            break
+        time.sleep(0.05)
+    chk("begin_update: скачал и дошёл до перезапуска",
+        state == "restarting", state)
+    chk("begin_update: helper вызван с архивом и каталогом программы",
+        bool(captured_apply.get("zip")) and
+        captured_apply.get("zip").is_file() and
+        captured_apply.get("target") == updater.PROG_DIR and
+        captured_apply.get("wait_pid") == __import__("os").getpid())
+    updater._set_job(state="idle")
 finally:
-    updater.check, updater.download = orig_check, orig_download
+    updater.check, updater.download, updater.schedule_apply = (
+        orig_check, orig_download, orig_schedule)
 
 print()
 print("─" * 66)

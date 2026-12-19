@@ -215,7 +215,13 @@ class _Resp:
     text = '{"status":"ok"}'
 
     def json(self):
-        return {"status": "ok"}
+        return {"status": "ok", "user": {
+            "pk": "5522113344", "username": "account",
+            "first_name": "Ada", "biography": "Old biography",
+            "external_url": "https://example.test/profile",
+            "email": "ada@example.test", "phone_number": "+38160000000",
+            "gender": "2",
+        }}
 
 
 def capture(cl, call):
@@ -442,8 +448,9 @@ throttle_branch = ws.split("if ekind == ErrorKind.THROTTLE:", 1)[1].split(
     "if ekind == ErrorKind.MEDIA:", 1)[0]
 run_session = ws.split("def _run_session(", 1)[1].split(
     "def _run_single(", 1)[0]
-chk("429 ставит cooldown и помечает лимит",
-    "self.store.cooldown(acc[\"id\"], mins)" in throttle_branch
+chk("429 ставит cooldown с причиной throttle и помечает лимит",
+    "self.store.cooldown(" in throttle_branch
+    and 'reason=f"Instagram throttle: {text}"' in throttle_branch
     and 'self._task_mark("limit"' in throttle_branch)
 chk("ошибка публикации останавливает текущую пачку до повтора",
     "retry_wait = True" in run_session and "break" in run_session)

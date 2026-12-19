@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -251,6 +252,67 @@ class Step5BioSessionAuditTests(unittest.TestCase):
                         messages)
         self.assertTrue(any("био обновлено" in msg for msg in messages), messages)
 
+    def test_avatar_http_400_stops_the_rest_of_profile_edits(self):
+        acc = self._account("avatar-400-profile")
+        avatar_dir = self.root / "avatar-400"
+        avatar_dir.mkdir()
+        (avatar_dir / "avatar.jpg").write_bytes(b"fake image")
+        response = SimpleNamespace(
+            status_code=400, reason="Bad Request",
+            url="https://i.instagram.com/api/v1/accounts/"
+                "change_profile_picture/",
+            text='{"status":"fail","message":"invalid upload"}')
+        rejected = NativeHttpError(response)
+        preset = {
+            "id": 0, "avatar_on": 1, "avatar_folder": str(avatar_dir),
+            "profile_name_on": 1, "profile_name_template": "New Name",
+            "bio_on": 1, "bio_mode": "template", "bio_template": "new bio",
+        }
+        engine = SimpleNamespace(
+            change_avatar=Mock(side_effect=rejected),
+            change_name=Mock(return_value=True),
+            change_bio=Mock(return_value=True),
+        )
+
+        self.runner._profile_prepare(engine, acc, preset, jid=0)
+
+        engine.change_avatar.assert_called_once()
+        engine.change_name.assert_not_called()
+        engine.change_bio.assert_not_called()
+        messages = [row["message"] for row in self.store.steps(
+            account_id=acc["id"], limit=100)]
+        self.assertTrue(any(
+            "change_profile_picture отклонён HTTP 400" in message
+            and "остальные изменения профиля пропущены" in message
+            for message in messages), messages)
+
+    def test_avatar_to_edit_profile_has_random_five_to_fifteen_second_pause(self):
+        acc = self._account("avatar-profile-pause")
+        avatar_dir = self.root / "avatar-pause"
+        avatar_dir.mkdir()
+        (avatar_dir / "avatar.jpg").write_bytes(b"fake image")
+        events = []
+        engine = SimpleNamespace(
+            change_avatar=lambda _path: events.append("avatar") or True,
+            change_bio=lambda _bio: events.append("edit_profile") or True,
+        )
+        preset = {
+            "id": 0, "avatar_on": 1, "avatar_folder": str(avatar_dir),
+            "bio_on": 1, "bio_mode": "template", "bio_template": "new bio",
+        }
+
+        def interruptible_pause(delay, _should_stop):
+            events.append(("pause", delay))
+            return True
+
+        with patch("kraken.worker.random.uniform", return_value=9.5) as choose, \
+                patch("kraken.worker.interruptible_wait",
+                      side_effect=interruptible_pause):
+            self.runner._profile_prepare(engine, acc, preset, jid=0)
+
+        choose.assert_called_once_with(5.0, 15.0)
+        self.assertEqual(events, ["avatar", ("pause", 9.5), "edit_profile"])
+
     def test_profile_actions_log_empty_avatar_folder_and_bio_template(self):
         acc = self._account("empty-profile")
         preset_id = self.store.add_preset(
@@ -294,6 +356,159 @@ class Step5BioSessionAuditTests(unittest.TestCase):
             None, {"cover_enabled": "0", "cover_on": "0"},
             covers=[{"path": "unused.jpg"}],
         ))
+
+    def test_edit_profile_403_runs_control_get_and_keeps_live_session(self):
+        edit_url = "https://i.instagram.com/api/v1/accounts/edit_profile/"
+        edit_payload = {
+            "status": "fail", "message": "login_required",
+            "error_title": "Profile edit rejected",
+            "error_body": "The requested edit was rejected.",
+            "logout_reason": 9, "logout_expectedness": "unexpected",
+        }
+        edit_response = SimpleNamespace(
+            status_code=403, reason="Forbidden", url=edit_url,
+            text='{"status":"fail","message":"login_required"}',
+            json=lambda: edit_payload)
+        rejected = NativeHttpError(edit_response)
+        control_payload = {
+            "status": "ok", "user": {"pk": "123456", "username": "live_user"},
+        }
+        control_response = SimpleNamespace(
+            status_code=200,
+            text='{"status":"ok","user":{"pk":"123456"}}',
+            headers={}, json=lambda: control_payload)
+        client = SimpleNamespace(
+            account_edit=Mock(side_effect=rejected),
+            request=Mock(return_value=control_response),
+            state={}, headers={}, private=SimpleNamespace(headers={}),
+            _save_state=Mock(), user_id="")
+        engine = ApiEngine.__new__(ApiEngine)
+        engine.cl = client
+        engine._logged_in = True
+        engine.account_name = "profile-control"
+        engine.step = Mock()
+        engine.save = Mock()
+
+        with self.assertRaises(EngineError) as raised:
+            engine.change_bio("updated biography")
+
+        self.assertEqual(raised.exception.kind, ErrorKind.PROXY)
+        self.assertTrue(raised.exception.retryable)
+        client.account_edit.assert_called_once_with(
+            biography="updated biography")
+        client.request.assert_called_once_with(
+            "GET", "/api/v1/accounts/current_user/")
+        self.assertTrue(client._kraken_current_user_live)
+        self.assertEqual(client._kraken_current_user_id, "123456")
+        self.assertTrue(any("post-edit_profile control GET current_user HTTP 200"
+                            in str(call.args[0])
+                            for call in engine.step.call_args_list))
+        self.assertIn("does not confirm an expired session", str(raised.exception))
+        engine.save.assert_not_called()
+
+    def test_edit_profile_403_control_get_rejection_classifies_session(self):
+        edit_response = SimpleNamespace(
+            status_code=403, reason="Forbidden",
+            url="https://i.instagram.com/api/v1/accounts/edit_profile/",
+            text='{"status":"fail","message":"login_required"}',
+            json=lambda: {"status": "fail", "message": "login_required"})
+        control_response = SimpleNamespace(
+            status_code=403, text='{"status":"fail","message":"login_required"}',
+            headers={}, json=lambda: {"status": "fail",
+                           "message": "login_required"})
+        client = SimpleNamespace(
+            account_edit=Mock(side_effect=NativeHttpError(edit_response)),
+            request=Mock(return_value=control_response), state={}, headers={},
+            private=SimpleNamespace(headers={}), _save_state=Mock(), user_id="")
+        engine = ApiEngine.__new__(ApiEngine)
+        engine.cl = client
+        engine._logged_in = True
+        engine.account_name = "profile-control-rejected"
+        engine.step = Mock()
+        engine.save = Mock()
+
+        with self.assertRaises(EngineError) as raised:
+            engine.change_bio("updated biography")
+
+        self.assertEqual(raised.exception.kind, ErrorKind.SESSION)
+        self.assertFalse(raised.exception.retryable)
+        client.request.assert_called_once_with(
+            "GET", "/api/v1/accounts/current_user/")
+        engine.save.assert_not_called()
+
+    def test_edit_profile_403_inconclusive_control_get_preserves_account(self):
+        edit_response = SimpleNamespace(
+            status_code=403, reason="Forbidden",
+            url="https://i.instagram.com/api/v1/accounts/edit_profile/",
+            text='{"status":"fail","message":"login_required"}',
+            json=lambda: {"status": "fail", "message": "login_required"})
+        control_response = SimpleNamespace(
+            status_code=200, text='{"status":"ok","user":{}}',
+            headers={}, json=lambda: {"status": "ok", "user": {}})
+        client = SimpleNamespace(
+            account_edit=Mock(side_effect=NativeHttpError(edit_response)),
+            request=Mock(return_value=control_response), state={}, headers={},
+            private=SimpleNamespace(headers={}), _save_state=Mock(), user_id="")
+        engine = ApiEngine.__new__(ApiEngine)
+        engine.cl = client
+        engine._logged_in = True
+        engine.account_name = "profile-control-inconclusive"
+        engine.step = Mock()
+        engine.save = Mock()
+
+        with self.assertRaises(EngineError) as raised:
+            engine.change_bio("updated biography")
+
+        self.assertEqual(raised.exception.kind, ErrorKind.UNKNOWN)
+        self.assertTrue(raised.exception.retryable)
+        self.assertFalse(client._kraken_current_user_live)
+        client.request.assert_called_once_with(
+            "GET", "/api/v1/accounts/current_user/")
+        engine.save.assert_not_called()
+
+    def test_edit_profile_control_get_429_and_5xx_are_not_proxy_failures(self):
+        edit_response = SimpleNamespace(
+            status_code=403, reason="Forbidden",
+            url="https://i.instagram.com/api/v1/accounts/edit_profile/",
+            text='{"status":"fail","message":"login_required"}',
+            json=lambda: {"status": "fail", "message": "login_required"})
+
+        for status, expected_kind in (
+                (400, ErrorKind.UNKNOWN),
+                (407, ErrorKind.PROXY),
+                (429, ErrorKind.THROTTLE),
+                (500, ErrorKind.UNKNOWN),
+                (503, ErrorKind.UNKNOWN)):
+            with self.subTest(status=status):
+                control_payload = {
+                    "status": "fail", "message": "server_error",
+                }
+                control_response = SimpleNamespace(
+                    status_code=status, text=json.dumps(control_payload),
+                    headers={}, json=lambda: control_payload)
+                client = SimpleNamespace(
+                    account_edit=Mock(side_effect=NativeHttpError(edit_response)),
+                    request=Mock(side_effect=NativeHttpError(control_response)),
+                    state={}, headers={}, private=SimpleNamespace(headers={}),
+                    _save_state=Mock(), user_id="")
+                engine = ApiEngine.__new__(ApiEngine)
+                engine.cl = client
+                engine._logged_in = True
+                engine.account_name = f"profile-control-{status}"
+                engine.step = Mock()
+                engine.save = Mock()
+
+                with self.assertRaises(EngineError) as raised:
+                    engine.change_bio("updated biography")
+
+                self.assertEqual(raised.exception.kind, expected_kind)
+                if status != 407:
+                    self.assertNotEqual(raised.exception.kind, ErrorKind.PROXY)
+                self.assertTrue(raised.exception.retryable)
+                self.assertIn(f"HTTP {status}", str(raised.exception))
+                client.request.assert_called_once_with(
+                    "GET", "/api/v1/accounts/current_user/")
+                engine.save.assert_not_called()
 
     def test_logout_reason_two_is_session_and_token_only_account_stops(self):
         for raw in (

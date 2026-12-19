@@ -8,10 +8,11 @@ kraken/ios_avatar.py — установка аватарки ЧИСТЫМ iOS-п
     upload_id, _, _ = self.photo_rupload(Path(path))     # rupload_igphoto
     self.native request("accounts/change_profile_picture/", ...)
 
-и `photo_rupload` кладёт в `X-Instagram-Rupload-Params` три Android-поля
-(`retry_context`, `xsharing_user_ids`, `is_sidecar`) — то, чего iOS-клиент
-не отправляет никогда. На iOS-сессии такой запрос расходится сам с собой:
-UA и UUID от iPhone, а параметры — от Android.
+Legacy-клиент добавляет к фото-rupload Android-поля. Нативный
+`NativeIosClient.upload_avatar()` использует iOS-схему и допускает поля
+`retry_context` и `xsharing_user_ids` (по умолчанию — нулевые повторы и
+пустой список); Android-only `is_sidecar` не отправляется. Резервный
+ручной helper в этом модуле оставляет только минимальные photo-поля.
 
 Плюс legacy client молча возвращает результат, и в логе оставалось «аватар
 не сменён» даже когда запрос прошёл. Требование — явный результат:
@@ -32,13 +33,15 @@ import random
 import time
 import uuid
 from pathlib import Path
+from . import http_log
 from . import ios_session as ios
 from . import ios_upload, tls
 
 log = logging.getLogger("kraken.ios_avatar")
 
-# Родные iOS-параметры загрузки фото. Ни retry_context, ни
-# xsharing_user_ids, ни is_sidecar — их отправляет только Android.
+# The manual profile-photo fallback stays minimal. The primary
+# NativeIosClient.upload_avatar path adds native retry/sharing metadata, while
+# both paths exclude Android-only `is_sidecar`.
 IOS_PHOTO_ENTITY = "image/jpeg"
 
 
@@ -93,8 +96,46 @@ def _rupload_params(upload_id: str) -> dict:
         "media_type": "1",
         # сжатие задаёт сам iPhone, lib «moz» — Android-штука
         "image_compression": json.dumps(
-            {"lib_name": "ios", "lib_version": "1.0", "quality": "90"}),
+            {"lib_name": "ios", "lib_version": "1.0", "quality": "90"},
+            separators=(",", ":")),
     }
+
+
+def _rupload_login_error(exc: Exception,
+                         endpoint: str = "rupload_igphoto") -> Exception | None:
+    """Normalize a legacy photo-rupload login 403 for post-failure checking."""
+    response = getattr(exc, "response", None)
+    if response is None:
+        return None
+    try:
+        status = int(getattr(response, "status_code", 0) or 0)
+    except (TypeError, ValueError):
+        status = 0
+    if status != 403:
+        return None
+    body = str(getattr(response, "text", "") or "")
+    try:
+        payload = response.json()
+    except Exception:  # noqa: BLE001
+        payload = None
+    try:
+        from .engines.base import is_logout_reason_2
+        if (is_logout_reason_2(body) or is_logout_reason_2(str(exc))
+                or is_logout_reason_2(payload)):
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+    text = f"{exc} {body}".lower()
+    if not any(marker in text for marker in (
+            "login_required", "login required", "user_has_logged_out")):
+        return None
+    error = (exc if isinstance(exc, tls.NativeHttpError)
+             else tls.NativeHttpError(response, str(exc)))
+    try:
+        error._kraken_rupload_endpoint = endpoint
+    except Exception:  # noqa: BLE001
+        pass
+    return error
 
 
 def upload_photo(session, path: Path, *, token: str = "",
@@ -160,8 +201,15 @@ def upload_photo(session, path: Path, *, token: str = "",
     resp = session.post(url, headers=headers, data=data,
                         timeout=tls.MEDIA_TIMEOUT)
     if resp.status_code >= 400:
-        raise RuntimeError(
-            f"rupload_igphoto HTTP {resp.status_code}: {resp.text[:160]}")
+        detail = http_log.mask_secrets(getattr(resp, "text", ""),
+                                       max_length=160)
+        error = tls.NativeHttpError(
+            resp, f"rupload_igphoto HTTP {resp.status_code}: {detail}")
+        try:
+            error._kraken_rupload_endpoint = "rupload_igphoto"
+        except Exception:  # noqa: BLE001
+            pass
+        raise error
     return upload_id
 
 
@@ -213,9 +261,18 @@ def upload_photo_via_client(client, path: Path, *, token: str = "",
                     f"(upload_id {upload_id})", "info")
             return upload_id
     except Exception as exc:  # noqa: BLE001
-        # Не глотаем: пробуем резервный путь и сообщаем причину
+        # A login_required rupload 403 is not a reason to send a second photo
+        # POST. Preserve the response so ApiEngine can run the mandatory
+        # post-failure current_user control GET before session classification.
+        control_error = _rupload_login_error(exc)
+        if control_error is not None:
+            if control_error is exc:
+                raise
+            raise control_error from exc
+        # For non-session/transport failures, keep the existing direct fallback.
+        detail = http_log.mask_secrets(str(exc), max_length=120)
         say(f"аватарка: нативный rupload не принял фото "
-            f"({str(exc)[:120]}) — пробую напрямую", "warn")
+            f"({detail}) — пробую напрямую", "warn")
 
     # 2) резерв: свой запрос по тем же правилам, что и у нативного
     #    (используется, только если photo_rupload недоступен)
@@ -228,13 +285,16 @@ def upload_photo_via_client(client, path: Path, *, token: str = "",
 
 
 def set_profile_picture(client, path: Path, *, token: str = "",
-                        on_step=None, dump: bool = True) -> dict:
+                        on_step=None, dump: bool = True,
+                        raise_native_http_errors: bool = False) -> dict:
     """
     Ставит аватарку нативно. Возвращает {"ok": bool, "file": str,
     "upload_id": str, "error": str}.
 
     Никакого тихого пропуска: любая неудача возвращается с точной
-    причиной, а вызывающий обязан записать её в лог.
+    причиной, а вызывающий обязан записать её в лог. Native API-движок
+    может попросить не поглощать NativeHttpError, чтобы выполнить post-403
+    current_user check до классификации сессии.
     """
     path = Path(path)
     out = {"ok": False, "file": path.name, "upload_id": "", "error": ""}
@@ -272,7 +332,11 @@ def set_profile_picture(client, path: Path, *, token: str = "",
             say(f"✅ аватарка установлена: {path.name}", "info")
             return out
         except Exception as exc:  # noqa: BLE001
-            out["error"] = f"change_profile_picture: {exc}"
+            if (raise_native_http_errors
+                    and isinstance(exc, tls.NativeHttpError)):
+                raise
+            detail = http_log.mask_secrets(str(exc), max_length=320)
+            out["error"] = f"change_profile_picture: {detail}"
             say(f"⚠️ аватарка не установлена: {out['error'][:160]}", "warn")
             return out
 
@@ -283,7 +347,11 @@ def set_profile_picture(client, path: Path, *, token: str = "",
             client, path, token=token, on_step=say, dump=dump)
         out["upload_id"] = upload_id
     except Exception as exc:  # noqa: BLE001
-        out["error"] = f"загрузка фото: {exc}"
+        if (raise_native_http_errors
+                and isinstance(exc, tls.NativeHttpError)):
+            raise
+        detail = http_log.mask_secrets(str(exc), max_length=320)
+        out["error"] = f"загрузка фото: {detail}"
         say(f"⚠️ аватарка не установлена: {out['error'][:160]}", "warn")
         return out
 
@@ -354,7 +422,8 @@ def set_profile_picture(client, path: Path, *, token: str = "",
                 "https://i.instagram.com/api/v1/accounts/change_profile_picture/",
                 data=form, headers=headers, timeout=60)
     except Exception as exc:  # noqa: BLE001
-        out["error"] = f"change_profile_picture: {exc}"
+        detail = http_log.mask_secrets(str(exc), max_length=320)
+        out["error"] = f"change_profile_picture: {detail}"
         say(f"⚠️ аватарка не установлена: {out['error'][:160]}", "warn")
         return out
 
@@ -365,7 +434,9 @@ def set_profile_picture(client, path: Path, *, token: str = "",
             body=body, tag="аватарка: change_profile_picture")
 
     if isinstance(resp, dict) and str(resp.get("status") or "").lower() == "fail":
-        out["error"] = f"Instagram отказал: {resp.get('message', '')[:160]}"
+        message = http_log.mask_secrets(resp.get("message", ""),
+                                        max_length=160)
+        out["error"] = f"Instagram отказал: {message}"
         say(f"⚠️ аватарка не установлена: {out['error']}", "warn")
         return out
 
@@ -373,15 +444,18 @@ def set_profile_picture(client, path: Path, *, token: str = "",
     try:
         status_code = int(getattr(resp, "status_code", 200) or 200)
         if status_code >= 400:
-            text = str(getattr(resp, "text", "") or "")
-            out["error"] = f"HTTP {status_code}: {text[:160]}"
+            text = http_log.mask_secrets(
+                getattr(resp, "text", ""), max_length=160)
+            out["error"] = f"HTTP {status_code}: {text}"
             say(f"⚠️ аватарка не установлена: {out['error']}", "warn")
             return out
         payload = resp.json() if hasattr(resp, "json") else {}
     except Exception:  # noqa: BLE001
         payload = {}
     if isinstance(payload, dict) and payload.get("status") == "fail":
-        out["error"] = f"Instagram отказал: {payload.get('message', '')[:120]}"
+        message = http_log.mask_secrets(payload.get("message", ""),
+                                        max_length=120)
+        out["error"] = f"Instagram отказал: {message}"
         say(f"⚠️ аватарка не установлена: {out['error']}", "warn")
         return out
 
