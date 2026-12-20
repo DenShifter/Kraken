@@ -16,6 +16,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import (captions, media, photos, presets, proxies, scenarios, stories,
                tagbank, uniqueizer)
 from . import scenarios as scenes
+from .account_readiness import (evaluate_account_readiness,
+                                partition_runnable_accounts)
+from .build_identity import copy_identity_line
 from .engines import (EngineError, ErrorKind, classify_exception, make_engine)
 from .media_types import IMAGE_EXT, VIDEO_EXT
 from .paths import TMP_DIR
@@ -24,6 +27,76 @@ from .store import Store
 from .warmup import IosWarmupEngine
 
 log = logging.getLogger("kraken.worker")
+
+
+def _should_persist_worker_step(verbose: bool, stage: str = "") -> bool:
+    """Keep warmup and account-network diagnostics even in quiet task logs."""
+    return bool(verbose) or str(stage or "") in {"warmup", "network"}
+
+
+# Shared by Runner instances: a file selected for deletion cannot disappear
+# while another publication is still rendering or uploading with that asset.
+_ASSET_RESERVATION_LOCK = threading.Lock()
+_ASSET_RESERVATIONS: dict[str, int] = {}
+_ASSET_DELETE_PENDING: set[str] = set()
+
+
+def _asset_registry_key(path) -> str:
+    try:
+        return str(Path(path).resolve()) if path else ""
+    except (OSError, RuntimeError, TypeError, ValueError):
+        try:
+            return str(Path(path).absolute()) if path else ""
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return ""
+
+
+def _path_is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _reserve_shared_asset(path) -> str:
+    """Acquire a path reservation unless a successful publish queued deletion."""
+    key = _asset_registry_key(path)
+    if not key:
+        return ""
+    with _ASSET_RESERVATION_LOCK:
+        if key in _ASSET_DELETE_PENDING:
+            return ""
+        _ASSET_RESERVATIONS[key] = _ASSET_RESERVATIONS.get(key, 0) + 1
+    return key
+
+
+def _release_shared_asset(path, *, delete: bool = False) -> tuple[bool, str]:
+    """Release a reservation and perform queued deletion after the final user."""
+    key = _asset_registry_key(path)
+    if not key:
+        return False, "invalid path"
+    should_delete = False
+    with _ASSET_RESERVATION_LOCK:
+        if delete:
+            _ASSET_DELETE_PENDING.add(key)
+        count = _ASSET_RESERVATIONS.get(key, 0)
+        if count > 1:
+            _ASSET_RESERVATIONS[key] = count - 1
+        else:
+            _ASSET_RESERVATIONS.pop(key, None)
+            should_delete = key in _ASSET_DELETE_PENDING
+            _ASSET_DELETE_PENDING.discard(key)
+    if not should_delete:
+        return False, ""
+    try:
+        target = Path(key)
+        if target.is_file():
+            target.unlink()
+            return True, ""
+        return False, ""
+    except OSError as exc:
+        return False, str(exc)
 
 
 def interruptible_wait(seconds: float, should_stop) -> bool:
@@ -40,14 +113,6 @@ def interruptible_wait(seconds: float, should_stop) -> bool:
 # Нейтральные эмодзи для макроса {emoji} в описании профиля.
 # Набор намеренно безобидный: без флагов, без символов рекламы.
 EMOJI_POOL = ("✨", "🔥", "🌿", "⚡", "💫", "🎯", "📌", "🌙", "🩶", "🎬")
-
-# These account states require an operator or Instagram-side recovery; jobs
-# must not be auto-created or retried until the account is explicitly fixed.
-NON_RUNNABLE_ACCOUNT_STATUSES = frozenset({
-    "challenge", "checkpoint", "ban", "banned", "suspended",
-    "login_required",
-})
-
 
 # Часовые пояса. На Windows у Python нет системной базы tzdata, поэтому
 # ZoneInfo("Europe/Kyiv") падает с ZoneInfoNotFoundError, если пакет tzdata
@@ -140,7 +205,6 @@ class Runner:
         # Временные файлы текущего поста: уникальная копия ролика и
         # кадр-превью. Оба убираются в finally, независимо от исхода.
         self._temp_path: Path | None = None
-        self._temp_thumb: Path | None = None
         # pHash готового файла: считается вместе с SHA-256 и сбрасывается
         # перед каждым заданием, иначе хеш предыдущего поста уйдёт в
         # историю следующего (дубли «находились» бы там, где их нет)
@@ -215,6 +279,10 @@ class Runner:
     # инициализировались в __init__.
     _CTX_DEFAULTS = {
         "_temp_path": None,          # Path к временной копии ролика
+        "_temp_thumb": None,         # превью/обложка текущего поста
+        "_temp_render_paths": None,  # все временные render/cover/thumb файлы поста
+        "_render_asset_context": None,  # выбранные/зарезервированные creative assets
+        "_asset_scope_active": False,
         "_ready_hash": "",           # SHA-256 готового файла
         "_ready_phash": "",          # pHash готового файла
         "_active_account_id": None,  # аккаунт, который сейчас пишет лог
@@ -251,12 +319,134 @@ class Runner:
         local = self._ctx_local()
         if not hasattr(local, name):
             default = type(self)._CTX_DEFAULTS.get(name)
-            setattr(local, name, [] if name == "_photo_ready"
-                    else default)
+            setattr(local, name, [] if name in {
+                "_photo_ready", "_temp_render_paths"} else default)
         return getattr(local, name)
 
     def _ctx_set(self, name: str, value) -> None:
         setattr(self._ctx_local(), name, value)
+
+    def _begin_publication_asset_scope(self, preset: dict | None) -> None:
+        """Create thread-local cleanup/reservation state for one publication."""
+        self._ctx_set("_temp_render_paths", [])
+        self._ctx_set("_asset_scope_active", True)
+        self._ctx_set("_render_asset_context", {
+            "preset": dict(preset or {}),
+            "render_result": None,
+            "bg_path": None,
+            "overlay_path": None,
+            "cover_source": None,
+            "reserved_assets": {},
+            "delete_on_success": set(),
+        })
+
+    def _track_temp_copy(self, path) -> None:
+        """Remember only generated files under work/ or data/tmp for final cleanup."""
+        if not path:
+            return
+        try:
+            candidate = Path(path)
+            real = candidate.resolve()
+            roots = (Path(self.work_dir).resolve(), TMP_DIR.resolve())
+            if not any(_path_is_relative_to(real, root) for root in roots):
+                return
+            if real.suffix.lower() not in (VIDEO_EXT | IMAGE_EXT):
+                return
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return
+        paths = self._ctx_get("_temp_render_paths")
+        if not isinstance(paths, list):
+            paths = []
+            self._ctx_set("_temp_render_paths", paths)
+        key = str(real)
+        if not any(_asset_registry_key(existing) == key for existing in paths):
+            paths.append(candidate)
+
+    def _reserve_publication_asset(self, path, label: str) -> bool:
+        """Reserve a deletion-enabled source for the render/upload lifetime."""
+        if not path or not self._ctx_get("_asset_scope_active"):
+            return False
+        context = self._ctx_get("_render_asset_context")
+        if not isinstance(context, dict):
+            return False
+        key = _asset_registry_key(path)
+        if not key:
+            return False
+        reserved = context.setdefault("reserved_assets", {})
+        if key in reserved:
+            reserved[key]["labels"].add(str(label or "asset"))
+            return True
+        acquired = _reserve_shared_asset(path)
+        if not acquired:
+            return False
+        reserved[acquired] = {
+            "path": Path(acquired),
+            "labels": {str(label or "asset")},
+        }
+        return True
+
+    def _queue_publication_asset_deletion(self, path) -> None:
+        context = self._ctx_get("_render_asset_context")
+        if not isinstance(context, dict) or not path:
+            return
+        key = _asset_registry_key(path)
+        if key in (context.get("reserved_assets") or {}):
+            context.setdefault("delete_on_success", set()).add(key)
+
+    @staticmethod
+    def _publish_result_confirmed(result) -> bool:
+        """Require an explicit configure success plus both media identifiers."""
+        raw = getattr(result, "raw", None)
+        return bool(
+            getattr(result, "ok", False)
+            and str(getattr(result, "media_pk", "") or "").strip()
+            and str(getattr(result, "media_code", "") or "").strip()
+            and isinstance(raw, dict)
+            and str(raw.get("status") or "").strip().lower() == "ok")
+
+    def _commit_render_asset_deletions(self, preset: dict | None) -> None:
+        """Queue used backgrounds/overlays and one-shot cover after confirmed publish."""
+        context = self._ctx_get("_render_asset_context")
+        if not isinstance(context, dict):
+            return
+        for _label, path in _render_asset_delete_targets(
+                preset, context.get("render_result"), context.get("bg_path"),
+                context.get("overlay_path")):
+            self._queue_publication_asset_deletion(path)
+        p = preset or context.get("preset") or {}
+        cover_source = context.get("cover_source")
+        if cover_source and _int_flag((p or {}).get("delete_covers")):
+            self._queue_publication_asset_deletion(cover_source)
+
+    def _release_publication_assets(self, aid: int = 0, jid: int = 0) -> None:
+        """Always release reservations; queued deletes wait for the last user."""
+        context = self._ctx_get("_render_asset_context")
+        if isinstance(context, dict):
+            queued = context.get("delete_on_success") or set()
+            for key, entry in (context.get("reserved_assets") or {}).items():
+                path = entry.get("path") if isinstance(entry, dict) else Path(key)
+                deleted, error = _release_shared_asset(
+                    path, delete=key in queued)
+                if deleted:
+                    labels = ("/".join(sorted(entry.get("labels") or ()))
+                              if isinstance(entry, dict) else "ресурс")
+                    self._log_render_asset_cleanup(
+                        aid, jid, labels, Path(key).name)
+                elif error:
+                    self._log_render_asset_cleanup(
+                        aid, jid, "asset", Path(key).name, error=error)
+        self._ctx_set("_render_asset_context", None)
+        self._ctx_set("_asset_scope_active", False)
+
+    def _log_render_asset_cleanup(self, aid: int, jid: int, label: str,
+                                  filename: str, *, error: str = "") -> None:
+        message = (f"не удалось удалить использованный {label} {filename}: {error}"
+                   if error else f"удалён использованный {label}: {filename}")
+        try:
+            self.store.step(aid, message, stage="uniq", job_id=jid,
+                            level="warn" if error else "info")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("asset cleanup log: %s", type(exc).__name__)
 
     @property
     def _temp_path(self):
@@ -265,6 +455,14 @@ class Runner:
     @_temp_path.setter
     def _temp_path(self, value):
         self._ctx_set("_temp_path", value)
+
+    @property
+    def _temp_thumb(self):
+        return self._ctx_get("_temp_thumb")
+
+    @_temp_thumb.setter
+    def _temp_thumb(self, value):
+        self._ctx_set("_temp_thumb", value)
 
     @property
     def _ready_hash(self) -> str:
@@ -455,23 +653,9 @@ class Runner:
 
     def can_post(self, account: dict,
                  job: dict | None = None) -> tuple[bool, str]:
-        if not account["enabled"]:
-            return False, "выключен"
-        status = str(account.get("status") or "").strip().lower()
-        if status in NON_RUNNABLE_ACCOUNT_STATUSES:
-            reason = ("аккаунт забанен" if status in
-                      {"ban", "banned", "suspended"}
-                      else "требуется подтвердить вход" if status in
-                      {"challenge", "checkpoint"}
-                      else "нужна новая сессия")
-            return False, reason
-        # «Отработан» — аккаунт выполнил план по пресету. Повторно не берём:
-        # случайный второй прогон по тому же аккаунту — прямой риск бана.
-        if account.get("exhausted"):
-            return False, "отработан"
-        if account["cooldown_until"] > time.time():
-            left = int((account["cooldown_until"] - time.time()) / 60)
-            return False, f"пауза ещё {left} мин"
+        readiness = evaluate_account_readiness(account)
+        if not readiness["ok"]:
+            return False, readiness["reason"] or readiness["label"]
 
         batch = self.is_batch()
         # в режиме пачки дневные лимиты и активные часы не мешают:
@@ -702,7 +886,9 @@ class Runner:
                        preset_id: int | None = None,
                        force_now: bool = False,
                        task_id: int | None = None,
-                       config_id: int | None = None) -> dict:
+                       config_id: int | None = None,
+                       intro_creative_ids: list[int] | None = None,
+                       intro_key: str = "") -> dict:
         """
         Пачка: каждому аккаунту по N видиков, аккаунты идут по очереди.
 
@@ -721,17 +907,45 @@ class Runner:
         pid = int(preset_id or (cfg or {}).get("preset_id") or 0)
         pr = self.store.preset(pid) if pid else None
 
-        accounts = [a for a in self.store.accounts(only_enabled=True)
-                    if (not account_ids or a["id"] in account_ids)
-                    and str(a.get("status") or "").strip().lower()
-                    not in NON_RUNNABLE_ACCOUNT_STATUSES]
+        candidates = [a for a in self.store.accounts()
+                      if (not account_ids or a["id"] in account_ids)]
+        accounts, blocked_accounts = partition_runnable_accounts(
+            candidates, allow_network_cooldown=force_now, store=self.store)
         pool = [c for c in self.store.creatives() if c["enabled"]]
         if creative_ids:
             pool = [c for c in pool if c["id"] in creative_ids]
         pool.sort(key=lambda c: c["created_at"])
 
+        # Intro creatives are kept outside the ordinary enabled pool and are
+        # explicitly passed by a preset launch. Empty/invalid intro input is
+        # deliberately a no-op: the main media plan remains unchanged.
+        intro_pool: list[dict] = []
+        if (pr and int(pid or 0) > 0 and intro_key and intro_creative_ids
+                and presets.flag_is_on(pr.get("intro_on"))
+                and presets.publication_format(pr) == "reels"):
+            intro_seen: set[int] = set()
+            for raw_id in intro_creative_ids:
+                try:
+                    intro_id = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if intro_id <= 0 or intro_id in intro_seen:
+                    continue
+                intro_seen.add(intro_id)
+                creative = self.store.creative(intro_id)
+                if not creative:
+                    continue
+                try:
+                    source = Path(str(creative.get("path") or "")).expanduser()
+                    if source.is_file() and source.suffix.lower() in VIDEO_EXT:
+                        intro_pool.append(creative)
+                except OSError:
+                    continue
+
         if not accounts:
-            return {"created": 0, "reason": "нет активных аккаунтов"}
+            return {"created": 0,
+                    "reason": "нет аккаунтов, готовых к запуску",
+                    "account_issues": blocked_accounts[:20]}
         if not pool:
             return {"created": 0, "reason": "нет креативов"}
 
@@ -789,12 +1003,20 @@ class Runner:
         # Не удаляем чужие ожидающие задания: у каждого аккаунта должна
         # оставаться одна очередь/одна batch-job, а повторы блокирует add_job.
         created, total_posts, plan, warnings = 0, 0, [], []
+        if force_now:
+            kept_pauses = [item.get("username") or f"#{item.get('id')}"
+                           for item in blocked_accounts
+                           if item.get("status") == "cooldown"]
+            if kept_pauses:
+                warnings.append(
+                    "оставлены паузы Instagram/неизвестной природы: "
+                    + ", ".join(kept_pauses[:8]))
         # ═══ РУЧНОЙ ЗАПУСК: СНЯТЬ СЕТЕВЫЕ ПАУЗЫ ═══
         # force_now = «Запустить сейчас (без ожидания)». Пользователь
         # нажал кнопку — значит ждать назначенное время и отсиживать
         # паузу после вчерашнего отказа прокси ему не нужно.
         #
-        # Снимаем ТОЛЬКО сетевые паузы (NETWORK/PROXY/PARSE/UNKNOWN).
+        # Снимаем только паузы с явными сетевыми/прокси/parse-признаками.
         # Паузы после THROTTLE/LOGIN_DELAY/CHALLENGE — решение Instagram,
         # их обход кнопкой был бы прямым путём к бану; такие аккаунты
         # остаются в паузе, и это видно в ответе (kept) и в логе.
@@ -833,6 +1055,7 @@ class Runner:
 
         for pos, acc in enumerate(accounts):
             n = size if size else self.batch_size(acc)
+            intro_creative_id = 0
 
             # что уже залито на этот аккаунт — не повторяем
             done_ids = set()
@@ -896,11 +1119,43 @@ class Runner:
                         f"на {n} публикаций — добираю с возвратом, "
                         f"уникальность даст FFmpeg")
 
+            if intro_pool and pid and intro_key:
+                try:
+                    intro_done = self.store.preset_intro_published(
+                        int(acc["id"]), int(pid), intro_key)
+                except Exception as exc:  # noqa: BLE001
+                    # Fail closed: if profile history cannot be read, don't
+                    # risk publishing a duplicate intro.
+                    intro_done = True
+                    log.warning("не прочитана отметка интро для аккаунта %s: %s",
+                                acc.get("username") or acc["id"], exc)
+                if intro_done:
+                    warnings.append(
+                        f"{acc['username']}: интро уже опубликовано — пропускаю")
+                else:
+                    main_ids = {int(c["id"]) for c in picks}
+                    intro_candidates = [
+                        c for c in intro_pool
+                        if int(c["id"]) not in main_ids
+                        and int(c["id"]) not in done_ids]
+                    if not intro_candidates:
+                        intro_candidates = [c for c in intro_pool
+                                            if int(c["id"]) not in main_ids]
+                    if not intro_candidates:
+                        intro_candidates = list(intro_pool)
+                    intro = random.choice(intro_candidates)
+                    intro_creative_id = int(intro["id"])
+                    picks = [intro] + picks
+
             # ГЛАВНАЯ ЗАЩИТА ОТ БАНА: дневной лимит.
             # Раньше пачка лила сколько задано, лимит игнорировался —
             # аккаунты и улетали в бан на 2-3 десятке за день.
             limit = self._daily_limit(
                 acc, preset=pr, requested_posts=requested_posts)
+            # The configured count describes the main folder; a requested
+            # intro is one additional publication before those main items.
+            if intro_creative_id:
+                limit += 1
             done_today = self.store.published_since(
                 acc["id"], self._day_start())
             left_today = max(0, limit - done_today)
@@ -930,7 +1185,9 @@ class Runner:
                 acc["id"], ids[0], when, preset_id=pid,
                 task_id=int(task_id or 0), config_id=cid,
                 force_now=force_now, creative_ids=ids,
-                total_count=len(ids))
+                total_count=len(ids),
+                intro_creative_id=intro_creative_id,
+                intro_key=intro_key if intro_creative_id else "")
             if jid:
                 created += 1
                 total_posts += len(ids)
@@ -959,6 +1216,7 @@ class Runner:
 
         return {"created": created, "total_posts": total_posts,
                 "jobs_per_account": 1, "mode": mode, "plan": plan,
+                "account_issues": blocked_accounts[:20],
                 "warnings": warnings, "parallel": parallel,
                 "waves": wave, "finish_estimate": cursor,
                 "needed_creatives": (len(accounts) * (size or self.store.sint("batch_size", 20))
@@ -998,6 +1256,7 @@ class Runner:
         pool = [p for p in self.store.proxies(only_enabled=True)
                 if int(p.get("list_id") or 0) == plist_id
                 and (p.get("dsn") or "").strip()]
+        pool = proxies.unique_proxy_pool(pool)
         if not pool:
             return {"ok": False, "assigned": 0,
                     "reason": f"в пуле прокси #{plist_id} нет ни одного "
@@ -1018,6 +1277,7 @@ class Runner:
             acc["proxy_id"] = px["id"]
             acc["proxy_dsn"] = px["dsn"]
             acc["proxy_name"] = px.get("name") or ""
+            acc["proxy_ip"] = px.get("last_ip") or ""
 
         self.store.log(None, "info",
                        f"прокси: выдано {len(assigned)} аккаунтам из пула "
@@ -1038,9 +1298,8 @@ class Runner:
         pid = int(preset_id or (cfg or {}).get("preset_id") or 0)
         preset = self.store.preset(pid) if pid else None
         tid = int(task_id or 0)
-        accounts = [a for a in self.store.accounts(only_enabled=True)
-                    if str(a.get("status") or "").strip().lower()
-                    not in NON_RUNNABLE_ACCOUNT_STATUSES]
+        accounts, _blocked_accounts = partition_runnable_accounts(
+            self.store.accounts(), store=self.store)
         creatives = [c for c in self.store.creatives() if c["enabled"]]
         if not accounts or not creatives:
             return {"created": 0, "reason": "нет аккаунтов или креативов"}
@@ -1220,7 +1479,7 @@ class Runner:
     def _prepare(self, creative: dict, account: dict,
                  job_id: int | None = None,
                  preset: dict | None = None,
-                 idx: int = 0) -> tuple[Path, Path | None]:
+                 idx: int = 0, should_stop=None) -> tuple[Path, Path | None]:
         """
         Готовит файл к заливке.
 
@@ -1230,6 +1489,14 @@ class Runner:
         Оригинал на диске не трогается никогда.
         """
         src = Path(creative["path"])
+        if self._ctx_get("_temp_render_paths") is None:
+            self._ctx_set("_temp_render_paths", [])
+        if not isinstance(self._ctx_get("_render_asset_context"), dict):
+            self._ctx_set("_render_asset_context", {
+                "preset": dict(preset or {}), "render_result": None,
+                "bg_path": None, "overlay_path": None, "cover_source": None,
+                "reserved_assets": {}, "delete_on_success": set(),
+            })
         if not src.exists():
             raise FileNotFoundError(f"нет файла {src}")
         # Строгий фильтр по КОНЕЧНОМУ расширению. Имя креатива приходит из
@@ -1288,48 +1555,77 @@ class Runner:
         else:
             out_name = f"{src.stem}.mp4"
 
-        # --- ГЛУБОКИЙ 4-СЛОЙНЫЙ КОНВЕЙЕР (если включён в пресете) ---
-        # Даёт разный pHash и разный ритм кадров, а не только новые байты.
-        # Старый режим остаётся как откат: если глубокий не собрался
-        # (нет ffmpeg, битый граф), публикуем через прежний путь, а
-        # причину пишем в лог задачи — падать всем заданием нельзя.
-        deep_on = bool(preset and _int_flag(preset.get("deep_uniq")))
+        # --- FFmpeg-пайплайн под единым переключателем uniq_on ---
+        # При ошибке рендера сохраняем прежний uniqueizer как безопасный
+        # fallback и пишем причину в лог, не останавливая всё задание.
+        # Все слои FFmpeg подчиняются единому видимому master-тумблеру
+        # uniq_on. deep_uniq оставлен только для совместимости данных.
+        deep_on = bool(preset is not None and uniq_on and
+                       uniq_mode == "builtin")
         video = None
         status = ""
-        # подложка выбирается ОДИН раз на весь ролик: при повторной
-        # уникализации берём ту же, иначе копии отличаются ещё и фоном
+        # Подложка/оверлей выбираются один раз на ролик. Их удаление
+        # откладывается до завершения возможных повторных рендеров.
         bg_path = None
+        ov_path = None
+        deep_result = None
         if deep_on:
             from . import deep_unique as dq
             bg_folder = str((preset or {}).get("bg_folder") or "").strip()
-            if bg_folder:
+            bg_on = bool(_int_flag((preset or {}).get("bg_on")))
+            if bg_folder and bg_on:
                 bg_dir = Path(bg_folder).expanduser()
                 if bg_dir.is_dir():
-                    cands = sorted(bg_dir.glob("*.jpg")) + \
-                        sorted(bg_dir.glob("*.png"))
+                    cands = sorted(
+                        p for p in bg_dir.iterdir()
+                        if p.is_file() and not p.is_symlink()
+                        and p.suffix.lower() in IMAGE_EXT)
                     if cands:
-                        bg_path = random.choice(cands)
+                        reserve_bg = bool(
+                            _int_flag((preset or {}).get("delete_bg_used"))
+                            and self._ctx_get("_asset_scope_active"))
+                        if reserve_bg:
+                            candidates = list(cands)
+                            random.shuffle(candidates)
+                            for candidate in candidates:
+                                if self._reserve_publication_asset(
+                                        candidate, "фон"):
+                                    bg_path = candidate
+                                    break
+                        else:
+                            bg_path = random.choice(cands)
             out = self.work_dir / f"{stamp}{out_name}"
+            self._track_temp_copy(out)
             # оверлей: случайный файл из папки (статические параметры
             # берутся из пресета и НЕ рандомизируются)
-            ov_path = None
             ov_folder = str((preset or {}).get("overlay_folder") or "").strip()
             ov_on = bool(_int_flag((preset or {}).get("overlay_on")))
             if ov_folder and ov_on:
                 ov_dir = Path(ov_folder).expanduser()
                 if ov_dir.is_dir():
-                    # .webp тоже картинка с альфой — раньше он молча
-                    # не попадал в список, и папка считалась пустой
-                    cands = []
-                    for ext in ("*.png", "*.webp", "*.mp4", "*.mov",
-                                "*.jpg", "*.jpeg"):
-                        cands += sorted(ov_dir.glob(ext))
-                    cands = [c for c in cands if c.is_file()]
+                    # Поддерживаем регистр расширения, весь набор картинок
+                    # и видео; выбор делается из файлов, не каталогов.
+                    cands = sorted(
+                        p for p in ov_dir.iterdir()
+                        if p.is_file() and not p.is_symlink()
+                        and p.suffix.lower() in (IMAGE_EXT | VIDEO_EXT))
                     if cands:
-                        ov_path = random.choice(cands)
+                        reserve_overlay = bool(
+                            _int_flag((preset or {}).get("delete_overlay_used"))
+                            and self._ctx_get("_asset_scope_active"))
+                        if reserve_overlay:
+                            candidates = list(cands)
+                            random.shuffle(candidates)
+                            for candidate in candidates:
+                                if self._reserve_publication_asset(
+                                        candidate, "оверлей"):
+                                    ov_path = candidate
+                                    break
+                        else:
+                            ov_path = random.choice(cands)
                     else:
-                        self.step(f"оверлей включён, но в папке нет файлов "
-                                  f"(.png/.webp/.mp4/.mov): {ov_dir}", "uniq",
+                        self.step(f"оверлей включён, но в папке нет "
+                                  f"картинок или видео: {ov_dir}", "uniq",
                                   "warn")
                 else:
                     self.step(f"папка оверлеев не найдена: {ov_dir}",
@@ -1340,22 +1636,12 @@ class Runner:
             try:
                 res = dq.process(src, out, bg_image=bg_path,
                                  overlay_file=ov_path,
-                                 opts=_deep_opts(preset))
+                                 opts=_deep_opts(preset),
+                                 should_stop=should_stop)
+                if not isinstance(res, dict) or not res.get("ok"):
+                    raise dq.DeepUniqError("FFmpeg не подтвердил успешный рендер")
                 video, status = out, "deep"
-                # По умолчанию исходные фоны/оверлеи сохраняются.
-                # При явном чекбоксе удаляем только файлы, реально
-                # использованные этим успешным рендером.
-                if _int_flag((preset or {}).get("delete_render_assets")):
-                    for asset in (ov_path, bg_path):
-                        if asset and Path(asset).is_file():
-                            try:
-                                Path(asset).unlink()
-                                self.step(f"удалён использованный ресурс: "
-                                          f"{Path(asset).name}", "uniq")
-                            except OSError as del_exc:
-                                self.step(f"не удалось удалить ресурс "
-                                          f"{Path(asset).name}: {del_exc}",
-                                          "uniq", "warn")
+                deep_result = res
                 # в лог — какой именно файл лёг поверх и с какой
                 # прозрачностью: иначе «оверлей исчез» не отличить от
                 # «оверлей не выбрался»
@@ -1367,6 +1653,11 @@ class Runner:
                 self.step(
                     f"глубокий конвейер: {res['mode']}{extra}, "
                     f"CRF {res['crf']}, {res['seconds']}с", "uniq")
+            except dq.DeepUniqCancelled as exc:
+                raise EngineError(
+                    "глубокий рендер остановлен пользователем",
+                    ErrorKind.UNKNOWN, retryable=False, raw=exc,
+                    short="рендер остановлен пользователем") from exc
             except Exception as exc:  # noqa: BLE001
                 self.step(f"глубокий конвейер не собрался ({exc}) — "
                           f"откат на обычную уникализацию", "uniq", "warn")
@@ -1382,6 +1673,7 @@ class Runner:
                 ios_name=is_ios,
                 meta=uniq_meta, noise=uniq_noise, color=uniq_color,
                 timeout=self.store.sint("uniqueizer_timeout", 900))
+        self._track_temp_copy(video)
         if uniq_on:
             self.store.update_creative(creative["id"], uniq_path=str(video),
                                        uniq_status=status)
@@ -1391,6 +1683,7 @@ class Runner:
         # и (если включено явно) уникализация.
         if self.store.sbool("normalize") and media.have_ffmpeg():
             norm = self.work_dir / f"{video.stem}_norm_{account['name']}.mp4"
+            self._track_temp_copy(norm)
             if not norm.exists():
                 try:
                     media.normalize(video, norm, {
@@ -1414,10 +1707,9 @@ class Runner:
             raise
 
         # --- ОБЛОЖКА ---
-        # Тумблер `cover_on` — единственный выключатель. Раньше при
-        # «Обложек на аккаунт = 0» движок обложку не брал вовсе и писал
-        # «обложка: из ролика», хотя папка выбрана. Теперь 0 = первая
-        # обложка по алфавиту, N = до N штук по кругу.
+        # Тумблер cover_enabled/cover_on управляет кастомной обложкой.
+        # covers_per_acc=0 использует всю папку с round-robin ротацией;
+        # N>0 ограничивает пул N наименее использованными файлами.
         # Выключатель обложек — оба поля: новое cover_enabled и старое
         # cover_on. Проверяли только cover_on, поэтому у пресетов, где
         # тумблер включён новым полем, обложка молча превращалась в кадр
@@ -1426,16 +1718,47 @@ class Runner:
             _int_flag(preset.get("cover_enabled"))
             or _int_flag(preset.get("cover_on"))))
         cover = None
+        cover_source = None
         if cover_wanted:
             from . import presets as pmod
+            cv = None
             try:
-                cv = pmod.pick_cover(self.store, preset, index=idx)
+                reserve_cover = bool(
+                    _int_flag((preset or {}).get("delete_covers"))
+                    and self._ctx_get("_asset_scope_active"))
+                if reserve_cover:
+                    cover_folder = str((preset or {}).get("cover_folder") or "")
+                    candidates = [
+                        row for row in pmod.folder_files(cover_folder, "covers")
+                        if Path(row.get("path") or "").is_file()
+                        and not Path(row.get("path") or "").is_symlink()]
+                    while candidates:
+                        cv = pmod.pick_cover(
+                            self.store, preset, index=idx, covers=candidates)
+                        if not cv:
+                            break
+                        candidate_path = Path(cv.get("path") or "")
+                        if self._reserve_publication_asset(
+                                candidate_path, "обложка"):
+                            cover_source = candidate_path
+                            break
+                        candidate_key = _asset_registry_key(candidate_path)
+                        candidates = [
+                            row for row in candidates
+                            if _asset_registry_key(row.get("path"))
+                            != candidate_key]
+                    else:
+                        cv = None
+                else:
+                    cv = pmod.pick_cover(self.store, preset, index=idx)
             except Exception as exc:  # noqa: BLE001
                 self.step(f"обложка не выбралась: {exc}", "uniq")
                 cv = None
             if cv:
                 try:
                     cp = Path(cv["path"])
+                    if cover_source is None:
+                        cover_source = cp
                     # Обложка — строго из папки обложек пресета и строго
                     # картинка. Если это ролик (кто-то положил .mp4 в
                     # cover_folder), молча уезжать на сервер нельзя.
@@ -1451,6 +1774,7 @@ class Runner:
                         cover_nonce = uniqueizer.native_ios_name("ios", ".jpg")
                         dst = (self.work_dir /
                                f"{stamp}cover_{cover_nonce}")
+                        self._track_temp_copy(dst)
                         try:
                             pu.uniqueize(cp, dst)
                             cover = dst
@@ -1473,7 +1797,10 @@ class Runner:
         if self.store.sbool("make_thumbnail"):
             # Кадр-превью — временный файл (data/tmp), а не папка работ:
             # он нужен одному посту и не должен копиться рядом с копиями.
-            thumb = TMP_DIR / f"{video.stem}_{video.stat().st_mtime_ns}.jpg"
+            thumb = TMP_DIR / (
+                f"{video.stem}_{video.stat().st_mtime_ns}_"
+                f"{random.getrandbits(64):016x}.jpg")
+            self._track_temp_copy(thumb)
             TMP_DIR.mkdir(parents=True, exist_ok=True)
             if not thumb.exists():
                 try:
@@ -1529,15 +1856,31 @@ class Runner:
                 # seed: он рандомизирует угол, zoom, скорость и зерно,
                 # поэтому вторая копия выходит заметно другой.
                 video = None
+                # A failed retry render falls back to the standard uniqueizer;
+                # only the final successful render may mark assets as used.
+                deep_result = None
                 if deep_on and uniq_on and uniq_mode == "builtin":
                     from . import deep_unique as dq
                     out2 = self.work_dir / f"{stamp}{_retry_name(out_name)}"
+                    self._track_temp_copy(out2)
                     try:
-                        dq.process(src, out2, bg_image=bg_path,
-                                   overlay_file=ov_path,
-                                   opts=_deep_opts(preset),
-                                   seed=int(time.time() * 1000) % 100000)
+                        retry_result = dq.process(
+                            src, out2, bg_image=bg_path, overlay_file=ov_path,
+                            opts=_deep_opts(preset),
+                            seed=int(time.time() * 1000) % 100000,
+                            should_stop=(self._engine_stop_callback(job)
+                                         if job else None))
+                        if not isinstance(retry_result, dict) or not \
+                                retry_result.get("ok"):
+                            raise dq.DeepUniqError(
+                                "FFmpeg не подтвердил успешный повторный рендер")
+                        deep_result = retry_result
                         video, status = out2, "deep"
+                    except dq.DeepUniqCancelled as exc:
+                        raise EngineError(
+                            "повторный глубокий рендер остановлен пользователем",
+                            ErrorKind.UNKNOWN, retryable=False, raw=exc,
+                            short="рендер остановлен пользователем") from exc
                     except Exception as exc:  # noqa: BLE001
                         self.step(f"повторный глубокий прогон не собрался "
                                   f"({exc}) — обычная уникализация", "uniq")
@@ -1550,6 +1893,7 @@ class Runner:
                         account=account["name"], stamp=stamp,
                         meta=uniq_meta, noise=uniq_noise, color=uniq_color,
                         timeout=self.store.sint("uniqueizer_timeout", 900))
+                self._track_temp_copy(video)
                 ready_hash = _sha256_file(video)
                 ready_phash = _phash_file(video)
             else:
@@ -1559,6 +1903,19 @@ class Runner:
             # проверка хэшей — вспомогательная: если она упала, залив
             # продолжается, иначе одно исключение стопорило всю пачку
             self.step(f"проверка дублей пропущена: {exc}", "uniq")
+
+        # Remember the final render inputs, but do not consume source assets
+        # here. A successful FFmpeg render is not a successful publication;
+        # deletion is queued only after configure_to_clips returns a complete
+        # status/media identity acknowledgement in _post_one.
+        render_context = self._ctx_get("_render_asset_context")
+        if isinstance(render_context, dict):
+            render_context.update({
+                "render_result": deep_result,
+                "bg_path": bg_path,
+                "overlay_path": ov_path,
+                "cover_source": cover_source,
+            })
 
         if ready_hash:
             self._ready_hash = ready_hash
@@ -1628,6 +1985,7 @@ class Runner:
             acc["proxy_dsn"] = leased["dsn"]
             acc["proxy_id"] = leased["id"]
             acc["proxy_name"] = leased.get("name") or ""
+            acc["proxy_ip"] = leased.get("last_ip") or ""
         elif leased is None and acc.get("proxy_dsn"):
             # все адреса заняты и делить нельзя — ждём, а не дублируем IP
             self.store.step(acc["id"],
@@ -1664,7 +2022,7 @@ class Runner:
             return []
         if plist_id:
             pool = [p for p in pool if int(p.get("list_id") or 0) == plist_id]
-        return pool
+        return proxies.unique_proxy_pool(pool)
 
     def _lease_per_proxy(self, config: dict | None = None) -> int:
         """Сколько аккаунтов разрешено на один адрес в этой конфигурации."""
@@ -1719,6 +2077,15 @@ class Runner:
                 self._busy.discard(acc["id"])
             return
 
+        # Record the exact source/build copy only after the job is runnable,
+        # and before creating an engine or making any network request.
+        try:
+            self.store.step(
+                acc["id"], copy_identity_line(), stage="start",
+                job_id=job.get("id"))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("run-copy identity was not recorded: %s", exc)
+
         # ---- выбор пути по ТИПУ ПРЕСЕТА ----
         # Снайпер, Фарм и Массфолловинг идут через тот же воркер, тот же
         # прокси/TLS и свои логи по task_id — отличается только тело работы.
@@ -1758,12 +2125,13 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                # Шаги прогрева пишем ВСЕГДА, даже при verbose_steps=0:
-                # иначе включённый тумблер не оставляет в логе задания
-                # ни одной строки, и непонятно, прогрелся аккаунт или нет.
-                if verbose or stage == "warmup":
+                # Прогрев и сетевую диагностику пишем даже в тихом логе.
+                if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, level=level,
                                     job_id=jid)
+                else:
+                    self.store.trace_step(aid, msg, stage=stage, level=level,
+                                          job_id=jid)
                 self.store.update_account(aid,
                                           status_detail=f"{stage}: {msg}"[:300])
 
@@ -1860,6 +2228,10 @@ class Runner:
                     self.store.update_proxy(
                         acc["proxy_id"], last_ip=res["new_ip"], status="ok",
                         last_check=time.time())
+                    # Engine/client construction happens from this in-memory
+                    # account row before the next DB reload; keep the known
+                    # egress IP in sync with the rotated proxy.
+                    acc["proxy_ip"] = res["new_ip"]
                     self.store.log(aid, "info",
                                    f"IP: {res['old_ip']} → {res['new_ip']}")
                     if not interruptible_wait(random.uniform(3, 8), lambda: not self.store.sbool("running")):
@@ -1875,8 +2247,11 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                if verbose or stage == "warmup":
+                if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, level=level)
+                else:
+                    self.store.trace_step(aid, msg, stage=stage, level=level,
+                                          job_id=(jobs[0].get("id") if jobs else None))
                 self.store.update_account(aid, status_detail=f"{stage}: {msg}"[:300])
 
             engine.on_step = report
@@ -2037,18 +2412,25 @@ class Runner:
                     if uploaded:
                         posted += 1
                 except Exception as exc:  # noqa: BLE001
-                    failed += 1
-                    classified = classify_exception(exc)
-                    self._handle_error(current_item, acc, classified, kind)
-                    if classified.kind in (ErrorKind.AUTH, ErrorKind.BANNED,
-                                           ErrorKind.CHALLENGE, ErrorKind.SESSION):
-                        stopped = classified.kind.value
-                        stop_reason = str(classified)[:300]
+                    if self._job_should_stop(current_item):
+                        user_stopped = True
+                        self.store.step(
+                            aid, "операция остановлена пользователем",
+                            stage="stop", level="warn", job_id=item["id"])
                     else:
-                        # A failed publication is the retry cursor. Keep the
-                        # completed_count and resume this same creative after
-                        # the scheduler's retry/cooldown, never skip ahead.
-                        retry_wait = True
+                        failed += 1
+                        classified = classify_exception(exc)
+                        self._handle_error(current_item, acc, classified, kind)
+                        if classified.kind in (
+                                ErrorKind.AUTH, ErrorKind.BANNED,
+                                ErrorKind.CHALLENGE, ErrorKind.SESSION):
+                            stopped = classified.kind.value
+                            stop_reason = str(classified)[:300]
+                        else:
+                            # A failed publication is the retry cursor. Keep
+                            # the completed_count and resume this same creative
+                            # after scheduler retry/cooldown, never skip ahead.
+                            retry_wait = True
                     break
                 self.store.set_status(aid, "working",
                                       f"залив · {kind} · {idx}/{total}")
@@ -2199,8 +2581,11 @@ class Runner:
             verbose = str(settings.get("verbose_steps", "1")) == "1"
 
             def report(msg, stage="", level="info"):
-                if verbose or stage == "warmup":
+                if _should_persist_worker_step(verbose, stage):
                     self.store.step(aid, msg, stage=stage, job_id=jid, level=level)
+                else:
+                    self.store.trace_step(aid, msg, stage=stage, level=level,
+                                          job_id=jid)
                 self.store.update_account(aid, status_detail=f"{stage}: {msg}"[:300])
 
             engine.on_step = report
@@ -2261,7 +2646,9 @@ class Runner:
                                       media_pk="", media_code="", upload_sec=0,
                                       verified=1)
             else:
-                self.store.record_job_post(jid, engine=kind, verified=1)
+                self.store.record_job_post(
+                    jid, engine=kind, verified=1,
+                    creative_id=int(creative.get("id") or 0))
             self.store.set_status(aid, "ok", "сторис опубликованы")
             return True
 
@@ -2269,6 +2656,14 @@ class Runner:
         video = None
         thumb = None
         try:
+            self._temp_path = None
+            self._temp_thumb = None
+            self._ctx_set("_temp_render_paths", [])
+            if is_photo_post:
+                self._ctx_set("_render_asset_context", None)
+                self._ctx_set("_asset_scope_active", False)
+            else:
+                self._begin_publication_asset_scope(preset)
             self._active_account_id = aid
             if is_photo_post:
                 # Фото/карусель готовятся из своей папки ниже. Не передаём
@@ -2284,8 +2679,10 @@ class Runner:
             else:
                 self.store.step(aid, f"[{idx}/{total}] {creative['filename']} · "
                                      "готовлю файл", stage="prepare", job_id=jid)
-                video, thumb = self._prepare(creative, acc, job_id=jid,
-                                             idx=idx, preset=preset)
+                video, thumb = self._prepare(
+                    creative, acc, job_id=jid, idx=idx, preset=preset,
+                    should_stop=(self._engine_stop_callback(job)
+                                 if job else None))
                 self._temp_path = video
                 self._temp_thumb = thumb
                 self.store.step(aid, f"[{idx}/{total}] файл готов: {video.name}",
@@ -2321,6 +2718,11 @@ class Runner:
                                                  loc, aid, jid, idx, total)
             else:
                 result = engine.upload(video, caption, thumb)
+                if self._publish_result_confirmed(result):
+                    # The renderer's success is not the publish commit. Queue
+                    # one-shot asset deletion only after configure returned a
+                    # complete status/media identity acknowledgement.
+                    self._commit_render_asset_deletions(preset)
             if finalize_job:
                 self.store.finish_job(
                     jid, "published", media_pk=result.media_pk,
@@ -2331,7 +2733,8 @@ class Runner:
                     jid, media_pk=result.media_pk, media_code=result.media_code,
                     engine=result.engine or kind,
                     upload_sec=result.duration_sec,
-                    verified=int(result.verified))
+                    verified=int(result.verified),
+                    creative_id=int(creative.get("id") or 0))
             # запоминаем SHA-256 ГОТОВОГО файла: по нему не дадим залить
             # эту же копию на этот же аккаунт второй раз
             try:
@@ -2421,8 +2824,16 @@ class Runner:
             # Исходник из папки пресета не трогаем никогда: он лежит вне
             # work_dir, а _drop_temp_copy проверяет путь перед удалением.
             tmp = getattr(self, "_temp_path", None)
-            # Превью-кадр (если создавали) и копия ролика — временные файлы,
-            # убираем их в любом исходе джобы.
+            # Убираем все render-артефакты (включая промежуточные рендеры),
+            # созданные этим потоком; исходники ассетов лежат вне work/tmp и
+            # сюда не попадают. Также сохраняем прежние fallback-пути.
+            temp_paths = list(self._ctx_get("_temp_render_paths") or [])
+            for generated in reversed(temp_paths):
+                try:
+                    self._drop_temp_copy(generated, aid, jid)
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    log.debug("временный рендер не убран: %s",
+                              type(cleanup_exc).__name__)
             if getattr(self, "_temp_thumb", None):
                 self._drop_temp_copy(self._temp_thumb, aid, jid)
             if tmp:
@@ -2430,6 +2841,9 @@ class Runner:
                     Path(tmp).with_suffix(".thumb.jpg"), aid, jid)
             self._drop_temp_copy(tmp, aid, jid)
             self._temp_path = None
+            self._temp_thumb = None
+            self._ctx_set("_temp_render_paths", [])
+            self._release_publication_assets(aid, jid)
 
     def _drop_temp_copy(self, path, acc_id: int = 0, jid: int = 0) -> None:
         """
@@ -3372,6 +3786,58 @@ class Runner:
                     "bio_link_on", "pro_on"))
                 or self._profile_csv_needed(preset))
 
+    @staticmethod
+    def _is_avatar_bind_http_400(exc: Exception) -> bool:
+        """Whether an avatar's change_profile_picture POST got HTTP 400."""
+        response = getattr(exc, "response", None)
+        try:
+            status = int(getattr(response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            status = 0
+        endpoint = (getattr(exc, "_kraken_endpoint", "")
+                    or getattr(exc, "_kraken_request_path", "")
+                    or getattr(response, "url", "")
+                    or getattr(response, "final_url", ""))
+        path = str(endpoint or "").split("?", 1)[0].rstrip("/").lower()
+        return (status == 400 and
+                path.endswith("/api/v1/accounts/change_profile_picture"))
+
+    @staticmethod
+    def _profile_http_status(exc: Exception) -> int:
+        """Find an HTTP response status through normalized/raw exceptions."""
+        pending = [exc]
+        seen = set()
+        while pending and len(seen) < 24:
+            current = pending.pop()
+            if current is None or id(current) in seen:
+                continue
+            seen.add(id(current))
+            try:
+                status = int(getattr(current, "status_code", 0) or 0)
+            except (TypeError, ValueError, AttributeError):
+                status = 0
+            if status:
+                return status
+            for name in ("response", "raw", "__cause__", "__context__"):
+                try:
+                    nested = getattr(current, name, None)
+                except Exception:  # noqa: BLE001
+                    nested = None
+                if nested is not None and id(nested) not in seen:
+                    pending.append(nested)
+        return 0
+
+    def _reraise_profile_stop(self, exc: Exception) -> None:
+        """Stop profile edits on account refusals and explicit auth/throttle HTTP."""
+        self._reraise_fatal(exc)
+        classified = classify_exception(exc)
+        status = self._profile_http_status(exc)
+        if (classified.kind == ErrorKind.THROTTLE
+                or status in (401, 403, 429)):
+            if classified is exc:
+                raise
+            raise classified from exc
+
     def _profile_prepare(self, engine, acc: dict, preset: dict,
                          jid: int) -> None:
         """Упаковка профиля: очистка, аватар, био из CSV или шаблона.
@@ -3382,6 +3848,21 @@ class Runner:
         if not preset:
             return
         aid = acc["id"]
+        avatar_updated = False
+
+        def pause_before_profile_edit() -> None:
+            nonlocal avatar_updated
+            if not avatar_updated:
+                return
+            delay = random.uniform(5.0, 15.0)
+            self.store.step(
+                aid, f"профиль: пауза {delay:.1f}с после обновления аватара",
+                stage="profile", job_id=jid)
+            if not interruptible_wait(delay, getattr(engine, "should_stop", None)):
+                raise EngineError(
+                    "операция остановлена пользователем", ErrorKind.UNKNOWN,
+                    retryable=False)
+            avatar_updated = False
 
         # ---- 1. очистка старых постов ----
         if (_int_flag(preset.get("clean_on"))
@@ -3404,7 +3885,7 @@ class Runner:
                 self.store.step(aid, f"очистка: удалено постов {deleted}",
                                 stage="clean", job_id=jid)
             except Exception as exc:  # noqa: BLE001
-                self._reraise_fatal(exc)
+                self._reraise_profile_stop(exc)
                 self.store.step(aid, f"очистка постов: {str(exc)[:120]}",
                                 stage="clean", level="warn", job_id=jid)
 
@@ -3432,7 +3913,7 @@ class Runner:
                                      f"сторис {len(sts)}",
                                 stage="clean", job_id=jid)
             except Exception as exc:  # noqa: BLE001
-                self._reraise_fatal(exc)
+                self._reraise_profile_stop(exc)
                 self.store.step(aid, f"очистка сторис: {str(exc)[:120]}",
                                 stage="clean", level="warn", job_id=jid)
 
@@ -3471,6 +3952,7 @@ class Runner:
                                  f"результат; {Path(path).name} оставлен",
                             stage="profile", level="warn", job_id=jid)
                     else:
+                        avatar_updated = True
                         self.store.step(
                             aid, f"аватарка обновлена: {Path(path).name}",
                             stage="profile", job_id=jid)
@@ -3487,10 +3969,23 @@ class Runner:
                                     stage="profile", level="warn",
                                     job_id=jid)
                 except Exception as exc:  # noqa: BLE001
-                    self.store.step(
-                        aid, f"аватарка не обновлена: {str(exc)[:160]}",
-                        stage="profile", level="warn", job_id=jid)
-                    self._reraise_fatal(exc)
+                    if self._is_avatar_bind_http_400(exc):
+                        # A rejected avatar bind is non-fatal: do not consume
+                        # later requested profile edits just because this one
+                        # field was rejected. Fatal auth/challenge responses
+                        # still propagate through _reraise_profile_stop.
+                        self._reraise_profile_stop(exc)
+                        self.store.step(
+                            aid,
+                            "аватарка не обновлена: change_profile_picture "
+                            "отклонён HTTP 400; остальные изменения профиля "
+                            "продолжаются",
+                            stage="profile", level="warn", job_id=jid)
+                    else:
+                        self.store.step(
+                            aid, f"аватарка не обновлена: {str(exc)[:160]}",
+                            stage="profile", level="warn", job_id=jid)
+                        self._reraise_profile_stop(exc)
 
         # ---- 4. имя профиля ----
         if _int_flag(preset.get("profile_name_on")):
@@ -3503,6 +3998,7 @@ class Runner:
                 try:
                     change_name = getattr(engine, "change_name", None)
                     if callable(change_name):
+                        pause_before_profile_edit()
                         ok_name = change_name(display_name)
                         self.store.step(
                             aid, ("имя профиля обновлено" if ok_name is not False
@@ -3516,7 +4012,7 @@ class Runner:
                             "смена имени не поддерживается выбранным движком",
                             stage="profile", level="warn", job_id=jid)
                 except Exception as exc:  # noqa: BLE001
-                    self._reraise_fatal(exc)
+                    self._reraise_profile_stop(exc)
                     self.store.step(aid, f"имя не изменено: {str(exc)[:120]}",
                                     stage="profile", level="warn", job_id=jid)
 
@@ -3565,6 +4061,7 @@ class Runner:
                     stage="profile", level="warn", job_id=jid)
             else:
                 try:
+                    pause_before_profile_edit()
                     ok_bio = engine.change_bio(text)
                     if ok_bio is False:
                         self.store.step(
@@ -3577,7 +4074,7 @@ class Runner:
                     self.store.step(
                         aid, f"био не обновлено: {str(exc)[:160]}",
                         stage="profile", level="warn", job_id=jid)
-                    self._reraise_fatal(exc)
+                    self._reraise_profile_stop(exc)
                     # строка не израсходована — вернём в пул
                     if row:
                         self.store.release_profile_row(row["id"])
@@ -3607,6 +4104,7 @@ class Runner:
                     account=acc["username"], index=0, filename="",
                     use_spintax=self.store.sbool("caption_spintax"))
                 try:
+                    pause_before_profile_edit()
                     ok = engine.set_bio_link(url, title)
                     self.store.step(
                         aid, ("ссылка в шапке установлена" if ok
@@ -3614,7 +4112,7 @@ class Runner:
                              + f": {url}", stage="profile",
                         level="info" if ok else "warn", job_id=jid)
                 except Exception as exc:  # noqa: BLE001
-                    self._reraise_fatal(exc)
+                    self._reraise_profile_stop(exc)
                     self.store.step(aid, f"ссылка в шапке не поставлена: "
                                          f"{str(exc)[:120]}", stage="profile",
                                     level="warn", job_id=jid)
@@ -3635,7 +4133,7 @@ class Runner:
                     stage="profile", level="info" if ok else "warn",
                     job_id=jid)
             except Exception as exc:  # noqa: BLE001
-                self._reraise_fatal(exc)
+                self._reraise_profile_stop(exc)
                 self.store.step(aid, f"перевод в профессиональный аккаунт не "
                                      f"удался: {str(exc)[:120]}", stage="profile",
                                 level="warn", job_id=jid)
@@ -3801,7 +4299,8 @@ class Runner:
 
         if ekind == ErrorKind.THROTTLE:
             mins = self.store.sint("cooldown_minutes", 180)
-            self.store.cooldown(acc["id"], mins)
+            self.store.cooldown(
+                acc["id"], mins, reason=f"Instagram throttle: {text}")
             if self.notifier:
                 self.notifier.send(f"🟡 *{acc['username']}* пауза {mins} мин")
 
@@ -3838,14 +4337,15 @@ class Runner:
             return None
 
         cur_dsn = (acc.get("proxy_dsn") or "").strip()
+        cur_key = proxies.proxy_identity_key(cur_dsn)
         if cur_dsn:
-            # Do not pick the same SOCKS host:port during retries even if a
-            # pool refresh or sticky preference presents it again.
+            # Exclude only this full credential/session identity. Providers
+            # may reuse host:port while routing distinct usernames separately.
             proxies.LEASES.exclude_temporarily(cur_dsn, seconds=1800)
         cur_id = int(acc.get("proxy_id") or 0)
         others = [p for p in pool
                   if int(p.get("id") or 0) != cur_id
-                  and (p.get("dsn") or "").strip() != cur_dsn
+                  and proxies.proxy_identity_key(p.get("dsn") or "") != cur_key
                   and not proxies.LEASES.is_temporarily_excluded(
                       p.get("dsn") or "")]
 
@@ -3865,12 +4365,28 @@ class Runner:
         # адресе в одну секунду — заметный признак фермы
         try:
             busy = proxies.LEASES.busy_proxy_ids()
+            busy_keys = proxies.LEASES.busy_proxy_keys()
         except Exception as exc:  # noqa: BLE001
             log.warning("не удалось проверить занятые прокси при переключении: %s",
                         exc)
             busy = set()
-        free = [p for p in others if int(p.get("id") or 0) not in busy]
-        cand = free or others
+            busy_keys = set()
+        free = [p for p in others
+                if int(p.get("id") or 0) not in busy
+                and proxies.proxy_identity_key(p.get("dsn") or "")
+                not in busy_keys]
+        if not free:
+            self.store.step(
+                acc["id"],
+                "прокси отказал, альтернативные адреса заняты другими "
+                "потоками — задание остаётся в очереди",
+                stage="proxy", level="warn")
+            self.store.log(
+                acc["id"], "warn",
+                "переключение прокси: все альтернативные адреса "
+                "заняты другими потоками")
+            return None
+        cand = free
         if self.store.sbool("proxy_shuffle"):
             cand = list(cand)
             random.shuffle(cand)
@@ -3880,6 +4396,7 @@ class Runner:
         acc["proxy_id"] = int(new["id"])
         acc["proxy_dsn"] = new["dsn"]
         acc["proxy_name"] = new.get("name") or ""
+        acc["proxy_ip"] = new.get("last_ip") or ""
         try:
             self.store.update_account(acc["id"], proxy_id=int(new["id"]))
         except Exception as exc:  # noqa: BLE001
@@ -3943,10 +4460,13 @@ class Runner:
         self.store.update_account(aid, proxy_id=acc.get("proxy_id"))
         pid = acc.get("proxy_id")
         if pid:
-            self.store.update_proxy(pid, dsn=new_dsn,
-                                    name=f"9proxy-{res.get('ip') or res['new_port']}",
+            proxy_name = f"9proxy-{res.get('ip') or res['new_port']}"
+            self.store.update_proxy(pid, dsn=new_dsn, name=proxy_name,
                                     last_ip=res.get("ip", ""), status="ok",
                                     last_check=time.time())
+            acc["proxy_dsn"] = new_dsn
+            acc["proxy_name"] = proxy_name
+            acc["proxy_ip"] = res.get("ip", "")
         self.store.step(
             aid, f"9proxy: порт {res['old_port']} → {res['new_port']}"
                  f" (IP {res.get('ip') or '?'})", stage="proxy")
@@ -4162,7 +4682,8 @@ class Runner:
             if status == "failed":
                 self.store.finish_job(job["id"], "failed", error=text, engine=kind)
             mins = self.store.sint("cooldown_minutes", 180)
-            self.store.cooldown(acc["id"], mins)
+            self.store.cooldown(
+                acc["id"], mins, reason=f"Instagram throttle: {text}")
             self._task_mark("limit", acc, text)
             if self.notifier:
                 self.notifier.send(f"🟡 *{acc['username']}* пауза {mins} мин")
@@ -4796,15 +5317,17 @@ def _deep_opts(preset: dict | None) -> dict:
         "speed": flag("uniq_speed", 1),
         "color": flag("uniq_color", 1),
         "noise": flag("uniq_noise", 1),
+        "rgbshift": flag("uniq_rgbshift", 1),
+        "meta": flag("uniq_meta", 1),
         "audio_on": flag("uniq_audio", 1),
         # подложка
-        "bg_on": flag("bg_on", 1 if p.get("bg_folder") else 0),
+        "bg_on": flag("bg_on", 0),
         "bg_scale": num("bg_scale", 90),
         "bg_blur": num("bg_blur", 26),
         "bg_dark": num("bg_dark", 10),
         # оверлей
-        "overlay_on": flag("overlay_on", 0),
-        "overlay_opacity": num("overlay_opacity", 100),
+        "overlay_on": flag("overlay_on", 1),
+        "overlay_opacity": num("overlay_opacity", 25),
         "overlay_scale": num("overlay_scale", 100),
         "overlay_pos": str(p.get("overlay_pos") or "center"),
         "overlay_x": int(num("overlay_x", 0)),
@@ -4819,6 +5342,42 @@ def _deep_opts(preset: dict | None) -> dict:
     if not str(p.get("overlay_folder") or "").strip():
         opts["overlay_on"] = 0
     return opts
+
+
+def _render_asset_delete_targets(
+        preset: dict | None, result: dict | None,
+        bg_path: str | Path | None = None,
+        overlay_path: str | Path | None = None) -> list[tuple[str, Path]]:
+    """Return deletion-enabled sources proven to have reached the final render."""
+    if not isinstance(result, dict) or not result.get("ok"):
+        return []
+    p = dict(preset or {})
+    targets = []
+    for flag_key, used_key, asset, label in (
+            ("delete_bg_used", "used_bg", bg_path, "фон"),
+            ("delete_overlay_used", "used_overlay", overlay_path, "оверлей")):
+        if asset and _int_flag(p.get(flag_key)) and result.get(used_key):
+            targets.append((label, Path(asset)))
+    return targets
+
+
+def _cleanup_used_render_assets(
+        preset: dict | None, result: dict | None,
+        bg_path: str | Path | None = None,
+        overlay_path: str | Path | None = None
+        ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
+    """Immediate cleanup helper for an isolated successful render."""
+    removed: list[tuple[str, str]] = []
+    failed: list[tuple[str, str, str]] = []
+    for label, path in _render_asset_delete_targets(
+            preset, result, bg_path, overlay_path):
+        try:
+            if path.is_file():
+                path.unlink()
+                removed.append((label, path.name))
+        except OSError as exc:
+            failed.append((label, path.name, str(exc)))
+    return removed, failed
 
 
 def _photo_sig(path) -> str:

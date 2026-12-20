@@ -100,12 +100,22 @@ def generate_remote(secret: str, service: str = "2fa.live",
         from .proxies import to_requests_proxy
         proxies = to_requests_proxy(proxy_dsn)
 
+    def traced_call(method, url, request_callable, *, data=None):
+        from . import http_log
+        return http_log.trace_requests_call(
+            method, url, request_callable, headers=headers, data=data,
+            proxy=proxies, redact_values=(s, api_key))
+
     headers = {}
     if service == "2faotp.live":
         url = "https://2faotp.live/api/2fa/generate"
         headers["X-API-Key"] = api_key
-        resp = requests.post(url, headers=headers, data={"secret": s},
-                             proxies=proxies, timeout=timeout)
+        form = {"secret": s}
+        resp = traced_call(
+            "POST", url,
+            lambda: requests.post(url, headers=headers, data=form,
+                                  proxies=proxies, timeout=timeout),
+            data=form)
     else:
         templates = {
             "2fa.live": "https://2fa.live/tok/{secret}",
@@ -116,8 +126,10 @@ def generate_remote(secret: str, service: str = "2fa.live",
         if not tpl:
             raise TotpError(f"не задан URL для сервиса {service}")
         url = tpl.replace("{secret}", s).replace("{key}", api_key)
-        resp = requests.get(url, headers=headers, proxies=proxies,
-                            timeout=timeout)
+        resp = traced_call(
+            "GET", url,
+            lambda: requests.get(url, headers=headers, proxies=proxies,
+                                 timeout=timeout))
 
     if resp.status_code != 200:
         raise TotpError(f"{service}: HTTP {resp.status_code}")

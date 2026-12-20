@@ -340,6 +340,17 @@ def process(src: Path, work_dir: Path, *, enabled: bool, mode: str = "builtin",
             dst = work_dir / f"{stamp}{trim_uuid_name('.MOV')}"
     else:
         dst = work_dir / f"{stamp}{src.stem}_uniq_{int(time.time())}{ext}"
+    def remove_partial_output() -> None:
+        try:
+            if dst.is_symlink():
+                dst.unlink()
+                return
+            if dst.exists() and dst.resolve() != src.resolve():
+                dst.unlink()
+        except (OSError, RuntimeError, ValueError) as cleanup_exc:
+            log.debug("не удалось убрать частичный рендер %s: %s",
+                      dst.name, type(cleanup_exc).__name__)
+
     try:
         if mode == "builtin":
             out = run_builtin(src, dst, meta=meta, noise=noise, color=color,
@@ -350,5 +361,9 @@ def process(src: Path, work_dir: Path, *, enabled: bool, mode: str = "builtin",
             out = run_command(command, src, dst, account, timeout)
         return out, "done"
     except UniqError as exc:
+        remove_partial_output()
         log.warning("уникализатор упал (%s), льём исходник", exc)
         return src, f"error: {exc}"
+    except Exception:
+        remove_partial_output()
+        raise

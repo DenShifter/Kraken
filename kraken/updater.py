@@ -36,7 +36,7 @@ import threading
 import time
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .paths import DATA_DIR, PROG_DIR
 from .version import __version__
@@ -97,6 +97,49 @@ def is_newer(latest: object, current: object) -> bool:
     return parse_version(latest) > parse_version(current)
 
 
+MAX_RELEASE_NOTES_CHARS = 4000
+_RELEASE_HEADING = re.compile(
+    r"^(#{1,6})\s+v?(\d+(?:\.\d+){1,2})(?:\b|$)", re.IGNORECASE)
+
+
+def compact_release_notes(notes: object, version: object = "") -> str:
+    """Return only the requested release section, bounded for the GUI/API.
+
+    The repository changelog contains the full history. Putting that entire
+    file into ``update.json`` makes every ``/api/state`` poll carry tens of
+    kilobytes and produces an unwieldy install confirmation. Keep a single
+    version section when headings are present; accept plain-text notes too.
+    """
+    text = str(notes or "").strip()
+    if not text:
+        return ""
+
+    lines = text.splitlines()
+    headings = [(i, match) for i, line in enumerate(lines)
+                if (match := _RELEASE_HEADING.match(line.strip()))]
+    if headings:
+        wanted = parse_version(version) if str(version or "").strip() else None
+        selected = next((item for item in headings
+                         if wanted is not None
+                         and parse_version(item[1].group(2)) == wanted), None)
+        # If an older manifest doesn't have a section for its advertised
+        # version, prefer its newest section over leaking the entire history.
+        start, match = selected or headings[0]
+        level = len(match.group(1))
+        end = next((i for i in range(start + 1, len(lines))
+                    if (heading := re.match(r"^\s*(#{1,6})\s+", lines[i]))
+                    and len(heading.group(1)) <= level), len(lines))
+        lines = lines[start + 1:end]
+        text = "\n".join(lines).strip()
+
+    if len(text) > MAX_RELEASE_NOTES_CHARS:
+        shortened = text[:MAX_RELEASE_NOTES_CHARS - 2]
+        if "\n" in shortened:
+            shortened = shortened.rsplit("\n", 1)[0] or shortened
+        text = shortened.rstrip() + "\n…"
+    return text
+
+
 # ══════════════════════════════════════════════════════════════════
 # Манифест и проверка
 # ══════════════════════════════════════════════════════════════════
@@ -114,13 +157,18 @@ def validate_manifest(manifest: object) -> tuple[str, dict, dict]:
     if not isinstance(manifest, dict):
         raise ValueError("манифест не JSON-объект")
     version = str(manifest.get("version") or "").strip()
-    if not version:
-        raise ValueError("в манифесте нет version")
+    if not re.fullmatch(r"v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", version):
+        raise ValueError("в манифесте некорректная version")
     portable = _asset(manifest, "portable")
     installer = _asset(manifest, "installer")
     url = str(portable.get("url") or manifest.get("url") or "").strip()
     if not url:
         raise ValueError("в манифесте нет ссылки на portable-архив")
+    if not url.lower().startswith("https://"):
+        raise ValueError("ссылка на portable-архив разрешена только по HTTPS")
+    sha256 = str(portable.get("sha256") or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", sha256):
+        raise ValueError("в манифесте нет корректного SHA256 portable-архива")
     return version, portable, installer
 
 
@@ -144,6 +192,7 @@ def _set_cache(result: dict) -> None:
 
 
 def cached_status() -> dict:
+    """Small status payload for the GUI's frequent ``/api/state`` polling."""
     with _LOCK:
         if _LAST is None:
             return {
@@ -151,7 +200,11 @@ def cached_status() -> dict:
                 "latest": "", "available": False, "error": "",
                 "notes": "", "checked_at": 0,
             }
-        return dict(_LAST)
+        # URLs, hashes and asset sizes are only needed by the updater worker;
+        # don't resend them to every UI client on its regular state poll.
+        fields = ("ok", "current", "latest", "available", "notes",
+                  "error", "checked_at")
+        return {key: _LAST[key] for key in fields if key in _LAST}
 
 
 def check(force: bool = False, url: str | None = None) -> dict:
@@ -174,11 +227,15 @@ def check(force: bool = False, url: str | None = None) -> dict:
     try:
         manifest = fetch_manifest(url)
         latest, portable, installer = validate_manifest(manifest)
+        available = is_newer(latest, current_version())
         result.update(
             ok=True,
             latest=latest,
-            available=is_newer(latest, current_version()),
-            notes=str(manifest.get("notes") or ""),
+            available=available,
+            # Older published manifests contain the full project changelog.
+            # Only the current release's bounded notes belong in the GUI.
+            notes=(compact_release_notes(manifest.get("notes"), latest)
+                   if available else ""),
             published_at=str(manifest.get("published_at") or ""),
             portable_url=str(portable.get("url") or ""),
             installer_url=str(installer.get("url") or ""),
@@ -285,8 +342,18 @@ def apply_zip(zip_path: Path, target_dir: Path) -> int:
             name = info.filename.replace("\\", "/")
             if name.endswith("/"):
                 continue
-            parts = [p for p in name.split("/") if p not in ("", ".")]
-            if not parts:
+            windows_name = PureWindowsPath(name)
+            # ZIP entries can use Windows drive-relative paths (``D:foo``),
+            # drive-absolute paths or UNC paths even when extraction runs on
+            # POSIX. Reject those before constructing a destination path.
+            if (name.startswith("/") or windows_name.is_absolute()
+                    or windows_name.drive):
+                continue
+            raw_parts = name.split("/")
+            if any(part.startswith("..") for part in raw_parts):
+                continue
+            parts = [p for p in raw_parts if p not in ("", ".")]
+            if not parts or any(":" in part for part in parts):
                 continue
             if parts[0] in PROTECTED_TOP:
                 continue
@@ -294,9 +361,13 @@ def apply_zip(zip_path: Path, target_dir: Path) -> int:
                 continue
             if parts[-1].endswith((".pyc", ".pyo")):
                 continue
-            if any(p.startswith("..") for p in parts):
-                continue
             out = target.joinpath(*parts)
+            # Don't follow an existing symlink from the install tree outside
+            # the target directory (including on Windows installations).
+            try:
+                out.resolve().relative_to(target)
+            except (OSError, ValueError):
+                continue
             # Не пытаться перезаписать образ, из которого запущен helper.
             # В штатном обновлении он копируется в DATA_DIR (вне программы),
             # но этот guard защищает старый/ручной запуск из папки установки.

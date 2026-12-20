@@ -57,7 +57,8 @@ def ffmpeg_path() -> str:
     here = Path(__file__).resolve().parent
     from .paths import PROG_DIR
     for root in (here, here.parent, PROG_DIR, here / "bin", here.parent / "bin",
-                 PROG_DIR / "bin", Path("/home/user/bin")):
+                 PROG_DIR / "bin", here / "ffmpeg", here.parent / "ffmpeg",
+                 PROG_DIR / "ffmpeg", Path("/home/user/bin")):
         for name in names:
             cand = root / name
             try:
@@ -141,21 +142,35 @@ _AUDIO_RE = re.compile(r"Stream #\d+:\d+.*?: Audio: (\w+)")
 
 
 def _ffprobe_path() -> str:
-    """Find a standalone ffprobe binary, including beside a bundled ffmpeg."""
+    """Find ffprobe on PATH or beside the app's bundled FFmpeg tools."""
     found = shutil.which("ffprobe")
     if found:
         return found
-    ffmpeg = ffmpeg_path()
-    if not ffmpeg:
-        return ""
     names = ("ffprobe.exe", "ffprobe") if os.name == "nt" else ("ffprobe",)
-    for name in names:
-        candidate = Path(ffmpeg).resolve().parent / name
+    ffmpeg = ffmpeg_path()
+    here = Path(__file__).resolve().parent
+    from .paths import PROG_DIR
+    roots = []
+    if ffmpeg:
+        roots.append(Path(ffmpeg).resolve().parent)
+    roots.extend((here, here.parent, PROG_DIR, here / "bin", here.parent / "bin",
+                  PROG_DIR / "bin", Path("/home/user/bin")))
+    seen = set()
+    for root in roots:
         try:
-            if candidate.is_file():
-                return str(candidate)
+            normalized = root.resolve()
         except OSError:
+            normalized = root
+        if normalized in seen:
             continue
+        seen.add(normalized)
+        for name in names:
+            candidate = root / name
+            try:
+                if candidate.is_file():
+                    return str(candidate)
+            except OSError:
+                continue
     return ""
 
 
@@ -204,6 +219,205 @@ def _ffprobe_metadata(path: Path) -> dict | None:
             "acodec": str(audio.get("codec_name") or ""),
             "fps": fps,
             "pix_fmt": str(video.get("pix_fmt") or "")}
+
+
+def _ratio_value(value) -> float | None:
+    """Parse ffprobe's rational strings without inventing a fallback value."""
+    from fractions import Fraction
+
+    try:
+        text = str(value or "").strip()
+        if not text or text in ("0/0", "N/A"):
+            return None
+        return float(Fraction(text))
+    except (ValueError, ZeroDivisionError, TypeError, OverflowError):
+        return None
+
+
+def _stream_duration(stream: dict) -> tuple[float | None, str | None]:
+    """Return exact ffprobe stream duration, including duration_ts/time_base."""
+    from fractions import Fraction
+
+    raw = stream.get("duration")
+    if raw not in (None, "", "N/A"):
+        try:
+            value = float(raw)
+            return value, str(raw)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    ticks, time_base = stream.get("duration_ts"), stream.get("time_base")
+    try:
+        value = Fraction(str(ticks)) * Fraction(str(time_base))
+        return float(value), f"{value.numerator}/{value.denominator}"
+    except (ValueError, ZeroDivisionError, TypeError, OverflowError):
+        return None, None
+
+
+def _int_or_none(value) -> int | None:
+    try:
+        if value in (None, "", "N/A"):
+            return None
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def ffprobe_report(path: Path) -> dict:
+    """Return a concise, truthful technical report from standalone ffprobe.
+
+    `ffmpeg -i` remains the normal lightweight media probe in this project.
+    This richer report intentionally requires ffprobe: preview UI must not
+    guess bitrate, stream durations, or metadata tags when they are absent.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise MediaError(f"файл не найден: {path}")
+    exe = _ffprobe_path()
+    if not exe:
+        raise MediaError("ffprobe не найден — технический отчёт недоступен")
+
+    entries = (
+        "format=filename,format_name,duration,size,bit_rate:format_tags:"
+        "stream=index,codec_type,codec_name,profile,width,height,pix_fmt,"
+        "avg_frame_rate,r_frame_rate,duration,duration_ts,time_base,"
+        "bit_rate,sample_rate,channels,channel_layout,nb_frames:stream_tags"
+    )
+    try:
+        result = subprocess.run(
+            [exe, "-v", "error", "-show_entries", entries,
+             "-show_format", "-show_streams", "-of", "json", str(path)],
+            **no_console_kwargs(capture_output=True, text=True, timeout=45))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise MediaError(f"ffprobe не запустился: {exc}") from exc
+    if result.returncode != 0:
+        raise MediaError("ffprobe не прочитал файл: "
+                         + (result.stderr or "ошибка без текста")[-500:])
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except (ValueError, TypeError) as exc:
+        raise MediaError(f"ffprobe вернул некорректный JSON: {exc}") from exc
+
+    fmt = payload.get("format") or {}
+    streams = payload.get("streams") or []
+
+    def clean_tags(value) -> dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        return {str(key): str(tag_value)
+                for key, tag_value in sorted(value.items(),
+                                             key=lambda pair: str(pair[0]).casefold())}
+
+    def stream_summary(stream: dict) -> dict:
+        duration_value, duration_raw = _stream_duration(stream)
+        rate_key = "avg_frame_rate"
+        rate_raw = str(stream.get(rate_key) or "")
+        rate_value = _ratio_value(rate_raw)
+        if rate_value is None:
+            rate_key = "r_frame_rate"
+            rate_raw = str(stream.get(rate_key) or "")
+            rate_value = _ratio_value(rate_raw)
+        return {
+            "index": _int_or_none(stream.get("index")),
+            "type": str(stream.get("codec_type") or ""),
+            "codec": str(stream.get("codec_name") or ""),
+            "profile": str(stream.get("profile") or ""),
+            "width": _int_or_none(stream.get("width")),
+            "height": _int_or_none(stream.get("height")),
+            "pixel_format": str(stream.get("pix_fmt") or ""),
+            "fps_ratio": rate_raw or None,
+            "fps_source": rate_key,
+            "fps": rate_value,
+            "duration_seconds": duration_value,
+            "duration_exact": duration_raw,
+            "bitrate_bps": _int_or_none(stream.get("bit_rate")),
+            "sample_rate_hz": _int_or_none(stream.get("sample_rate")),
+            "channels": _int_or_none(stream.get("channels")),
+            "channel_layout": str(stream.get("channel_layout") or ""),
+            "frames": _int_or_none(stream.get("nb_frames")),
+            "tags": clean_tags(stream.get("tags")),
+        }
+
+    try:
+        container_duration = (float(fmt["duration"])
+                              if fmt.get("duration") not in (None, "", "N/A")
+                              else None)
+    except (TypeError, ValueError, OverflowError):
+        container_duration = None
+    summaries = [stream_summary(row) for row in streams]
+    return {
+        "file": path.name,
+        "format_name": str(fmt.get("format_name") or ""),
+        "container_duration_seconds": container_duration,
+        "container_duration_exact": (str(fmt.get("duration"))
+                                      if fmt.get("duration") not in
+                                      (None, "", "N/A") else None),
+        "size_bytes": _int_or_none(fmt.get("size")),
+        "container_bitrate_bps": _int_or_none(fmt.get("bit_rate")),
+        "format_tags": clean_tags(fmt.get("tags")),
+        "video": next((row for row in summaries
+                       if row.get("type") == "video"), None),
+        "audio": next((row for row in summaries
+                       if row.get("type") == "audio"), None),
+        "streams": summaries,
+    }
+
+
+def detect_black_borders(path: Path, *, duration: float,
+                         width: int, height: int,
+                         samples: int = 3) -> dict:
+    """Sample frame edges with FFmpeg cropdetect; never infer from resolution.
+
+    This is a heuristic, not a content guarantee. The report names the
+    method and sampled positions so a dark scene is not presented as a
+    certainty. Black letterbox/pillarbox areas are reported only when
+    cropdetect finds padding in at least two sample windows.
+    """
+    exe = ffmpeg_path()
+    if not exe or width <= 0 or height <= 0 or duration <= 0:
+        return {"status": "unknown", "method": "ffmpeg cropdetect",
+                "samples": []}
+
+    count = max(1, min(5, int(samples or 3)))
+    safe_end = max(0.0, duration - 0.25)
+    positions = sorted({
+        min(max(safe_end * index / max(1, count - 1), 0.0), safe_end)
+        for index in range(count)
+    })
+    rows = []
+    pattern = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
+    for position in positions:
+        try:
+            result = subprocess.run(
+                [exe, "-hide_banner", "-loglevel", "info", "-ss",
+                 f"{position:.3f}", "-i", str(path), "-vf",
+                 "cropdetect=limit=0.08:round=2:reset=0", "-frames:v", "4",
+                 "-an", "-f", "null", "-"],
+                **no_console_kwargs(capture_output=True, text=True, timeout=45))
+        except (OSError, subprocess.SubprocessError):
+            continue
+        crops = pattern.findall((result.stderr or "") + "\n" +
+                                (result.stdout or ""))
+        if result.returncode != 0 or not crops:
+            continue
+        crop_w, crop_h, crop_x, crop_y = map(int, crops[-1])
+        left, right = crop_x, max(0, width - crop_x - crop_w)
+        top, bottom = crop_y, max(0, height - crop_y - crop_h)
+        edge_limit_x = max(4, round(width * 0.01))
+        edge_limit_y = max(4, round(height * 0.01))
+        detected = (left > edge_limit_x or right > edge_limit_x
+                    or top > edge_limit_y or bottom > edge_limit_y)
+        rows.append({"time_seconds": round(position, 3),
+                     "crop": [crop_w, crop_h, crop_x, crop_y],
+                     "borders_detected": detected})
+
+    if not rows:
+        status = "unknown"
+    elif sum(bool(row["borders_detected"]) for row in rows) >= 2:
+        status = "detected"
+    else:
+        status = "not_detected"
+    return {"status": status, "method": "ffmpeg cropdetect",
+            "samples": rows}
 
 
 def fallback_probe(path: Path) -> Probe:
