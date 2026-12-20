@@ -86,10 +86,43 @@ def copy_program_files() -> None:
         encoding="utf-8")
 
 
+def write_build_info(version: str) -> Path:
+    """Write a small, offline source identity stamp for the frozen runtime."""
+    DIST.mkdir(parents=True, exist_ok=True)
+    git_hash, tree_state = "unknown", "unknown"
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"], cwd=str(ROOT),
+            **no_console_kwargs(capture_output=True, text=True,
+                               timeout=5, check=False))
+        if head.returncode == 0:
+            git_hash = str(head.stdout or "").strip()[:12] or "unknown"
+            status = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=all"],
+                cwd=str(ROOT), **no_console_kwargs(
+                    capture_output=True, text=True, timeout=5, check=False))
+            tree_state = ("dirty" if status.stdout.strip() else "clean") \
+                if status.returncode == 0 else "unknown"
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    output = DIST / "kraken_build_info.json"
+    payload = {
+        "git_hash": git_hash,
+        "tree_state": tree_state,
+        "built_at": _now_iso(),
+        "version": str(version or "").strip(),
+    }
+    output.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                      encoding="utf-8")
+    return output
+
+
 def build_executables() -> None:
     import importlib.util
     if importlib.util.find_spec("PyInstaller") is None:
         fail("PyInstaller не установлен: pip install pyinstaller")
+    write_build_info(read_version())
     prepare_brand()
 
     py = sys.executable
@@ -168,11 +201,30 @@ def make_installer(version: str) -> Path:
     return out
 
 
+def _release_notes_for_version(text: str, version: str) -> str:
+    """Select only the version section from the release-notes changelog."""
+    content = str(text or "").strip()
+    if not content:
+        return ""
+    headers = list(re.finditer(
+        r"(?m)^##\s+v?([0-9][0-9A-Za-z.+-]*)(?:\s|$)", content))
+    if not headers:
+        return content
+
+    wanted = str(version or "").strip().lstrip("v").casefold()
+    for index, header in enumerate(headers):
+        if header.group(1).casefold() != wanted:
+            continue
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(content)
+        return content[header.start():end].strip()
+    return ""
+
+
 def make_manifest(version: str, installer: Path, portable: Path) -> Path:
     notes_file = BUILD / "release_notes.md"
-    notes = ""
-    if notes_file.exists():
-        notes = notes_file.read_text(encoding="utf-8").strip()
+    raw_notes = (notes_file.read_text(encoding="utf-8")
+                 if notes_file.exists() else "")
+    notes = _release_notes_for_version(raw_notes, version)
     if not notes:
         notes = "Обновление KRAKEN. Подробности — на вкладке «Обновление»."
 

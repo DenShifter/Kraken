@@ -55,6 +55,19 @@ pip install -r requirements.txt
 python run.py
 ```
 
+## Тесты (для разработки)
+
+Установи тестовые зависимости и запусти offline-набор:
+
+```bash
+pip install -r requirements-test.txt
+python -m pytest -q
+```
+
+`requirements-test.txt` добавляет инструменты регрессии, включая генерацию
+локального TLS-сертификата. Для standalone release gate также нужен `ffmpeg`
+в PATH; он не подключается к Instagram.
+
 ## Для видимого окна браузера (и для движка AdsPower)
 
 Если хочешь видеть, как программа работает, и пользоваться кнопкой
