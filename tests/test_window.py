@@ -178,6 +178,15 @@ def main() -> int:
     chk("кнопка шапки зовёт /api/update/check", "updCheck()" in html)
     chk("кнопка шапки ведёт в настройки при установке",
         "updInstallFromHeader" in html)
+    header_handler = html.split("async function updInstallFromHeader(){", 1)[1].split(
+        "\n}", 1)[0]
+    chk("один клик в шапке проверяет и предлагает установку",
+        "await updCheck();" in header_handler and
+        "if (result && result.available) await updApply();" in header_handler)
+    chk("после проверки видна установленная версия",
+        "Установлена последняя версия" in html and "Актуально" in html)
+    chk("кнопку проверки можно нажать и без обновления",
+        "hdr.style.cursor = 'pointer';" in html)
     # старой плашки «⬆ Обновление» больше нет
     chk("старой плашки update-badge нет", 'id="update-badge"' not in html)
 

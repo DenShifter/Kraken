@@ -79,7 +79,17 @@ def _token(ds_user_id: str, session_marker: str = "smoke-session") -> str:
 
 
 class StateResponse(FakeResponse):
+    _body = (b'{"status":"ok","user":{"pk":"5522113344",'
+             b'"username":"smoke"}}')
+    text = _body.decode("utf-8")
+    content = _body
+
+    def json(self):
+        return {"status": "ok",
+                "user": {"pk": "5522113344", "username": "smoke"}}
+
     headers = {
+        "Content-Type": "application/json",
         "x-ig-set-authorization": _token("5522113344", "fresh-response"),
         "ig-set-www-claim": "hmac.FRESH-RESPONSE",
         "x-ig-set-x-mid": "MID-FRESH-RESPONSE",
@@ -407,6 +417,8 @@ def _check_native_client(account: dict) -> None:
     client = tls.NativeIosClient(
         session_file, account=account,
         proxy="socks5://user:pass@127.0.0.1:1080")
+    # This smoke test focuses on POST serialization after a successful login.
+    client._kraken_current_user_live = True
     try:
         headers = dict(client.headers)
         user_agent = _header(headers, "User-Agent")
@@ -836,12 +848,14 @@ def _check_fresh_check_before_upload() -> None:
         assert events.index("current_user") > events.index("probe_media"), events
         assert events[-1] == "save_state", events
         events.append("publish_reels")
-        return {"status": "ok", "media": {"pk": "FRESH-MEDIA"}}
+        return {"status": "ok", "media": {
+            "pk": "FRESH-MEDIA", "code": "FRESH-CODE"}}
 
     ios_upload.publish_reels = publish
     try:
         result = engine.upload(video, "fresh check", cover)
-        assert result.ok and result.media_pk == "FRESH-MEDIA", result
+        assert (result.ok and result.media_pk == "FRESH-MEDIA"
+                and result.media_code == "FRESH-CODE"), result
         assert events[:4] == ["prepare_cover", "probe_media", "current_user",
                               "save_state"], events
         assert events.count("publish_reels") == 1, events
@@ -867,6 +881,20 @@ def _check_rupload_headers(account: dict) -> None:
     client = tls.NativeIosClient(
         _TMP_ROOT / "session" / "rupload-headers.json", account=account,
         proxy="socks5://user:pass@127.0.0.1:1080")
+    # Model a successful, fresh current_user preflight and an account-bound
+    # cookie set. The source KODA dump also contains a web-only cookie that
+    # must not be used for the native Cookie route.
+    client._kraken_current_user_live = True
+    client._kraken_current_user_id = "5522113344"
+    client._kraken_current_user_checked_at = time.time()
+    client._ios_cookie_upload_mode = True
+    client._ios_cookie_upload_cookies = {
+        "sessionid": "5522113344%3Asmoke-session",
+        "ds_user_id": "5522113344",
+        "csrftoken": "CSRF-SMOKE",
+        "mid": "MID-SMOKE-1",
+        "rur": "RVA,1",
+    }
     recorder = Recorder()
     client.private.request = recorder
     upload_id = "RU-HEADER-TEST-1"
@@ -917,10 +945,7 @@ def _check_rupload_headers(account: dict) -> None:
                 assert compression.get("lib_name") == "ios", compression
             assert params["upload_media_width"] == "1080", params
             assert params["upload_media_height"] == "1920", params
-            if label == "video":
-                assert params["xsharing_user_ids"] == "[]", params
-            else:
-                assert "xsharing_user_ids" not in params, params
+            assert params["xsharing_user_ids"] == "[]", params
             headers = call["kwargs"].get("headers", {})
             expected_bytes = (b"video-bytes" if label == "video"
                               else b"jpeg-bytes")
@@ -934,13 +959,16 @@ def _check_rupload_headers(account: dict) -> None:
             assert _header(headers, "X-IG-App-Locale") == "en_US", headers
             assert _header(headers, "X-IG-Timezone-Offset") == "3600", headers
             assert _header(headers, "X-Bloks-Version-Id") == "BLOKS-SMOKE-1", headers
-            for name, value in (
-                    ("ig-u-ds-user-id", "5522113344"),
-                    ("ig-u-rur", "RVA,1"),
-                    ("ig-u-shbid", "123456789"),
-                    ("ig-u-shbts", "1700000000"),
-                    ("X-IG-WWW-Claim", "hmac.SMOKE-CLAIM")):
-                assert _header(headers, name) == value, (name, headers)
+            cookie_header = _header(headers, "Cookie")
+            assert "sessionid=5522113344%3Asmoke-session" in cookie_header, headers
+            assert "ds_user_id=5522113344" in cookie_header, headers
+            assert "WEB-SESSION-MUST-NOT-SEND" not in cookie_header, headers
+            assert "IGDID-SMOKE" not in cookie_header, headers
+            assert not _header(headers, "Authorization"), headers
+            for name in ("ig-u-ds-user-id", "ig-u-rur", "ig-u-shbid",
+                         "ig-u-shbts"):
+                assert not _header(headers, name), (name, headers)
+            assert _header(headers, "X-IG-WWW-Claim") == "hmac.SMOKE-CLAIM", headers
             if label == "video":
                 assert params.get("upload_media_duration_ms") == "8250", params
                 assert params.get("is_clips_video") == "1", params
@@ -1035,6 +1063,7 @@ def _check_reels_cover_and_202_retry(account: dict) -> None:
     client = tls.NativeIosClient(
         session_file, account=account,
         proxy="socks5://user:pass@127.0.0.1:1080")
+    client._kraken_current_user_live = True
     uid = "UPLOAD-ID-SAME-1"
     uploads: list[tuple] = []
     configure_ids: list[str] = []
@@ -1057,7 +1086,7 @@ def _check_reels_cover_and_202_retry(account: dict) -> None:
     client.configure_clips = track_configure
     responses = ResponseSequence([
         UploadResponse(202, {"message": "Transcode not finished"}),
-        UploadResponse(400, {"message": "Transcode not finished"}),
+        UploadResponse(202, {"message": "Transcode not finished"}),
         UploadResponse(200, {"status": "ok", "media": {"pk": "MEDIA-1"}}),
     ])
     client.private._session.request = responses

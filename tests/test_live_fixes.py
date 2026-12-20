@@ -276,9 +276,11 @@ chk("чекпоинт → CHALLENGE", cp.kind == ErrorKind.CHALLENGE,
     f"kind={cp.kind.value}")
 
 chk("цикл прерывается по AUTH/BANNED/CHALLENGE/SESSION",
-    "if classified.kind in (ErrorKind.AUTH, ErrorKind.BANNED," in w
-    and "ErrorKind.CHALLENGE, ErrorKind.SESSION):" in w
-    and "stopped = classified.kind.value" in w)
+    bool(re.search(
+        r"if\s+classified\.kind\s+in\s*\(\s*ErrorKind\.AUTH\s*,\s*"
+        r"ErrorKind\.BANNED\s*,\s*ErrorKind\.CHALLENGE\s*,\s*"
+        r"ErrorKind\.SESSION\s*\)\s*:", w))
+    and bool(re.search(r"stopped\s*=\s*classified\.kind\.value", w)))
 run_session_source = w.split("def _run_session(", 1)[1].split(
     "def _run_single(", 1)[0]
 stopped_branch, success_branch = run_session_source.split(
@@ -303,10 +305,14 @@ chk("бейдж «Отработан» снимается при бане",
     'self.store.mark_exhausted(acc["id"], False)' in w)
 
 idx_html = src("web/index.html")
+readiness_src = src("kraken/account_readiness.py")
 chk("UI знает статус «Бан»", "ban:'Бан'" in idx_html)
 chk("UI относит terminal ban-статусы к проблемным",
-    "['error','challenge','checkpoint','ban','banned','suspended'].includes(a.status)"
-    in idx_html)
+    "banned:'Забанен', suspended:'Забанен'," in idx_html
+    and "banned:'b-err', suspended:'b-err'," in idx_html
+    and "else if (ACC_FILTER === 'bad') view = rows.filter(a => !accountLaunchReady(a));"
+    in idx_html
+    and 'if status in ("ban", "banned", "suspended"):' in readiness_src)
 
 # ═══════════════════════════════════════════════════════════════
 print()

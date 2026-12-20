@@ -13,8 +13,10 @@ import json
 import sys
 import threading
 import time
+from pathlib import Path
 
-sys.path.insert(0, "/home/user/kraken")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 import logging
 logging.basicConfig(level=logging.CRITICAL)
@@ -169,20 +171,27 @@ def t_uuids_partial_preserved():
     return "старые ключи сохранены, недостающие добавлены"
 
 
-print("=" * 70)
-print("ТЕСТ: изоляция прокси (3 потока) + стабильные uuids")
-print("=" * 70)
-check("3 потока × 3 прокси — без пересечений", t_three_threads_unique)
-check("занятый прокси не выдаётся второму", t_no_shared_proxy)
-check("прокси меньше потоков — предупреждение", t_fewer_proxies_warns)
-check("uuids стабильны в БД", t_uuids_stable)
-check("старые uuids не перезаписываются", t_uuids_partial_preserved)
 
-ok = 0
-for name, passed, detail in results:
-    print(f"[{'OK  ' if passed else 'ПРОВАЛ'}] {name}")
-    print(f"        {detail}")
-    ok += passed
-print()
-print(f"ИТОГ: {ok}/{len(results)} проверок пройдено")
-sys.exit(0 if ok == len(results) else 1)
+# Keep the standalone threading audit inert during pytest collection.
+def main():
+    print("=" * 70)
+    print("ТЕСТ: изоляция прокси (3 потока) + стабильные uuids")
+    print("=" * 70)
+    check("3 потока × 3 прокси — без пересечений", t_three_threads_unique)
+    check("занятый прокси не выдаётся второму", t_no_shared_proxy)
+    check("прокси меньше потоков — предупреждение", t_fewer_proxies_warns)
+    check("uuids стабильны в БД", t_uuids_stable)
+    check("старые uuids не перезаписываются", t_uuids_partial_preserved)
+
+    ok = 0
+    for name, passed, detail in results:
+        print(f"[{'OK  ' if passed else 'ПРОВАЛ'}] {name}")
+        print(f"        {detail}")
+        ok += passed
+    print()
+    print(f"ИТОГ: {ok}/{len(results)} проверок пройдено")
+    sys.exit(0 if ok == len(results) else 1)
+
+
+if __name__ == "__main__":
+    main()

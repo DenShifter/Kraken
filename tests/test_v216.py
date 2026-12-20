@@ -51,8 +51,10 @@ def head(title):
     print("=" * 70)
 
 
+# These v2.1.6 wire-shape checks exercise the IGT:2-only route; routed Cookie
+# auth and same-account identity validation have dedicated Step 8 regressions.
 TOKEN = ("Bearer IGT:2:" + base64.b64encode(json.dumps(
-    {"ds_user_id": "5522113344", "sessionid": "5522113344%3Asess%3A1",
+    {"ds_user_id": "5522113344",
      "uuid": "UUID-1", "device_id": "DEV-1", "phone_id": "PH-1",
      "mid": "MID-DUMP", "www_claim": ""}).encode()).decode())
 
@@ -104,7 +106,11 @@ def make_client(tmp, account_extra=None, state=None):
     sf = tmp / f"s{len(list(tmp.glob('s*.json')))}.json"
     if state:
         sf.write_text(json.dumps(state), encoding="utf-8")
-    return tls.NativeIosClient(sf, acc, proxy="http://127.0.0.1:8000")
+    client = tls.NativeIosClient(sf, acc, proxy="http://127.0.0.1:8000")
+    # Wire-shape checks begin after the login/current_user preflight. The
+    # separate Step 8 regression test exercises the required first-POST GET.
+    client._kraken_current_user_live = True
+    return client
 
 
 def hdr(call, name):
@@ -360,8 +366,11 @@ cl2.headers["X-Bloks-Version-Id"] = "BLOKS-1"
 def profile_response(method, url, **kwargs):
     if "current_user" in url:
         return FakeResp(200, {"status": "ok", "user": {
-            "pk": 5522113344, "first_name": "Live Name", "username": "t",
+            "pk": 5522113344, "username": "t", "first_name": "Live Name",
+            "biography": "Live biography",
+            "external_url": "https://example.test/profile",
             "email": "t@example.test", "phone_number": "+38160000000",
+            "gender": "2",
         }})
     return FakeResp(200, {"status": "ok"})
 
@@ -557,176 +566,183 @@ wc = WarmClient(FEED)
 eng = IosWarmupEngine(wc, warm_cfg(), on_step=lambda m, s, l: steps.append(
     (s, l, m)))
 res = eng.run("startup")
-chk("прогрев: результат ok", bool(res.get("ok")), str(res))
-chk("прогрев: просмотрено 2 рилса", res.get("reels") == 2, str(res.get("reels")))
-chk("прогрев: discovery и write_seen_state через нативный _form",
-    len(wc.calls) == 3 and all(call[0] == "form" for call in wc.calls)
-    and [call[1] for call in wc.calls] == [
-        "clips/discover/", "clips/write_seen_state/",
-        "clips/write_seen_state/"],
-    str([c[1] for c in wc.calls]))
-chk("прогрев: POST clips/discover имеет точные iOS-поля",
-    wc.calls and wc.calls[0][2].get("container_module")
-    == "clips_viewer_clips_tab"
-    and wc.calls[0][2].get("seen_reels") == "[]",
-    str(wc.calls[0][2]) if wc.calls else "нет")
-chk("прогрев: write_seen_state отмечает оба просмотра",
-    res.get("seen") == 2 and all(
-        call[2].get("impressions") in ('["9001"]', '["9002"]')
-        for call in wc.calls[1:]), str(res.get("seen")))
-chk("прогрев: в логе есть старт",
-    any("старт" in m for _, _, m in steps),
-    next((m for _, _, m in steps if "старт" in m), "нет"))
-chk("прогрев: в логе есть число полученных рилсов",
-    any("получено Reels 2" in m for _, _, m in steps),
-    next((m for _, _, m in steps if "получено Reels" in m), "нет"))
-chk("прогрев: в логе есть число просмотренных",
-    any("просмотрено 2" in m for _, _, m in steps),
-    next((m for _, _, m in steps if "просмотрено" in m), "нет"))
 
-# ошибка сети на _form — причина в логе, а не молчание
-steps2 = []
-wc2 = WarmClient(exc=RuntimeError("curl: (28) timeout"))
-eng2 = IosWarmupEngine(wc2, warm_cfg(), on_step=lambda m, s, l: steps2.append(
-    (s, l, m)))
-try:
-    eng2.run("startup")
-    chk("прогрев: сбой сети проброшен", False, "исключения не было")
-except Exception:  # noqa: BLE001
-    chk("прогрев: сбой сети проброшен", True)
-chk("сетевой сбой: старт записан ДО ошибки",
-    any("старт" in m for _, _, m in steps2),
-    next((m for _, _, m in steps2 if "старт" in m), "нет"))
+# Keep this standalone version audit import-safe for pytest.
+def main():
+    chk("прогрев: результат ok", bool(res.get("ok")), str(res))
+    chk("прогрев: просмотрено 2 рилса", res.get("reels") == 2, str(res.get("reels")))
+    chk("прогрев: discovery и write_seen_state через нативный _form",
+        len(wc.calls) == 3 and all(call[0] == "form" for call in wc.calls)
+        and [call[1] for call in wc.calls] == [
+            "clips/discover/", "clips/write_seen_state/",
+            "clips/write_seen_state/"],
+        str([c[1] for c in wc.calls]))
+    chk("прогрев: POST clips/discover имеет точные iOS-поля",
+        wc.calls and wc.calls[0][2].get("container_module")
+        == "clips_viewer_clips_tab"
+        and wc.calls[0][2].get("seen_reels") == "[]",
+        str(wc.calls[0][2]) if wc.calls else "нет")
+    chk("прогрев: write_seen_state отмечает оба просмотра",
+        res.get("seen") == 2 and all(
+            call[2].get("impressions") in ('["9001"]', '["9002"]')
+            for call in wc.calls[1:]), str(res.get("seen")))
+    chk("прогрев: в логе есть старт",
+        any("старт" in m for _, _, m in steps),
+        next((m for _, _, m in steps if "старт" in m), "нет"))
+    chk("прогрев: в логе есть число полученных рилсов",
+        any("получено Reels 2" in m for _, _, m in steps),
+        next((m for _, _, m in steps if "получено Reels" in m), "нет"))
+    chk("прогрев: в логе есть число просмотренных",
+        any("просмотрено 2" in m for _, _, m in steps),
+        next((m for _, _, m in steps if "просмотрено" in m), "нет"))
 
-# HTTP 403 от обычного POST — конкретный код в логе
-steps3 = []
-rc = RawClient(403, {"message": "login_required", "status": "fail"})
-eng3 = IosWarmupEngine(rc, warm_cfg(), on_step=lambda m, s, l: steps3.append(
-    (s, l, m)))
-try:
-    eng3.run("startup")
-    chk("прогрев: HTTP 403 проброшен", False, "исключения не было")
-except Exception:  # noqa: BLE001
-    chk("прогрев: HTTP 403 проброшен", True)
-chk("HTTP 403: в логе есть старт",
-    any("старт" in m for _, _, m in steps3),
-    next((m for _, _, m in steps3 if "старт" in m), "нет"))
-chk("HTTP 403: в логе есть конкретный код причины",
-    any("403" in m for _, _, m in steps3),
-    next((m for _, _, m in steps3 if "403" in m), "нет"))
+    # ошибка сети на _form — причина в логе, а не молчание
+    steps2 = []
+    wc2 = WarmClient(exc=RuntimeError("curl: (28) timeout"))
+    eng2 = IosWarmupEngine(wc2, warm_cfg(), on_step=lambda m, s, l: steps2.append(
+        (s, l, m)))
+    try:
+        eng2.run("startup")
+        chk("прогрев: сбой сети проброшен", False, "исключения не было")
+    except Exception:  # noqa: BLE001
+        chk("прогрев: сбой сети проброшен", True)
+    chk("сетевой сбой: старт записан ДО ошибки",
+        any("старт" in m for _, _, m in steps2),
+        next((m for _, _, m in steps2 if "старт" in m), "нет"))
 
-# ═══════════════════════════════════════════════════════════════
-head("6. ОЧЕРЕДЬ: ОТМЕНА ПАЧКИ ДО ТАЙМЕРА ЗАДЕРЖКИ")
-# ═══════════════════════════════════════════════════════════════
+    # HTTP 403 от обычного POST — конкретный код в логе
+    steps3 = []
+    rc = RawClient(403, {"message": "login_required", "status": "fail"})
+    eng3 = IosWarmupEngine(rc, warm_cfg(), on_step=lambda m, s, l: steps3.append(
+        (s, l, m)))
+    try:
+        eng3.run("startup")
+        chk("прогрев: HTTP 403 проброшен", False, "исключения не было")
+    except Exception:  # noqa: BLE001
+        chk("прогрев: HTTP 403 проброшен", True)
+    chk("HTTP 403: в логе есть старт",
+        any("старт" in m for _, _, m in steps3),
+        next((m for _, _, m in steps3 if "старт" in m), "нет"))
+    chk("HTTP 403: в логе есть конкретный код причины",
+        any("403" in m for _, _, m in steps3),
+        next((m for _, _, m in steps3 if "403" in m), "нет"))
 
-from kraken.worker import Runner  # noqa: E402
+    # ═══════════════════════════════════════════════════════════════
+    head("6. ОЧЕРЕДЬ: ОТМЕНА ПАЧКИ ДО ТАЙМЕРА ЗАДЕРЖКИ")
+    # ═══════════════════════════════════════════════════════════════
 
-wtmp = Path(tempfile.mkdtemp(prefix="kr_v216w_"))
-store = Store(wtmp / "state.db")
-runner = Runner(store, wtmp)
-aid = store.add_account(name="batch", username="batch", password="",
-                        engine="api", platform="ios", ios_token=TOKEN,
-                        proxy_id=None)
-cids = [store.add_creative(filename=f"v{i}.mp4",
-                           path=str(wtmp / f"v{i}.mp4"),
-                           file_hash=f"h{i}", duration=10)
-        for i in range(3)]
-tid = store.create_task(0, "t", "now", 0, 3)
-jid = store.add_job(aid, cids[0], scheduled_at=time.time(), preset_id=0,
-                    task_id=tid, force_now=True,
-                    creative_ids=cids, total_count=len(cids))
-job = store.job(jid)
-acc = store.account(aid)
-chk("3 публикации хранятся в одной account-level job",
-    len(store.job_creative_ids(job)) == 3 and job["total_count"] == 3,
-    str(store.job_creative_ids(job)))
-duplicate = store.add_job(aid, cids[0], scheduled_at=time.time(),
-                          task_id=tid, creative_ids=cids, total_count=3)
-chk("дубликат job аккаунта в том же запуске отклонён", duplicate is None)
+    from kraken.worker import Runner  # noqa: E402
 
-runner._batch_jobs = [job]
-runner._batch_aborted = False
-runner._handle_error(
-    job, acc,
-    EngineError("Сессия истекла (login_required)",
-                ErrorKind.SESSION, False, short="login_required"), "api")
+    wtmp = Path(tempfile.mkdtemp(prefix="kr_v216w_"))
+    store = Store(wtmp / "state.db")
+    runner = Runner(store, wtmp)
+    aid = store.add_account(name="batch", username="batch", password="",
+                            engine="api", platform="ios", ios_token=TOKEN,
+                            proxy_id=None)
+    cids = [store.add_creative(filename=f"v{i}.mp4",
+                               path=str(wtmp / f"v{i}.mp4"),
+                               file_hash=f"h{i}", duration=10)
+            for i in range(3)]
+    tid = store.create_task(0, "t", "now", 0, 3)
+    jid = store.add_job(aid, cids[0], scheduled_at=time.time(), preset_id=0,
+                        task_id=tid, force_now=True,
+                        creative_ids=cids, total_count=len(cids))
+    job = store.job(jid)
+    acc = store.account(aid)
+    chk("3 публикации хранятся в одной account-level job",
+        len(store.job_creative_ids(job)) == 3 and job["total_count"] == 3,
+        str(store.job_creative_ids(job)))
+    duplicate = store.add_job(aid, cids[0], scheduled_at=time.time(),
+                              task_id=tid, creative_ids=cids, total_count=3)
+    chk("дубликат job аккаунта в том же запуске отклонён", duplicate is None)
 
-after = store.job(jid)
-chk("account-level job после критической ошибки закрыт failed",
-    after["status"] == "failed", after["status"])
-chk("план из N публикаций сохранён при остановке",
-    store.job_creative_ids(after) == cids and after["completed_count"] == 0,
-    str(store.job_creative_ids(after)))
-chk("признак отмены пачки выставлен", runner._batch_aborted is True)
-fresh = store.account(aid)
-chk("критическая ошибка ставит cooldown_until",
-    float(fresh.get("cooldown_until") or 0) > time.time(),
-    str(fresh.get("cooldown_until")))
-chk("аккаунт выключен после login_required (enabled=0)",
-    int(fresh.get("enabled") or 0) == 0, str(fresh.get("enabled")))
+    runner._batch_jobs = [job]
+    runner._batch_aborted = False
+    runner._handle_error(
+        job, acc,
+        EngineError("Сессия истекла (login_required)",
+                    ErrorKind.SESSION, False, short="login_required"), "api")
 
-# тот же сценарий для чекпоинта
-store2 = Store(wtmp / "state2.db")
-runner2 = Runner(store2, wtmp / "w2")
-aid2 = store2.add_account(name="batch2", username="batch2", password="",
-                          engine="api", platform="ios", ios_token=TOKEN)
-cids2 = [store2.add_creative(filename=f"v{i}.mp4",
-                            path=str(wtmp / f"v{i}.mp4"),
-                            file_hash=f"h2-{i}", duration=10)
-         for i in range(2)]
-tid2 = store2.create_task(0, "t", "now", 0, 2)
-jid2 = store2.add_job(aid2, cids2[0], scheduled_at=time.time(),
-                      preset_id=0, task_id=tid2, force_now=True,
-                      creative_ids=cids2, total_count=2)
-job2 = store2.job(jid2)
-runner2._batch_jobs = [job2]
-runner2._batch_aborted = False
-runner2._handle_error(
-    job2, store2.account(aid2),
-    EngineError("checkpoint_required", ErrorKind.CHALLENGE, False,
-                short="checkpoint_required"), "api")
-after2 = store2.job(jid2)
-chk("чекпоинт: account-level batch закрыт",
-    after2["status"] == "failed"
-    and store2.job_creative_ids(after2) == cids2,
-    str(after2))
-chk("чекпоинт: аккаунт на cooldown_until",
-    float(store2.account(aid2).get("cooldown_until") or 0) > time.time(),
-    str(store2.account(aid2).get("cooldown_until")))
+    after = store.job(jid)
+    chk("account-level job после критической ошибки закрыт failed",
+        after["status"] == "failed", after["status"])
+    chk("план из N публикаций сохранён при остановке",
+        store.job_creative_ids(after) == cids and after["completed_count"] == 0,
+        str(store.job_creative_ids(after)))
+    chk("признак отмены пачки выставлен", runner._batch_aborted is True)
+    fresh = store.account(aid)
+    chk("критическая ошибка ставит cooldown_until",
+        float(fresh.get("cooldown_until") or 0) > time.time(),
+        str(fresh.get("cooldown_until")))
+    chk("аккаунт выключен после login_required (enabled=0)",
+        int(fresh.get("enabled") or 0) == 0, str(fresh.get("enabled")))
 
-# Ошибка после первого успешного поста сохраняет completed_count внутри
-# той же account-level job — повтор не должен публиковать уже готовый креатив.
-store3 = Store(wtmp / "state3.db")
-runner3 = Runner(store3, wtmp / "w3")
-aid3 = store3.add_account(name="batch3", username="batch3", password="",
-                          engine="api", platform="ios", ios_token=TOKEN)
-cids3 = [store3.add_creative(filename=f"v{i}.mp4",
-                             path=str(wtmp / f"v{i}.mp4"),
-                             file_hash=f"h3-{i}", duration=10)
-         for i in range(3)]
-tid3 = store3.create_task(0, "t", "now", 0, 3)
-jid3 = store3.add_job(aid3, cids3[0], scheduled_at=time.time(),
-                      preset_id=0, task_id=tid3, force_now=True,
-                      creative_ids=cids3, total_count=3)
-job3 = store3.job(jid3)
-store3.claim_job(jid3)
-store3.record_job_post(jid3, media_pk="PK", media_code="C")
-runner3._batch_jobs = [job3]
-runner3._handle_error(
-    job3, store3.account(aid3),
-    EngineError("login_required", ErrorKind.SESSION, False), "api")
-mid = store3.job(jid3)
-chk("успешный пост остаётся учтённым после фатальной ошибки",
-    mid["status"] == "failed" and mid["completed_count"] == 1
-    and store3.job_creative_ids(mid) == cids3,
-    str(mid))
+    # тот же сценарий для чекпоинта
+    store2 = Store(wtmp / "state2.db")
+    runner2 = Runner(store2, wtmp / "w2")
+    aid2 = store2.add_account(name="batch2", username="batch2", password="",
+                              engine="api", platform="ios", ios_token=TOKEN)
+    cids2 = [store2.add_creative(filename=f"v{i}.mp4",
+                                path=str(wtmp / f"v{i}.mp4"),
+                                file_hash=f"h2-{i}", duration=10)
+             for i in range(2)]
+    tid2 = store2.create_task(0, "t", "now", 0, 2)
+    jid2 = store2.add_job(aid2, cids2[0], scheduled_at=time.time(),
+                          preset_id=0, task_id=tid2, force_now=True,
+                          creative_ids=cids2, total_count=2)
+    job2 = store2.job(jid2)
+    runner2._batch_jobs = [job2]
+    runner2._batch_aborted = False
+    runner2._handle_error(
+        job2, store2.account(aid2),
+        EngineError("checkpoint_required", ErrorKind.CHALLENGE, False,
+                    short="checkpoint_required"), "api")
+    after2 = store2.job(jid2)
+    chk("чекпоинт: account-level batch закрыт",
+        after2["status"] == "failed"
+        and store2.job_creative_ids(after2) == cids2,
+        str(after2))
+    chk("чекпоинт: аккаунт на cooldown_until",
+        float(store2.account(aid2).get("cooldown_until") or 0) > time.time(),
+        str(store2.account(aid2).get("cooldown_until")))
 
-# ═══════════════════════════════════════════════════════════════
-print()
-print("-" * 70)
-print(f"ИТОГ: {len(OK)}/{len(OK) + len(FAIL)} проверок пройдено")
-if FAIL:
-    print("ПРОВАЛЫ:")
-    for f in FAIL:
-        print("  -", f)
-sys.exit(0 if not FAIL else 1)
+    # Ошибка после первого успешного поста сохраняет completed_count внутри
+    # той же account-level job — повтор не должен публиковать уже готовый креатив.
+    store3 = Store(wtmp / "state3.db")
+    runner3 = Runner(store3, wtmp / "w3")
+    aid3 = store3.add_account(name="batch3", username="batch3", password="",
+                              engine="api", platform="ios", ios_token=TOKEN)
+    cids3 = [store3.add_creative(filename=f"v{i}.mp4",
+                                 path=str(wtmp / f"v{i}.mp4"),
+                                 file_hash=f"h3-{i}", duration=10)
+             for i in range(3)]
+    tid3 = store3.create_task(0, "t", "now", 0, 3)
+    jid3 = store3.add_job(aid3, cids3[0], scheduled_at=time.time(),
+                          preset_id=0, task_id=tid3, force_now=True,
+                          creative_ids=cids3, total_count=3)
+    job3 = store3.job(jid3)
+    store3.claim_job(jid3)
+    store3.record_job_post(jid3, media_pk="PK", media_code="C")
+    runner3._batch_jobs = [job3]
+    runner3._handle_error(
+        job3, store3.account(aid3),
+        EngineError("login_required", ErrorKind.SESSION, False), "api")
+    mid = store3.job(jid3)
+    chk("успешный пост остаётся учтённым после фатальной ошибки",
+        mid["status"] == "failed" and mid["completed_count"] == 1
+        and store3.job_creative_ids(mid) == cids3,
+        str(mid))
+
+    # ═══════════════════════════════════════════════════════════════
+    print()
+    print("-" * 70)
+    print(f"ИТОГ: {len(OK)}/{len(OK) + len(FAIL)} проверок пройдено")
+    if FAIL:
+        print("ПРОВАЛЫ:")
+        for f in FAIL:
+            print("  -", f)
+    sys.exit(0 if not FAIL else 1)
+
+
+if __name__ == "__main__":
+    main()

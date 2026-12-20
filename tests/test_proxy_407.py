@@ -174,10 +174,14 @@ chk("api: отдельная ветка PROXY",
 chk("api: cookies_valid не меняется",
     ap.split("if kind == ErrorKind.PROXY:")[1][:600].find(
         '"cookies_valid": None') > 0)
-chk("api: статус «Сессия истекла» только для SESSION",
-    'status_label": "Сессия истекла"' in ap
-    and ap.index("if kind == ErrorKind.PROXY:") < ap.index(
-        'status_label": "Сессия истекла"'))
+chk("api: статус перевхода только для SESSION",
+    "if kind == ErrorKind.PROXY:" in ap
+    and "if kind == ErrorKind.SESSION:" in ap
+    and ap.index("if kind == ErrorKind.PROXY:")
+        < ap.index("if kind == ErrorKind.SESSION:")
+    and 'status_label": "Требуется перевход"' in ap.split(
+        "if kind == ErrorKind.SESSION:", 1)[1].split(
+        "if kind == ErrorKind.UNKNOWN", 1)[0])
 
 # ═══════════════════════════════════════════════════════════════
 print()

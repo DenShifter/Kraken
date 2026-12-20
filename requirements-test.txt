@@ -1,0 +1,6 @@
+# Dependencies for the offline/regression test suite; not needed by the app.
+-r requirements.txt
+
+pytest>=8.0.0
+scikit-image>=0.22.0
+cryptography>=41.0.0
