@@ -392,7 +392,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
                                    if "/accounts/change_profile_picture/"
                                    in call["url"])
                 profile_edit = next(call for call in calls
-                                    if "/accounts/edit_profile/" in call["url"])
+                                    if "/accounts/set_biography/" in call["url"])
                 for call in (api_read, avatar_upload, avatar_bind, profile_edit):
                     self.assertEqual(header(call, "X-IG-Timezone-Offset"),
                                      expected_offset, call)
@@ -724,6 +724,308 @@ class IosAvatarRegressionTests(unittest.TestCase):
                          ["GET", "POST"])
         self.assertIn("rupload_igphoto", client.private.calls[-1]["url"])
 
+    def test_http200_generic_avatar_failure_uses_one_native_multipart_fallback(self):
+        generic_message = (
+            "We're sorry, but something went wrong. Please try again.")
+        cases = (("igt2", ""), ("cookie", "csrf-native-cookie"))
+        for mode, csrf_token in cases:
+            with self.subTest(auth_mode=mode, csrf=bool(csrf_token)):
+                counts = {"signed_bind": 0, "multipart_bind": 0}
+                captured = {}
+
+                def respond(method, url, kwargs):
+                    if method == "GET" and "current_user" in url:
+                        return FakeResponse({
+                            "status": "ok", "user": {"pk": "123456"}})
+                    if method == "POST" and "/rupload_igphoto/" in url:
+                        return FakeResponse({"status": "ok"})
+                    if method == "POST" and "/change_profile_picture/" in url:
+                        content_type = header(
+                            {"kwargs": kwargs}, "Content-Type").lower()
+                        if content_type.startswith("multipart/form-data;"):
+                            counts["multipart_bind"] += 1
+                            captured["multipart"] = {
+                                "url": url, "kwargs": kwargs,
+                            }
+                            return FakeResponse({"status": "ok"})
+                        counts["signed_bind"] += 1
+                        captured["signed"] = {"url": url, "kwargs": kwargs}
+                        return FakeResponse({
+                            "status": "fail", "message": generic_message})
+                    self.fail(f"unexpected request: {method} {url}")
+
+                client = make_client(respond, locale="en_US", claim="0")
+                if mode == "cookie":
+                    client.private.cookies.set(
+                        "sessionid", "123456:avatar-native-cookie")
+                    client.private.cookies.set("ds_user_id", "123456")
+                    client.private.cookies.set("csrftoken", csrf_token)
+
+                previous_enabled = http_log.is_trace_enabled()
+                previous_sink = http_log._trace_sink
+                records = []
+                http_log.set_trace_sink(
+                    lambda level, line, task_id=None: records.append(line))
+                http_log.set_trace_enabled(True)
+                try:
+                    with patch("kraken.tls.time.sleep", return_value=None), \
+                            patch("kraken.tls.random.uniform", return_value=2.0):
+                        result = client.change_profile_picture(
+                            b"prepared-rgb-jpeg", f"GENERIC-{mode.upper()}",
+                            auth_mode=mode)
+                finally:
+                    http_log.set_trace_enabled(previous_enabled)
+                    http_log.set_trace_sink(previous_sink)
+
+                self.assertEqual(result, {"status": "ok"})
+                self.assertEqual(counts, {"signed_bind": 1,
+                                          "multipart_bind": 1})
+                self.assertEqual(client._kraken_last_avatar_bind_auth_metadata[
+                    "bind_auth_mode"], mode)
+                self.assertTrue(client._kraken_last_avatar_bind_auth_metadata[
+                    "auth_mode_matched"])
+                signed = captured["signed"]
+                multipart = captured["multipart"]
+                self.assertEqual(signed["url"], multipart["url"])
+                self.assertNotIn("/api/v1/web/", multipart["url"])
+                signed_payload = signed_body({"kwargs": signed["kwargs"]})
+                self.assertIs(signed_payload["use_fbuploader"], True)
+
+                self.assertEqual(header({"kwargs": signed["kwargs"]},
+                                        "Authorization"),
+                                 header({"kwargs": multipart["kwargs"]},
+                                        "Authorization"))
+                self.assertEqual(header({"kwargs": signed["kwargs"]},
+                                        "Cookie"),
+                                 header({"kwargs": multipart["kwargs"]},
+                                        "Cookie"))
+                self.assertEqual(counts["multipart_bind"], 1)
+                content_type = header({"kwargs": multipart["kwargs"]},
+                                      "Content-Type")
+                self.assertTrue(content_type.startswith("multipart/form-data; "))
+                boundary = content_type.split("boundary=", 1)[1]
+                body = multipart["kwargs"]["data"]
+                self.assertIsInstance(body, bytes)
+                self.assertIn(b"--" + boundary.encode("ascii") + b"\r\n", body)
+                self.assertIn(
+                    b'Content-Disposition: form-data; name="_uid"\r\n\r\n'
+                    b"123456\r\n", body)
+                self.assertIn(
+                    b'Content-Disposition: form-data; name="_uuid"\r\n\r\n'
+                    b"DEVICE-1\r\n", body)
+                self.assertIn(
+                    b'Content-Disposition: form-data; name="device_id"\r\n\r\n'
+                    b"PHONE-1\r\n", body)
+                self.assertIn(
+                    b'Content-Disposition: form-data; name="profile_pic"; '
+                    b'filename="profile_pic.jpg"\r\n'
+                    b"Content-Type: image/jpeg\r\n\r\n"
+                    b"prepared-rgb-jpeg\r\n", body)
+                if csrf_token:
+                    self.assertIn(
+                        b'Content-Disposition: form-data; name="_csrftoken"'
+                        b"\r\n\r\n" + csrf_token.encode() + b"\r\n", body)
+                else:
+                    self.assertNotIn(b'name="_csrftoken"', body)
+
+                fallback_events = [json.loads(line) for line in records
+                                   if json.loads(line).get("event")
+                                   == "avatar_bind_fallback"]
+                self.assertEqual(len(fallback_events), 1)
+                self.assertEqual(fallback_events[0]["strategy"],
+                                 "native_multipart")
+                self.assertEqual(fallback_events[0]["http_status"], 200)
+                self.assertEqual(fallback_events[0]["ig_status"], "ok")
+                self.assertEqual(fallback_events[0]["trigger_http_status"], 200)
+                self.assertEqual(fallback_events[0]["trigger_ig_status"], "fail")
+                trace_text = "\n".join(records)
+                self.assertNotIn("prepared-rgb-jpeg", trace_text)
+                self.assertNotIn("csrf-native-cookie", trace_text)
+                self.assertNotIn("avatar-native-cookie", trace_text)
+
+    def test_ios_avatar_result_preserves_fallback_ig_status(self):
+        generic_message = (
+            "We're sorry, but something went wrong. Please try again.")
+
+        def respond(method, url, kwargs):
+            if method == "GET" and "current_user" in url:
+                return FakeResponse({
+                    "status": "ok", "user": {"pk": "123456"}})
+            if method == "POST" and "/rupload_igphoto/" in url:
+                params = json.loads(header(
+                    {"kwargs": kwargs}, "X-Instagram-Rupload-Params"))
+                return FakeResponse({
+                    "status": "ok", "upload_id": params["upload_id"]})
+            if method == "POST" and "/change_profile_picture/" in url:
+                content_type = header({"kwargs": kwargs}, "Content-Type").lower()
+                if content_type.startswith("multipart/form-data;"):
+                    return FakeResponse({"status": "ok"})
+                return FakeResponse({"status": "fail",
+                                     "message": generic_message})
+            self.fail(f"unexpected request: {method} {url}")
+
+        with tempfile.TemporaryDirectory(prefix="kraken-avatar-status-") as td:
+            source = Path(td) / "avatar.png"
+            source.write_bytes(b"image placeholder")
+            client = make_client(respond, locale="en_US", claim="0")
+            with patch("kraken.ios_avatar._image_bytes",
+                       return_value=(b"prepared-rgb-jpeg", "image/jpeg")), \
+                    patch("kraken.tls.time.sleep", return_value=None), \
+                    patch("kraken.tls.random.uniform", return_value=2.0):
+                result = ios_avatar.set_profile_picture(
+                    client, source, dump=False)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["avatar_update_status"], "succeeded")
+        self.assertEqual(result["ig_status"], "ok")
+        self.assertEqual(client._kraken_avatar_ig_status, "ok")
+
+    def test_native_multipart_avatar_fallback_http400_is_terminal(self):
+        generic_message = (
+            "We're sorry, but something went wrong. Please try again.")
+        counts = {"signed_bind": 0, "multipart_bind": 0}
+
+        def respond(method, url, kwargs):
+            if method == "GET" and "current_user" in url:
+                return FakeResponse({"status": "ok",
+                                     "user": {"pk": "123456"}})
+            if method == "POST" and "/rupload_igphoto/" in url:
+                return FakeResponse({"status": "ok"})
+            if method == "POST" and "/change_profile_picture/" in url:
+                content_type = header({"kwargs": kwargs}, "Content-Type").lower()
+                if content_type.startswith("multipart/form-data;"):
+                    counts["multipart_bind"] += 1
+                    return FakeResponse(
+                        {"status": "fail", "message": "invalid avatar"},
+                        status=400)
+                counts["signed_bind"] += 1
+                return FakeResponse({"status": "fail",
+                                     "message": generic_message})
+            self.fail(f"unexpected request: {method} {url}")
+
+        client = make_client(respond, locale="en_US", claim="0")
+        previous_enabled = http_log.is_trace_enabled()
+        previous_sink = http_log._trace_sink
+        records = []
+        http_log.set_trace_sink(
+            lambda level, line, task_id=None: records.append(line))
+        http_log.set_trace_enabled(True)
+        try:
+            with patch("kraken.tls.time.sleep", return_value=None), \
+                    patch("kraken.tls.random.uniform", return_value=2.0), \
+                    self.assertRaises(tls.NativeHttpError) as raised:
+                client.change_profile_picture(
+                    b"prepared-rgb-jpeg", "FALLBACK-400", auth_mode="igt2")
+        finally:
+            http_log.set_trace_enabled(previous_enabled)
+            http_log.set_trace_sink(previous_sink)
+
+        self.assertEqual(raised.exception.response.status_code, 400)
+        self.assertEqual(raised.exception.avatar_ig_status, "fail")
+        self.assertEqual(client._kraken_avatar_ig_status, "fail")
+        self.assertEqual(counts, {"signed_bind": 1, "multipart_bind": 1})
+        self.assertEqual(len([call for call in client.private.calls
+                              if "/accounts/change_profile_picture/"
+                              in call["url"]]), 2)
+        fallback_event = next(json.loads(line) for line in records
+                              if json.loads(line).get("event")
+                              == "avatar_bind_fallback")
+        self.assertEqual(fallback_event["http_status"], 400)
+        self.assertEqual(fallback_event["ig_status"], "fail")
+        result_events = [json.loads(line) for line in records
+                         if json.loads(line).get("event") == "avatar.update_result"]
+        self.assertEqual(len(result_events), 1)
+        self.assertEqual(result_events[0]["http_status"], 400)
+        self.assertEqual(result_events[0]["avatar_update_status"], "failed")
+        self.assertEqual(result_events[0]["ig_status"], "fail")
+
+    def test_avatar_blocking_responses_do_not_retry_multipart_or_auth(self):
+        cases = (("challenge_required", 200),
+                 ("checkpoint_required", 200),
+                 ("feedback_required", 200),
+                 ("login_required", 200),
+                 ("login_required", 403))
+        for marker, http_status in cases:
+            with self.subTest(marker=marker, http_status=http_status):
+                def respond(method, url, _kwargs):
+                    if method == "GET" and "current_user" in url:
+                        return FakeResponse({
+                            "status": "ok", "user": {"pk": "123456"}})
+                    if method == "POST" and "/rupload_igphoto/" in url:
+                        return FakeResponse({"status": "ok"})
+                    if method == "POST" and "/change_profile_picture/" in url:
+                        return FakeResponse(
+                            {"status": "fail", "message": marker},
+                            status=http_status)
+                    self.fail(f"unexpected request: {method} {url}")
+
+                client = make_client(respond, locale="en_US", claim="0")
+                client.private.cookies.set(
+                    "sessionid", "123456:verified-native-cookie")
+                client.private.cookies.set("ds_user_id", "123456")
+                with patch("kraken.tls.time.sleep", return_value=None), \
+                        patch("kraken.tls.random.uniform", return_value=2.0), \
+                        self.assertRaises((RuntimeError, tls.NativeHttpError)):
+                    client.change_profile_picture(
+                        b"prepared-rgb-jpeg", f"NO-RETRY-{marker}-{http_status}",
+                        auth_mode="igt2")
+
+                bind_calls = [call for call in client.private.calls
+                              if "/accounts/change_profile_picture/"
+                              in call["url"]]
+                self.assertEqual(len(bind_calls), 1)
+                self.assertFalse(any(
+                    "multipart/form-data" in header(call, "Content-Type").lower()
+                    for call in bind_calls))
+                self.assertFalse(any("/api/v1/web/" in call["url"]
+                                     for call in client.private.calls))
+                self.assertEqual(client._kraken_last_avatar_bind_auth_metadata[
+                    "bind_auth_mode"], "igt2")
+
+    def test_http_200_avatar_bind_rejection_emits_safe_result_event(self):
+        private_email = "avatar-user-private@example.test"
+
+        def respond(method, url, _kwargs):
+            if method == "GET" and "current_user" in url:
+                return FakeResponse(
+                    {"status": "ok", "user": {"pk": "123456"}})
+            if method == "POST" and "/rupload_igphoto/" in url:
+                return FakeResponse({"status": "ok"})
+            if method == "POST" and "/change_profile_picture/" in url:
+                return FakeResponse({
+                    "status": "fail",
+                    "message": f"Rejected for {private_email}",
+                })
+            self.fail(f"unexpected request: {method} {url}")
+
+        client = make_client(respond, locale="en_US", claim="0")
+        previous_enabled = http_log.is_trace_enabled()
+        previous_sink = http_log._trace_sink
+        records = []
+        http_log.set_trace_sink(
+            lambda level, line, task_id=None: records.append(line))
+        http_log.set_trace_enabled(True)
+        try:
+            with patch("kraken.tls.time.sleep", return_value=None), \
+                    patch("kraken.tls.random.uniform", return_value=2.0), \
+                    self.assertRaisesRegex(
+                        RuntimeError, "Instagram rejected avatar change"):
+                client.change_profile_picture(b"binary-jpeg", "APP-FAIL-ID")
+        finally:
+            http_log.set_trace_enabled(previous_enabled)
+            http_log.set_trace_sink(previous_sink)
+
+        event = next(json.loads(line) for line in records
+                     if json.loads(line).get("event") == "avatar.update_result")
+        self.assertEqual(event["http_status"], 200)
+        self.assertEqual(event["avatar_update_status"], "failed")
+        self.assertEqual(event["reason"], "Rejected for [REDACTED]")
+        self.assertEqual([call["method"] for call in client.private.calls],
+                         ["GET", "POST", "POST"])
+        serialized = "\n".join(records)
+        self.assertNotIn(private_email, serialized)
+        self.assertNotIn("APP-FAIL-ID", serialized)
+
     def test_zero_claim_is_logged_when_current_user_issues_no_claim(self):
         client = make_client(
             lambda method, _url, _kwargs: FakeResponse(
@@ -865,6 +1167,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
                             use_fbuploader=use_fbuploader)
                     self.assertTrue(result["ok"], result)
                     self.assertEqual(result["avatar_update_status"], "succeeded")
+                    self.assertEqual(result["ig_status"], "ok")
                     body = signed_body(private.calls[-1])
                     self.assertEqual(body["upload_id"],
                                      f"LEGACY-UPLOAD-{index}")

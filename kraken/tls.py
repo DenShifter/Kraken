@@ -103,8 +103,15 @@ _NATIVE_AUTH_MODE_ROUTING = (
         # while explicitly paired calls pass the successful upload mode.
         # IGT:2 retains only the native cookie allowlist, never a conflicting SID.
         "preserve_native_cookie_jar": True,
-        # Keep the existing narrow profile fallback policy for unpaired direct
-        # calls; HTTP 400 and other errors never switch mode.
+        # Avatar binding is one-shot for every HTTP/auth rejection. The only
+        # compatibility retry is the explicit same-mode multipart fallback
+        # after an HTTP-200 generic application failure in change_profile_picture.
+        "fallback_on": "never",
+    }),
+    ("/api/v1/accounts/set_biography/", {
+        "name": "set_biography",
+        "modes": ("igt2", "cookie"),
+        "preserve_native_cookie_jar": True,
         "fallback_on": "profile_login_required_403",
     }),
     ("/api/v1/accounts/edit_profile/", {
@@ -1614,6 +1621,9 @@ class IosSession:
                 headers, *cookie_sources, url=url)
         except Exception:  # noqa: BLE001
             request_cookie_names = []
+        # Freeze the effective bearer before I/O. Some transports normalize or
+        # mutate their input mapping; the response trace must describe the
+        # Authorization that preceded this exact request.
         authorization = str(headers.get("Authorization") or "").strip()
         authorization_token = authorization
         if authorization.lower().startswith("bearer "):
@@ -1664,8 +1674,8 @@ class IosSession:
                     http_log.trace_http_response(
                         request_id, method, url, status=status,
                         final_url=final_url, headers=response_headers,
-                        authorization_before=http_log._header_value(
-                            headers, "Authorization"),
+                        authorization_before=authorization,
+                        request_upload_id=http_log._request_upload_id(headers),
                         body=body, http_version=version,
                         elapsed_ms=elapsed_ms, error=error)
                 try:
@@ -1680,7 +1690,7 @@ class IosSession:
                     return
                 response_diagnostics = http_log.response_diagnostics_summary(
                     body, url=response_url, http_status=status_code)
-                auth = http_log._header_value(headers, "Authorization")
+                auth = authorization
                 cookie_sources = [cookies]
                 if not cookie_jar_suppressed:
                     cookie_sources.append(self._session.cookies)
@@ -2050,6 +2060,7 @@ class NativeIosClient:
         self._kraken_igt2_refresh_required = False
         self._kraken_profile_changes_stopped = False
         self._kraken_auth_mode_fallback_outcome = ""
+        self._kraken_auth_mode_fallback_auth_succeeded = False
         self._kraken_current_user_live = False
         self._kraken_current_user_id = ""
         self._kraken_current_user_checked_at = 0.0
@@ -3795,12 +3806,25 @@ class NativeIosClient:
             # next call, so updating only `private.headers` would resend the
             # stale X-MID / www-claim / ig-u-rur from this object.
             self.headers[key] = value
-            if key.lower() == "authorization":
+            key_lower = key.lower()
+            if key_lower == "authorization":
                 self.state["authorization"] = value
                 self.account["ios_token"] = value
             else:
-                self.state[key.lower()] = value
-            if key.lower() == "x-ig-www-claim":
+                self.state[key_lower] = value
+                state_alias = {
+                    "ig-u-ds-user-id": "ds_user_id",
+                    "ig-u-rur": "rur",
+                    "ig-u-shbid": "shbid",
+                    "ig-u-shbts": "shbts",
+                    "ig-u-ig-direct-region-hint": "direct_region_hint",
+                }.get(key_lower)
+                if state_alias:
+                    self.state[state_alias] = value
+                if key_lower == "ig-u-ds-user-id":
+                    self.user_id = value
+                    self.uuids["ds_user_id"] = value
+            if key_lower == "x-ig-www-claim":
                 # Keep one canonical saved key and mirror the live request
                 # headers; a wire-only zero never reaches this response path.
                 self.state["www_claim"] = value
@@ -4165,15 +4189,80 @@ class NativeIosClient:
             return status not in {"fail", "error"}
         return True
 
+    @staticmethod
+    def _profile_bio_from_result(result):
+        if not isinstance(result, dict):
+            return False, None
+        user = result.get("user")
+        if isinstance(user, dict) and "biography" in user:
+            return True, user.get("biography")
+        if "biography" in result:
+            return True, result.get("biography")
+        return False, None
+
+    @staticmethod
+    def _profile_fallback_error_class(error, *, status: int = 0) -> str:
+        """Separate auth rejection from an authenticated validation failure."""
+        response = getattr(error, "response", None)
+        payload = error if isinstance(error, dict) else None
+        if payload is None and response is not None:
+            try:
+                payload = response.json()
+            except Exception:  # noqa: BLE001
+                payload = None
+        try:
+            status = int(status or getattr(response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            status = 0
+        body = str(getattr(response, "text", "") or "")
+        try:
+            payload_text = json.dumps(payload, ensure_ascii=False, default=str)
+        except Exception:  # noqa: BLE001
+            payload_text = str(payload or "")
+        text = (body + " " + payload_text).casefold()
+        if status in (401, 403) or any(marker in text for marker in (
+                "login_required", "login required", "user_has_logged_out",
+                "authentication required", "unauthorized")):
+            return "auth_error"
+        if status == 400 or (isinstance(payload, dict)
+                             and str(payload.get("status") or "").lower()
+                             in {"fail", "error"}):
+            return "validation_error"
+        if status >= 500:
+            return "server_error"
+        return "http_error" if status >= 400 else "application_error"
+
+    def _profile_fallback_new_igt2_token(self,
+                                         authorization_snapshot: str) -> bool:
+        """Whether either response issued a different valid IGT:2 token."""
+        current = self._current_igt2_authorization()
+        previous = _normalize_valid_ig_authorization(authorization_snapshot)
+        return bool(current and current != previous)
+
     def _trace_profile_fallback(self, event: str, *, method, route,
                                 status: int, cookies: dict,
-                                reason: str = "") -> None:
-        """Record fallback outcomes using auth/cookie metadata only."""
+                                reason: str = "",
+                                fallback_auth_succeeded=None,
+                                fallback_error_class: str = "") -> None:
+        """Record auth outcome separately from profile-mutation outcome."""
         cookie_values = self._cookie_values_from_source(cookies)
         cookie_names = sorted(cookie_values)
         sessionid_present = bool(cookie_values.get("sessionid"))
         route_name = str((route or {}).get("name") or "profile_edit")
+        if fallback_auth_succeeded is None:
+            fallback_auth_succeeded = (
+                event == "auth_mode_fallback_succeeded")
+        fallback_auth_succeeded = bool(fallback_auth_succeeded)
+        refresh_required = bool(getattr(
+            self, "_kraken_igt2_refresh_required", False))
+        error_class = str(fallback_error_class or "").strip().lower()
+        if error_class not in {"auth_error", "validation_error",
+                               "server_error", "http_error",
+                               "application_error"}:
+            error_class = ""
         self._kraken_auth_mode_fallback_outcome = event
+        self._kraken_auth_mode_fallback_auth_succeeded = (
+            fallback_auth_succeeded)
         try:
             from . import http_log
             http_log.trace_event(
@@ -4185,25 +4274,31 @@ class NativeIosClient:
                 sessionid_cookie_present=sessionid_present,
                 cookie_names=cookie_names,
                 fallback_reason=str(reason or ""),
-                igt2_refresh_required=(
-                    event == "auth_mode_fallback_succeeded"))
+                fallback_auth_succeeded=fallback_auth_succeeded,
+                fallback_error_class=error_class,
+                igt2_refresh_required=refresh_required)
         except Exception:  # noqa: BLE001
             pass
         log.info(
             "%s route=%s primary=igt2 fallback=%s http=%s "
-            "sessionid_cookie_present=%s reason=%s",
+            "sessionid_cookie_present=%s auth_succeeded=%s "
+            "igt2_refresh_required=%s reason=%s",
             event, route_name,
             "cookie" if event != "auth_mode_fallback_skipped_no_sessionid"
             else "none",
-            int(status or 0), sessionid_present, reason or "none")
+            int(status or 0), sessionid_present, fallback_auth_succeeded,
+            refresh_required, reason or "none")
 
     @staticmethod
     def _set_auth_fallback_error_state(exc, state: str, *,
-                                       session_expired: bool = False) -> None:
+                                       session_expired: bool = False,
+                                       auth_succeeded: bool = False) -> None:
         try:
             exc._kraken_auth_mode_fallback = str(state)
             exc._kraken_auth_mode_fallback_session_expired = bool(
                 session_expired)
+            exc._kraken_auth_mode_fallback_auth_succeeded = bool(
+                auth_succeeded)
         except Exception:  # noqa: BLE001
             pass
 
@@ -4256,26 +4351,62 @@ class NativeIosClient:
             result = operation("cookie")
         except Exception as fallback_error:  # noqa: BLE001
             fallback_status = self._http_status_from_exception(fallback_error)
-            repeated_403 = fallback_status == 403
+            error_class = self._profile_fallback_error_class(
+                fallback_error, status=fallback_status)
+            token_changed = self._profile_fallback_new_igt2_token(
+                authorization_snapshot)
+            auth_succeeded = bool(
+                error_class == "validation_error" or token_changed)
+            if auth_succeeded:
+                self._mark_igt2_refresh_required()
+            repeated_403 = (fallback_status == 403
+                            and error_class == "auth_error")
+            if repeated_403:
+                fallback_reason = "repeated_http_403_session_expired"
+            elif error_class == "validation_error":
+                fallback_reason = (
+                    f"cookie_validation_http_{fallback_status or 'unknown'}")
+            elif error_class == "auth_error":
+                fallback_reason = (
+                    f"cookie_auth_rejected_http_{fallback_status or 'unknown'}")
+            else:
+                fallback_reason = (
+                    f"cookie_http_{fallback_status or 'unknown'}")
             self._trace_profile_fallback(
                 "auth_mode_fallback_failed", method=method, route=route,
                 status=fallback_status, cookies=cookie_values,
-                reason=("repeated_http_403_session_expired" if repeated_403
-                        else f"cookie_http_{fallback_status or 'unknown'}"))
+                reason=fallback_reason,
+                fallback_auth_succeeded=auth_succeeded,
+                fallback_error_class=error_class)
             self._set_auth_fallback_error_state(
                 fallback_error, "failed",
-                session_expired=repeated_403)
+                session_expired=repeated_403,
+                auth_succeeded=auth_succeeded)
             if repeated_403:
                 self._kraken_profile_changes_stopped = True
             raise
 
         if not self._profile_result_accepted(result):
+            fallback_status = int(
+                getattr(self, "_kraken_last_request_http_status", 0) or 200)
+            error_class = self._profile_fallback_error_class(
+                result, status=fallback_status)
+            token_changed = self._profile_fallback_new_igt2_token(
+                authorization_snapshot)
+            auth_succeeded = bool(
+                error_class != "auth_error" or token_changed)
+            if auth_succeeded:
+                self._mark_igt2_refresh_required()
             self._trace_profile_fallback(
                 "auth_mode_fallback_failed", method=method, route=route,
-                status=200, cookies=cookie_values,
-                reason="cookie_response_rejected")
+                status=fallback_status, cookies=cookie_values,
+                reason=(f"cookie_{error_class}_http_{fallback_status}"
+                        if error_class else "cookie_response_rejected"),
+                fallback_auth_succeeded=auth_succeeded,
+                fallback_error_class=error_class)
             self._kraken_auth_mode_fallback_outcome = (
                 "auth_mode_fallback_failed")
+            self._kraken_auth_mode_fallback_auth_succeeded = auth_succeeded
             return result
 
         # Restore the exact old IGT:2 token even if either response carried a
@@ -4379,8 +4510,14 @@ class NativeIosClient:
             pass
 
     def _call_with_auth_fallback(self, method, path, operation, *,
-                                 preferred_mode: str | None = None):
-        """Run one routed request, optionally inheriting a paired upload mode."""
+                                 preferred_mode: str | None = None,
+                                 allow_fallback: bool = True):
+        """Run one routed request, optionally inheriting a paired upload mode.
+
+        ``allow_fallback=False`` keeps a paired mutation on its selected native
+        auth mode and returns the first transport/application rejection without
+        retrying it using another credential.
+        """
         route = self._auth_route_for(method, path)
         if not route:
             return operation("")
@@ -4487,6 +4624,18 @@ class NativeIosClient:
             return operation(primary_mode)
         except Exception as primary_error:  # noqa: BLE001
             status = self._http_status_from_exception(primary_error)
+            if not allow_fallback:
+                eligible = self._auth_fallback_allowed(
+                    primary_error, route, auth_mode=primary_mode)
+                fallback_state = ("fallback_disabled" if eligible
+                                  else "fallback_not_eligible")
+                self._trace_auth_route_decision(
+                    method, path, primary_mode,
+                    sessionid_cookie_present=(primary_mode == "cookie"
+                                              and sessionid_available),
+                    fallback_reason=(
+                        f"{fallback_state}_http_{status or 'unknown'}"))
+                raise
             if profile_policy:
                 return self._call_profile_auth_fallback(
                     method, path, route, primary_mode, primary_error,
@@ -4550,6 +4699,7 @@ class NativeIosClient:
 
     def request(self, method, path, **kwargs):
         method = str(method or "GET").upper()
+        self._kraken_last_request_http_status = 0
         if (method == "POST"
                 and not getattr(self, "_kraken_current_user_live", False)):
             # Every Native iOS client must receive a lightweight account-bound
@@ -5061,6 +5211,7 @@ class NativeIosClient:
             self._prune_native_cookies(url, auth)
             raise
         status = int(getattr(response, "status_code", 0) or 0)
+        self._kraken_last_request_http_status = status
         endpoint = str(path or "")
         # Keep response state context on failures too: Instagram may refresh a
         # valid Authorization on a 4xx/403 before the control current_user GET.
@@ -5102,16 +5253,21 @@ class NativeIosClient:
         avatar_bind_http_400 = bool(
             avatar_bind_snapshot is not None and status == 400)
         avatar_failure_reason = ""
+        avatar_ig_status = ""
         if avatar_bind_http_400:
             from . import http_log
             avatar_failure_reason = (
                 http_log.change_profile_picture_failure_reason(
                     raw_response_body, url=url, http_status=status))
+            avatar_ig_status = self._avatar_ig_status(
+                http_log._json_parse(raw_response_body))
             self._kraken_avatar_update_status = "failed"
             self._kraken_avatar_update_reason = avatar_failure_reason
+            self._kraken_avatar_ig_status = avatar_ig_status
             http_log.trace_event(
                 "avatar.update_result", route="change_profile_picture",
-                avatar_update_status="failed", reason=avatar_failure_reason)
+                http_status=status, avatar_update_status="failed",
+                ig_status=avatar_ig_status, reason=avatar_failure_reason)
             self._restore_avatar_bind_state(avatar_bind_snapshot)
         if status == 400:
             # Avatar binding failures carry an explicit, safe failed result;
@@ -5143,6 +5299,7 @@ class NativeIosClient:
                 try:
                     error.avatar_update_status = "failed"
                     error.avatar_update_reason = avatar_failure_reason
+                    error.avatar_ig_status = avatar_ig_status
                     error._kraken_endpoint = endpoint
                     error._kraken_request_path = endpoint
                 except Exception:  # noqa: BLE001
@@ -5746,6 +5903,12 @@ class NativeIosClient:
             self._kraken_current_user_live = True
             self._kraken_current_user_id = str(user.get("pk") or "").strip()
             self._kraken_current_user_checked_at = time.time()
+            try:
+                self._cache_current_edit_fields(
+                    self._edit_profile_fields_from_user(user))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("current_user profile snapshot cache skipped: %s",
+                          type(exc).__name__)
         return payload
 
     def _current_csrf_token(self, fallback_cookies=None) -> str:
@@ -6721,10 +6884,8 @@ class NativeIosClient:
         self._cache_current_edit_fields(fields)
         return dict(fields)
 
-    def _fetch_current_edit_fields(self) -> dict[str, str]:
-        """Read available profile values for comparison, never for bulk echo."""
-        response = self.get_current_user()  # GET current_user/?edit=true
-        user = response.get("user") if isinstance(response, dict) else {}
+    def _edit_profile_fields_from_user(self, user) -> dict[str, str]:
+        """Extract the live edit snapshot without exposing profile values."""
         user = user if isinstance(user, dict) else {}
 
         def usable_name(value):
@@ -6747,9 +6908,6 @@ class NativeIosClient:
             name_source = "missing"
         self._kraken_edit_profile_name_source = name_source
 
-        # This snapshot is used only to avoid no-op requests and to compare a
-        # requested first_name. account_edit builds its wire payload from the
-        # explicitly changed fields plus the native technical identifiers.
         result = {}
         for key in self._EDIT_PROFILE_FIELDS:
             if key == "first_name":
@@ -6758,10 +6916,17 @@ class NativeIosClient:
                 value = user[key]
             else:
                 continue
-            if value is None:
-                continue
-            result[key] = str(value)
+            if value is not None:
+                result[key] = str(value)
         return result
+
+    def _fetch_current_edit_fields(self) -> dict[str, str]:
+        """Read available profile values for comparison, never for bulk echo."""
+        response = self.get_current_user()  # GET current_user/?edit=true
+        user = response.get("user") if isinstance(response, dict) else {}
+        # get_current_user also places this fresh response in the short-lived
+        # cache, so subsequent profile steps can reuse it without another GET.
+        return self._edit_profile_fields_from_user(user)
 
     def _account_edit_headers(self) -> dict[str, str]:
         """Build the routing headers required by native edit_profile POSTs."""
@@ -6841,6 +7006,18 @@ class NativeIosClient:
         store = getattr(Store, "_ACTIVE", None)
         if store is None:
             return
+        getter = getattr(store, "account", None)
+        if callable(getter):
+            try:
+                # Some tests and auxiliary clients carry an account snapshot
+                # without a row in the process-wide Store. There is nothing to
+                # persist in that case; do not turn a successful IG edit into
+                # a failed task because an unrelated DB is active.
+                if not getter(account_id):
+                    return
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    "Store account lookup failed after native profile edit") from exc
         saver = getattr(store, "save_profile_fields", None)
         if not callable(saver):
             raise RuntimeError("Store cannot persist native profile fields")
@@ -6880,6 +7057,11 @@ class NativeIosClient:
             if value is None:
                 skipped_missing.append(requested_name)
                 continue
+            if (wire_name in {"email", "phone_number"}
+                    and not str(value).strip()):
+                # Empty contact values are not sent as destructive updates.
+                skipped_missing.append(requested_name)
+                continue
             if (wire_name in updates
                     and str(updates[wire_name]) != str(value)):
                 raise ValueError(
@@ -6896,6 +7078,8 @@ class NativeIosClient:
             if name not in current
             or str(value) != str(current.get(name))]
         changed = bool(changed_fields)
+        biography_only = bool(
+            changed and set(changed_fields) == {"biography"})
 
         payload = {}
         u = dict(getattr(self, "uuids", {}) or {})
@@ -6915,11 +7099,44 @@ class NativeIosClient:
             payload["device_id"] = phone_device_id
         else:
             skipped_missing.append("device_id")
-        payload.update(updates)
 
+        profile_fields = {"username", "first_name", "biography", "external_url",
+                          "email", "phone_number", "gender"}
+        preserved_fields = sorted(
+            key for key in current
+            if key in profile_fields and key not in updates)
+        if biography_only:
+            for name in ("_uid", "_uuid", "device_id"):
+                if not payload.get(name):
+                    raise RuntimeError(
+                        "Native set_biography requires complete device identity")
+            payload["raw_text"] = str(updates["biography"] or "")
+            csrf_token = self._avatar_cookie_jar_csrf_token()
+            if csrf_token:
+                payload["_csrftoken"] = csrf_token
+        else:
+            # edit_profile is a replacement-style form: echo actual current
+            # values for the fields Instagram requires, but never blank out
+            # unavailable contacts or invent a name from a placeholder.
+            for name in ("email", "phone_number", "username", "first_name",
+                         "biography", "external_url", "gender"):
+                if name in updates or name not in current:
+                    continue
+                value = str(current[name])
+                if (not value.strip()
+                        or value.strip().casefold() in {"none", "missing"}):
+                    continue
+                payload[name] = value
+            payload.update(updates)
+
+        sent_field_lengths = {
+            name: len(str(value)) for name, value in payload.items()}
         metadata = {
             "requested_fields": list(requested),
             "sent_fields": list(payload),
+            "sent_field_lengths": sent_field_lengths,
+            "preserved_fields": preserved_fields,
+            "profile_edit_params": list(payload),
             "skipped_missing_fields": list(dict.fromkeys(skipped_missing)),
             "name_source": str(getattr(
                 self, "_kraken_edit_profile_name_source", "missing") or "missing"),
@@ -6930,12 +7147,16 @@ class NativeIosClient:
         self._kraken_last_edit_profile_metadata = dict(metadata)
         if not updates:
             metadata["sent_fields"] = []
+            metadata["sent_field_lengths"] = {}
+            metadata["profile_edit_params"] = []
             self._kraken_last_edit_profile_metadata = dict(metadata)
             self._trace_edit_profile_fields(**metadata)
             log.info("Native iOS profile edit skipped: no valid fields requested")
             return {"status": "ok", "skipped": True}
         if not changed:
             metadata["sent_fields"] = []
+            metadata["sent_field_lengths"] = {}
+            metadata["profile_edit_params"] = []
             self._kraken_last_edit_profile_metadata = dict(metadata)
             self._trace_edit_profile_fields(**metadata)
             self._persist_profile_fields_to_store(updates, requested)
@@ -6943,7 +7164,8 @@ class NativeIosClient:
             return {"status": "ok", "skipped": True}
 
         self._trace_edit_profile_fields(**metadata)
-        path = "/api/v1/accounts/edit_profile/"
+        path = ("/api/v1/accounts/set_biography/" if biography_only
+                else "/api/v1/accounts/edit_profile/")
         edit_headers = self._account_edit_headers()
 
         def send_with_mode(auth_mode):
@@ -6962,16 +7184,26 @@ class NativeIosClient:
             raise
         if (isinstance(result, dict)
                 and str(result.get("status") or "").strip().lower() == "ok"):
-            cached = dict(current)
-            cached.update({key: str(value) for key, value in updates.items()})
-            self._cache_current_edit_fields(cached)
-            self._persist_profile_fields_to_store(updates, requested)
+            bio_confirmed = True
+            if biography_only:
+                bio_present, bio_returned = self._profile_bio_from_result(result)
+                bio_confirmed = (bio_present
+                                 and bio_returned == updates["biography"])
+            if bio_confirmed:
+                cached = dict(current)
+                cached.update({key: str(value) for key, value in updates.items()})
+                self._cache_current_edit_fields(cached)
+                self._persist_profile_fields_to_store(updates, requested)
+            else:
+                # The Engine must verify the live current_user value before
+                # treating an unconfirmed set_biography response as success.
+                self._invalidate_current_edit_fields_cache()
         else:
             self._invalidate_current_edit_fields_cache()
         return result
 
     def set_biography(self, biography):
-        """Compatibility alias for the native edit_profile biography update."""
+        """Update only the biography through the native set_biography route."""
         return self.account_edit(biography=str(biography or ""))
 
     def upload_avatar(self, image_bytes, upload_id, *, width=0, height=0,
@@ -7096,11 +7328,134 @@ class NativeIosClient:
                 has_sessionid=metadata["has_sessionid"])
         return upload_result
 
+    @staticmethod
+    def _avatar_ig_status(payload) -> str:
+        """Return an allowlisted Instagram status label, never response text."""
+        value = (payload.get("status") if isinstance(payload, dict) else payload)
+        value = str(value or "").strip().lower()
+        return (value if value in {"ok", "fail", "error", "success",
+                                    "not_sent"}
+                else "other" if value else "missing")
+
+    @staticmethod
+    def _avatar_bind_block_marker(payload) -> str:
+        """Find an explicit auth/challenge/rate-limit marker in a JSON result."""
+        markers = ("challenge_required", "checkpoint_required",
+                   "feedback_required", "login_required")
+
+        def visit(node, depth=0):
+            if depth > 12:
+                return ""
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    marker = str(key or "").strip().lower()
+                    if marker in markers and value not in (
+                            None, False, 0, "", "false", "0"):
+                        return marker
+                    found = visit(value, depth + 1)
+                    if found:
+                        return found
+            elif isinstance(node, (list, tuple)):
+                for child in node[:32]:
+                    found = visit(child, depth + 1)
+                    if found:
+                        return found
+            elif isinstance(node, str):
+                text = node.lower()
+                for marker in markers:
+                    if marker in text:
+                        return marker
+            return ""
+
+        return visit(payload)
+
+    def _avatar_cookie_jar_csrf_token(self) -> str:
+        """Read csrftoken only from the native transport's live cookie jar."""
+        jar = getattr(getattr(self, "private", None), "cookies", None)
+        values = {}
+        try:
+            getter = getattr(jar, "get_dict", None)
+            source = getter() if callable(getter) else jar
+            values = self._cookie_values_from_source(source)
+        except Exception:  # noqa: BLE001
+            values = {}
+        token = str(values.get("csrftoken") or "").strip()
+        if token:
+            return token
+        try:
+            getter = getattr(jar, "get", None)
+            if callable(getter):
+                token = str(getter("csrftoken") or "").strip()
+        except Exception:  # noqa: BLE001
+            token = ""
+        return token
+
+    def _send_native_avatar_multipart(self, image_bytes, *, auth_mode,
+                                      cookie_values=None):
+        """Send one same-auth native multipart avatar bind (never web auth)."""
+        selected_mode = str(auth_mode or "").strip().lower()
+        if selected_mode not in {"cookie", "igt2"}:
+            raise RuntimeError(
+                "Native avatar multipart fallback requires the bind auth mode")
+        native_uid = str(
+            self.user_id or self.uuids.get("ds_user_id") or "").strip()
+        device_uuid = str(self.uuids.get("device_id") or "").strip()
+        phone_device_id = str(
+            self.uuids.get("phone_id") or self.uuids.get("device_id") or "").strip()
+        fields = {
+            "_uid": native_uid,
+            "_uuid": device_uuid,
+            "device_id": phone_device_id,
+        }
+        csrf = self._avatar_cookie_jar_csrf_token()
+        if csrf:
+            fields["_csrftoken"] = csrf
+        if not all(fields.get(name) for name in ("_uid", "_uuid", "device_id")):
+            raise RuntimeError(
+                "Native avatar multipart fallback requires complete device identity")
+        if not isinstance(image_bytes, (bytes, bytearray, memoryview)):
+            raise TypeError("Native avatar multipart fallback requires JPEG bytes")
+        jpeg = bytes(image_bytes)
+        boundary = "----KrakenNativeAvatar" + uuid.uuid4().hex
+        boundary_bytes = boundary.encode("ascii")
+        chunks = []
+        for name, value in fields.items():
+            text = str(value)
+            if any(char in text for char in "\r\n"):
+                raise ValueError("Native avatar multipart field is malformed")
+            chunks.extend((
+                b"--" + boundary_bytes + b"\r\n",
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                .encode("ascii"),
+                text.encode("utf-8"), b"\r\n"))
+        chunks.extend((
+            b"--" + boundary_bytes + b"\r\n",
+            b'Content-Disposition: form-data; name="profile_pic"; '
+            b'filename="profile_pic.jpg"\r\n',
+            b"Content-Type: image/jpeg\r\n\r\n",
+            jpeg, b"\r\n",
+            b"--" + boundary_bytes + b"--\r\n"))
+        request_options = {"_kraken_auth_mode": selected_mode}
+        if selected_mode == "cookie":
+            selected_cookies = (self._cookie_values_from_source(cookie_values)
+                                if isinstance(cookie_values, dict)
+                                else self._route_cookie_values())
+            if not selected_cookies.get("sessionid"):
+                raise RuntimeError(
+                    "Native avatar multipart Cookie auth requires sessionid")
+            request_options["_kraken_cookie_values"] = selected_cookies
+        return self.request(
+            "POST", "/api/v1/accounts/change_profile_picture/",
+            data=b"".join(chunks),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            **request_options)
+
     def change_profile_picture(self, image_bytes, upload_id, *,
                                retry_context=None, xsharing_user_ids=None,
                                use_fbuploader: bool | None = True,
                                auth_mode: str | None = None):
         """Upload and bind an avatar; ``None`` omits use_fbuploader entirely."""
+        self._kraken_avatar_ig_status = ""
         if getattr(self, "_kraken_profile_changes_stopped", False):
             raise RuntimeError(
                 "Native iOS profile changes stopped after auth fallback failure")
@@ -7193,9 +7548,13 @@ class NativeIosClient:
 
         def send_with_mode(selected_mode):
             options = {"_kraken_auth_mode": selected_mode}
+            cookie_values_for_attempt = None
             if selected_mode == "cookie":
-                options["_kraken_cookie_values"] = self._route_cookie_values()
+                cookie_values_for_attempt = self._route_cookie_values()
+                options["_kraken_cookie_values"] = dict(
+                    cookie_values_for_attempt)
             self._kraken_last_request_auth_metadata = {}
+            self._kraken_last_request_http_status = 0
             try:
                 return self._form(path, payload, request_options=options)
             finally:
@@ -7206,11 +7565,18 @@ class NativeIosClient:
                     observed.get("auth_mode") or selected_mode or "").lower()
                 if actual_mode not in {"cookie", "igt2"}:
                     actual_mode = selected_mode or "unknown"
+                try:
+                    response_status = int(getattr(
+                        self, "_kraken_last_request_http_status", 0) or 0)
+                except (TypeError, ValueError):
+                    response_status = 0
                 bind_attempt_metadata.append({
                     "auth_mode": actual_mode,
                     "request_cookie_names": list(
                         observed.get("request_cookie_names") or []),
                     "has_sessionid": bool(observed.get("has_sessionid")),
+                    "http_status": response_status,
+                    "cookie_values": dict(cookie_values_for_attempt or {}),
                 })
 
         def record_bind_auth():
@@ -7232,10 +7598,53 @@ class NativeIosClient:
             self._kraken_last_avatar_bind_auth_metadata = dict(metadata)
             self._trace_avatar_auth(**metadata)
 
+        def trace_avatar_result(http_status, reason, ig_status=None):
+            from . import http_log
+            try:
+                safe_status = max(0, int(http_status or 0))
+            except (TypeError, ValueError):
+                safe_status = 0
+            fields = {
+                "route": "change_profile_picture",
+                "http_status": safe_status,
+                "avatar_update_status": "failed",
+                "reason": reason or "avatar bind was rejected",
+            }
+            status_value = (ig_status or getattr(
+                self, "_kraken_avatar_ig_status", ""))
+            if status_value:
+                fields["ig_status"] = self._avatar_ig_status(status_value)
+            http_log.trace_event("avatar.update_result", **fields)
+
+        def trace_bind_fallback(http_status, ig_status):
+            from . import http_log
+            http_log.trace_event(
+                "avatar_bind_fallback", strategy="native_multipart",
+                http_status=http_status, ig_status=ig_status,
+                trigger_http_status=200, trigger_ig_status="fail")
+
+        def avatar_failure_exception(reason, http_status, ig_status=None):
+            error = RuntimeError("Instagram rejected avatar change: " +
+                                 str(reason or "avatar bind was rejected"))
+            try:
+                error.avatar_update_status = "failed"
+                error.avatar_update_http_status = max(
+                    0, int(http_status or 0))
+                error.avatar_update_reason = str(
+                    reason or "avatar bind was rejected")
+                if ig_status:
+                    error.avatar_ig_status = self._avatar_ig_status(ig_status)
+                error._kraken_endpoint = path
+                error._kraken_request_path = path
+            except (TypeError, ValueError):
+                pass
+            return error
+
         try:
             result = self._call_with_auth_fallback(
                 "POST", path, send_with_mode,
-                preferred_mode=upload_auth_mode or None)
+                preferred_mode=upload_auth_mode or None,
+                allow_fallback=False)
         except Exception as exc:  # noqa: BLE001
             record_bind_auth()
             try:
@@ -7248,31 +7657,155 @@ class NativeIosClient:
                 status = int(getattr(response, "status_code", 0) or 0)
             except (TypeError, ValueError):
                 status = 0
-            if status == 400:
-                from . import http_log
-                reason = http_log.change_profile_picture_failure_reason(
-                    getattr(response, "text", ""), url=path,
-                    http_status=status)
-                self._kraken_avatar_update_status = "failed"
-                self._kraken_avatar_update_reason = reason
-                try:
-                    exc.avatar_update_status = "failed"
-                    exc.avatar_update_reason = reason
-                    exc._kraken_endpoint = path
-                    exc._kraken_request_path = path
-                except Exception:  # noqa: BLE001
-                    pass
-            raise
-        record_bind_auth()
-        if (isinstance(result, dict)
-                and str(result.get("status") or "").lower() == "fail"):
+            if not status and bind_attempt_metadata:
+                status = int(bind_attempt_metadata[-1].get("http_status") or 0)
             from . import http_log
+            if response is not None:
+                self._kraken_avatar_ig_status = self._avatar_ig_status(
+                    http_log._json_parse(getattr(response, "text", "")))
+            ig_status = str(getattr(
+                self, "_kraken_avatar_ig_status", "") or "")
             reason = http_log.change_profile_picture_failure_reason(
-                result, url=path, http_status=200)
+                getattr(response, "text", ""), url=path,
+                http_status=status)
             self._kraken_avatar_update_status = "failed"
             self._kraken_avatar_update_reason = reason
-            raise RuntimeError(
-                "Instagram rejected avatar change: " + reason)
+            try:
+                exc.avatar_update_status = "failed"
+                exc.avatar_update_http_status = status
+                exc.avatar_update_reason = reason
+                if ig_status:
+                    exc.avatar_ig_status = ig_status
+                exc._kraken_endpoint = path
+                exc._kraken_request_path = path
+            except Exception:  # noqa: BLE001
+                pass
+            # The native transport already emits this event for HTTP 400.
+            # Other rejected responses (including login/challenge errors) are
+            # reported here, without changing auth mode or trying another route.
+            if status != 400:
+                trace_avatar_result(status, reason, ig_status)
+            raise
+        record_bind_auth()
+        bind_attempt = (bind_attempt_metadata[-1]
+                        if bind_attempt_metadata else {})
+        try:
+            bind_http_status = int(bind_attempt.get("http_status") or 0)
+        except (TypeError, ValueError):
+            bind_http_status = 0
+        initial_ig_status = self._avatar_ig_status(
+            result if isinstance(result, dict) else None)
+        self._kraken_avatar_ig_status = initial_ig_status
+        if (isinstance(result, dict)
+                and str(result.get("status") or "").strip().lower()
+                in {"fail", "error"}):
+            from . import http_log
+            reason = http_log.change_profile_picture_failure_reason(
+                result, url=path, http_status=bind_http_status)
+            result_status = str(result.get("status") or "").strip().lower()
+            response_summary = http_log.change_profile_picture_response_summary(
+                result, url=path, http_status=bind_http_status)
+            response_diagnostics = response_summary.get(
+                "response_diagnostics", {})
+            message = str(response_diagnostics.get("message") or "")
+            normalized_message = " ".join(message.casefold().split())
+            generic_failure = (
+                bind_http_status == 200 and result_status == "fail"
+                and not self._avatar_bind_block_marker(result)
+                and normalized_message == (
+                    "we're sorry, but something went wrong. please try again."))
+            if generic_failure:
+                fallback_response = None
+                fallback_http_status = 0
+                fallback_ig_status = "not_sent"
+                fallback_payload = None
+                bind_auth_mode = str(
+                    bind_attempt.get("auth_mode") or "").strip().lower()
+                try:
+                    self._kraken_last_request_http_status = 0
+                    fallback_response = self._send_native_avatar_multipart(
+                        image_bytes, auth_mode=bind_auth_mode,
+                        cookie_values=bind_attempt.get("cookie_values"))
+                    fallback_http_status = int(getattr(
+                        fallback_response, "status_code", 0) or 0)
+                    fallback_payload = fallback_response.json()
+                    fallback_ig_status = self._avatar_ig_status(
+                        fallback_payload)
+                except Exception as fallback_error:  # noqa: BLE001
+                    response = (getattr(fallback_error, "response", None)
+                                or fallback_response)
+                    response_url = str(
+                        getattr(response, "url", "")
+                        or getattr(response, "_kraken_request_url", "") or "")
+                    if "/accounts/change_profile_picture/" in \
+                            urlparse(response_url).path.lower():
+                        try:
+                            fallback_http_status = int(getattr(
+                                response, "status_code", 0) or 0)
+                        except (TypeError, ValueError):
+                            fallback_http_status = 0
+                        try:
+                            fallback_payload = response.json()
+                        except Exception:  # noqa: BLE001
+                            fallback_payload = http_log._json_parse(
+                                getattr(response, "text", ""))
+                        fallback_ig_status = self._avatar_ig_status(
+                            fallback_payload)
+                    else:
+                        fallback_http_status = 0
+                        fallback_ig_status = "not_sent"
+                    self._kraken_avatar_ig_status = fallback_ig_status
+                    trace_bind_fallback(
+                        fallback_http_status, fallback_ig_status)
+                    fallback_reason = http_log.change_profile_picture_failure_reason(
+                        getattr(response, "text", "") if response is not None
+                        else "", url=path, http_status=fallback_http_status)
+                    if (fallback_http_status == 0
+                            and fallback_ig_status == "not_sent"):
+                        fallback_reason = (
+                            "native multipart avatar fallback could not be sent")
+                    self._kraken_avatar_update_status = "failed"
+                    self._kraken_avatar_update_reason = fallback_reason
+                    try:
+                        fallback_error.avatar_upload_id = binding_upload_id
+                        fallback_error._kraken_avatar_upload_id = binding_upload_id
+                        fallback_error.avatar_update_status = "failed"
+                        fallback_error.avatar_update_http_status = (
+                            fallback_http_status)
+                        fallback_error.avatar_update_reason = fallback_reason
+                        fallback_error.avatar_ig_status = fallback_ig_status
+                        fallback_error._kraken_endpoint = path
+                        fallback_error._kraken_request_path = path
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # HTTP 400 is already traced by NativeIosClient.request.
+                    if fallback_http_status != 400:
+                        trace_avatar_result(
+                            fallback_http_status, fallback_reason,
+                            fallback_ig_status)
+                    raise
+                self._kraken_avatar_ig_status = fallback_ig_status
+                trace_bind_fallback(
+                    fallback_http_status, fallback_ig_status)
+                if (200 <= fallback_http_status < 300
+                        and fallback_ig_status in {"ok", "success"}):
+                    self._kraken_avatar_update_status = "succeeded"
+                    self._kraken_avatar_update_reason = ""
+                    return fallback_payload
+                fallback_reason = http_log.change_profile_picture_failure_reason(
+                    fallback_payload, url=path,
+                    http_status=fallback_http_status)
+                self._kraken_avatar_update_status = "failed"
+                self._kraken_avatar_update_reason = fallback_reason
+                trace_avatar_result(
+                    fallback_http_status, fallback_reason, fallback_ig_status)
+                raise avatar_failure_exception(
+                    fallback_reason, fallback_http_status, fallback_ig_status)
+            self._kraken_avatar_update_status = "failed"
+            self._kraken_avatar_update_reason = reason
+            trace_avatar_result(bind_http_status, reason, result_status)
+            raise avatar_failure_exception(
+                reason, bind_http_status, result_status)
         self._kraken_avatar_update_status = "succeeded"
         self._kraken_avatar_update_reason = ""
         return result

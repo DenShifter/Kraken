@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import threading
 import time
@@ -672,6 +673,39 @@ class TaskFinalizationTests(unittest.TestCase):
         self.assertEqual(snapshots[0]["error_code"], "step_exception")
         self.assertEqual(self.store.task_result(tid)["failed_step"], "bio")
 
+    def test_avatar_ig_status_is_allowlisted_and_aggregated(self):
+        tid, jobs = self._task_with_jobs([self.account_a])
+        jid = jobs[self.account_a]
+        self.assertTrue(self.store.claim_job(jid))
+        records = []
+        previous_enabled = http_log.is_trace_enabled()
+        previous_sink = http_log._trace_sink
+        http_log.set_trace_sink(
+            lambda level, line, task_id=None: records.append(line))
+        http_log.set_trace_enabled(True)
+        try:
+            self.store.record_task_outcome(
+                tid, self.account_a, account_status="partial_failed",
+                avatar_update_status="failed", ig_status="fail", job_id=jid)
+            self.store.finish_job(jid, "published")
+            result = self.store.finalize_task(tid)
+        finally:
+            http_log.set_trace_enabled(previous_enabled)
+            http_log.set_trace_sink(previous_sink)
+
+        self.assertEqual(result["final_task_status"], "partial_failed")
+        self.assertEqual(result["ig_status"], "fail")
+        self.assertEqual(result["account_results"][0]["ig_status"], "fail")
+        outcome = next(json_line for json_line in records
+                       if '"event":"task.account_outcome"' in json_line)
+        outcome_row = json.loads(outcome)
+        self.assertEqual(outcome_row["ig_status"], "fail")
+
+        private_status = "private-avatar-status-value"
+        sanitized = http_log.sanitize_task_result({"ig_status": private_status})
+        self.assertEqual(sanitized["ig_status"], "other")
+        self.assertNotIn(private_status, str(sanitized))
+
     def test_final_log_has_safe_complete_result_metadata(self):
         line = http_log.format_task_final_line({
             "final_task_status": "session_expired",
@@ -685,13 +719,14 @@ class TaskFinalizationTests(unittest.TestCase):
             "requested_steps": ["bio", "publish"],
             "avatar_update_status": "succeeded",
             "bio_update_status": "unconfirmed",
+            "ig_status": "fail",
         })
         for expected in (
                 "session_expired", "step=bio", "http=403",
                 "logout_reason=2", "logout_expectedness=expected",
                 "completed=login,current_user", "skipped=publish",
                 "requested=bio,publish", "avatar_update_status=succeeded",
-                "bio_update_status=unconfirmed"):
+                "bio_update_status=unconfirmed", "ig_status=fail"):
             self.assertIn(expected, line)
         self.assertNotIn("Bearer", line)
 

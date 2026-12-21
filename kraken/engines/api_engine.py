@@ -2816,6 +2816,7 @@ class ApiEngine(BaseEngine):
 
     def change_avatar(self, path: Path) -> bool:
         """Set a profile photo through the native iOS upload protocol."""
+        self._kraken_avatar_ig_status = ""
         if not self._logged_in:
             self.login()
         path = Path(path)
@@ -2834,7 +2835,13 @@ class ApiEngine(BaseEngine):
                 result = ios_avatar.set_profile_picture(
                     self.cl, path, dump=False,
                     raise_native_http_errors=True)
+                self._kraken_avatar_ig_status = (
+                    (result.get("ig_status") if isinstance(result, dict) else None)
+                    or getattr(self.cl, "_kraken_avatar_ig_status", "") or "")
             except Exception as exc:  # noqa: BLE001
+                self._kraken_avatar_ig_status = (
+                    getattr(exc, "avatar_ig_status", None)
+                    or getattr(self.cl, "_kraken_avatar_ig_status", "") or "")
                 response = getattr(exc, "response", None)
                 try:
                     status = int(getattr(response, "status_code", 0) or 0)
@@ -2877,7 +2884,13 @@ class ApiEngine(BaseEngine):
             upload_id = str(int(time.time() * 1000))
             try:
                 result = self.cl.change_profile_picture(image_bytes, upload_id)
+                self._kraken_avatar_ig_status = (
+                    str(result.get("status") or "")
+                    if isinstance(result, dict) else "")
             except Exception as exc:  # noqa: BLE001
+                self._kraken_avatar_ig_status = (
+                    getattr(exc, "avatar_ig_status", None)
+                    or getattr(self.cl, "_kraken_avatar_ig_status", "") or "")
                 if self._is_rupload_login_rejection(exc):
                     raise self._control_rupload_session(exc) from exc
                 raise
@@ -2982,10 +2995,38 @@ class ApiEngine(BaseEngine):
 
         status, returned_present, returned = self._bio_update_response_status(
             result, bio)
+        verification_result = result
+        verified_by_get = False
+        if status == "unconfirmed":
+            getter = getattr(self.cl, "get_current_user", None)
+            if callable(getter):
+                try:
+                    verification_result = getter()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("bio confirmation current_user GET failed: %s",
+                              type(exc).__name__)
+                else:
+                    returned_present, returned = self._edit_profile_bio_response(
+                        verification_result)
+                    if returned_present:
+                        verified_by_get = True
+                        status = ("updated" if returned == bio else "mismatch")
+
+        if status == "updated" and verified_by_get:
+            persist = getattr(
+                self.cl, "_persist_profile_fields_to_store", None)
+            if callable(persist):
+                try:
+                    persist({"biography": bio}, ("biography",))
+                except Exception:
+                    self._trace_edit_profile_bio_result(
+                        bio, verification_result, "failed", changed=False)
+                    raise
+
         changed = bool(status == "updated" and not (
             isinstance(result, dict) and result.get("skipped")))
         self._trace_edit_profile_bio_result(
-            bio, result, status, changed=changed)
+            bio, verification_result, status, changed=changed)
         if status == "failed":
             failure = self._profile_edit_failure(result)
             raise RuntimeError("Instagram rejected bio update: " + failure)

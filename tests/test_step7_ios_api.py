@@ -332,13 +332,13 @@ class Step7IosApiTests(unittest.TestCase):
         self.assertEqual(calls[0]["url"],
                          "https://i.instagram.com/api/v1/accounts/current_user/?edit=true")
         self.assertEqual(calls[1]["url"],
-                         "https://i.instagram.com/api/v1/accounts/edit_profile/")
+                         "https://i.instagram.com/api/v1/accounts/set_biography/")
         self.assertEqual(header(calls[1], "Content-Type"), tls.FORM_CONTENT_TYPE)
         signed = parse_qs(calls[1]["data"])["signed_body"][0]
         payload = json.loads(signed[len("SIGNATURE."):])
         self.assertEqual(set(payload), {
-            "_uid", "_uuid", "biography", "device_id"})
-        self.assertEqual(payload["biography"], "updated bio")
+            "_uid", "_uuid", "raw_text", "device_id"})
+        self.assertEqual(payload["raw_text"], "updated bio")
         self.assertEqual(payload["_uid"], "123456")
         self.assertEqual(payload["_uuid"], "device-uuid")
         self.assertEqual(payload["device_id"], "phone-uuid")
@@ -357,20 +357,21 @@ class Step7IosApiTests(unittest.TestCase):
         def respond(method, url, kwargs):
             if "/accounts/current_user/" in url:
                 return FakeResponse({"user": profile})
-            return FakeResponse({"status": "ok"})
+            return FakeResponse({"status": "ok", "user": {
+                "biography": "updated bio"}})
 
         client = make_client(respond)
         result = client.set_biography("updated bio")
 
-        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(result["status"], "ok")
         self.assertEqual([call["method"] for call in client.private.calls],
                          ["GET", "POST"])
         self.assertIn("current_user/?edit=true", client.private.calls[0]["url"])
         signed = parse_qs(client.private.calls[1]["data"])["signed_body"][0]
         payload = json.loads(signed[len("SIGNATURE."):])
-        self.assertEqual(payload["biography"], "updated bio")
+        self.assertEqual(payload["raw_text"], "updated bio")
         self.assertEqual(set(payload), {
-            "_uid", "_uuid", "device_id", "biography"})
+            "_uid", "_uuid", "device_id", "raw_text"})
         self.assertEqual(
             client._kraken_edit_profile_fields_cache["first_name"],
             "Ada Lovelace")
@@ -389,7 +390,8 @@ class Step7IosApiTests(unittest.TestCase):
         self.assertEqual(result, {"status": "ok"})
         signed = parse_qs(client.private.calls[-1]["data"])["signed_body"][0]
         payload = json.loads(signed.split(".", 1)[1])
-        self.assertEqual(payload["biography"], "new bio")
+        self.assertEqual(payload["raw_text"], "new bio")
+        self.assertNotIn("biography", payload)
         self.assertNotIn("first_name", payload)
         self.assertNotIn("external_url", payload)
         self.assertNotIn("phone_number", payload)
@@ -406,8 +408,11 @@ class Step7IosApiTests(unittest.TestCase):
                 return FakeResponse({"user": dict(profile)})
             signed = parse_qs(kwargs.get("data") or "")["signed_body"][0]
             payload = json.loads(signed.split(".", 1)[1])
+            if "raw_text" in payload:
+                profile["biography"] = payload["raw_text"]
             profile.update({key: payload[key] for key in PROFILE if key in payload})
-            return FakeResponse({"status": "ok"})
+            return FakeResponse({"status": "ok", "user": {
+                "biography": profile["biography"]}})
 
         client = make_client(respond)
         client.account_edit(biography="first cached edit")
@@ -418,10 +423,12 @@ class Step7IosApiTests(unittest.TestCase):
                  if call["method"] == "POST"]
         second_payload = json.loads(
             parse_qs(posts[1]["data"])["signed_body"][0].split(".", 1)[1])
-        self.assertNotIn("biography", second_payload)
+        self.assertEqual(second_payload["biography"], "first cached edit")
         self.assertEqual(second_payload["first_name"], "Grace Hopper")
         self.assertEqual(set(second_payload), {
-            "_uid", "_uuid", "device_id", "first_name"})
+            "_uid", "_uuid", "device_id", "username", "biography",
+            "external_url", "email", "phone_number", "gender",
+            "first_name"})
 
         # The cache is short-lived; expiration causes a fresh profile read.
         client._kraken_edit_profile_fields_cached_at = (
@@ -429,10 +436,35 @@ class Step7IosApiTests(unittest.TestCase):
         client.account_edit(phone_number="+38161111222")
         self.assertEqual(get_count, 2)
 
+    def test_fresh_current_user_preflight_snapshot_prevents_repeat_get(self):
+        profile = dict(PROFILE)
+        get_count = 0
+
+        def respond(method, _url, _kwargs):
+            nonlocal get_count
+            if method == "GET":
+                get_count += 1
+                return FakeResponse({"status": "ok", "user": dict(profile)})
+            return FakeResponse({"status": "ok"})
+
+        client = make_client(respond)
+        client._kraken_current_user_live = False
+        client.get_current_user()  # Same fresh preflight used before rupload.
+        result = client.account_edit(first_name="Grace Hopper")
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(get_count, 1)
+        self.assertEqual([call["method"] for call in client.private.calls],
+                         ["GET", "POST"])
+
     def test_edit_profile_form_error_invalidates_cached_fields(self):
-        client = make_client(
-            lambda method, _url, _kwargs: FakeResponse({"user": PROFILE})
-            if method == "GET" else FakeResponse({"status": "ok"}))
+        def respond(method, _url, _kwargs):
+            if method == "GET":
+                return FakeResponse({"user": PROFILE})
+            return FakeResponse({"status": "ok", "user": {
+                "biography": "cached bio"}})
+
+        client = make_client(respond)
         client.account_edit(biography="cached bio")
         self.assertIsInstance(client._kraken_edit_profile_fields_cache, dict)
 
@@ -475,9 +507,9 @@ class Step7IosApiTests(unittest.TestCase):
         signed = parse_qs(post["data"])["signed_body"][0]
         payload = json.loads(signed.split(".", 1)[1])
         self.assertEqual(set(payload), {
-            "_uid", "_uuid", "biography", "device_id",
+            "_uid", "_uuid", "raw_text", "device_id",
         })
-        self.assertEqual(payload["biography"], "new bio")
+        self.assertEqual(payload["raw_text"], "new bio")
         for field in ("email", "username", "gender", "phone_number",
                       "first_name", "external_url"):
             self.assertNotIn(field, payload)
@@ -492,6 +524,35 @@ class Step7IosApiTests(unittest.TestCase):
             ios_session.decode_token(
                 request_authorization.split("IGT:2:", 1)[1]),
             ios_session.decode_token(token.split("IGT:2:", 1)[1]))
+
+    def test_set_biography_csrftoken_is_added_only_from_native_cookie_jar(self):
+        for jar_cookies, expected_csrf in (
+                ({"csrftoken": "jar-csrf-value"}, "jar-csrf-value"),
+                ({}, "")):
+            with self.subTest(jar_has_csrf=bool(expected_csrf)):
+                def respond(method, _url, kwargs):
+                    if method == "GET":
+                        return FakeResponse({"user": PROFILE})
+                    signed = parse_qs(kwargs["data"])["signed_body"][0]
+                    payload = json.loads(signed.split(".", 1)[1])
+                    return FakeResponse({"status": "ok", "user": {
+                        "biography": payload["raw_text"]}})
+
+                client = make_client(respond, cookies=jar_cookies)
+                client.account["cookies"] = {
+                    "csrftoken": "account-cookie-must-not-enter-body"}
+                result = client.set_biography("new bio")
+                self.assertEqual(result["status"], "ok")
+                post = client.private.calls[-1]
+                signed = parse_qs(post["data"])["signed_body"][0]
+                payload = json.loads(signed.split(".", 1)[1])
+                if expected_csrf:
+                    self.assertEqual(payload["_csrftoken"], expected_csrf)
+                else:
+                    self.assertNotIn("_csrftoken", payload)
+                self.assertEqual(payload["raw_text"], "new bio")
+                self.assertNotIn("account-cookie-must-not-enter-body",
+                                 json.dumps(payload))
 
     def test_explicit_profile_fields_are_sent_and_full_name_maps_to_first_name(self):
         profile = dict(PROFILE, full_name="Ada Lovelace")
@@ -520,6 +581,10 @@ class Step7IosApiTests(unittest.TestCase):
                 "username": "grace_hopper", "email": "grace@example.test",
                 "gender": "1"})
         self.assertNotIn("full_name", first_payload)
+        self.assertEqual(first_payload["external_url"],
+                         PROFILE["external_url"])
+        self.assertEqual(first_payload["phone_number"],
+                         PROFILE["phone_number"])
         self.assertEqual(client._kraken_edit_profile_fields_cache["first_name"],
                          "Grace Hopper")
         self.assertEqual(client._kraken_edit_profile_fields_cache["username"],
@@ -535,10 +600,14 @@ class Step7IosApiTests(unittest.TestCase):
             client.private.calls[-1]["data"])["signed_body"][0].split(".", 1)[1])
         self.assertEqual(second_payload["first_name"], "Ada Grace Hopper")
         self.assertNotIn("full_name", second_payload)
-        self.assertNotIn("biography", second_payload)
-        self.assertNotIn("username", second_payload)
-        self.assertNotIn("email", second_payload)
-        self.assertNotIn("gender", second_payload)
+        self.assertEqual(second_payload["biography"], "new bio")
+        self.assertEqual(second_payload["username"], "grace_hopper")
+        self.assertEqual(second_payload["email"], "grace@example.test")
+        self.assertEqual(second_payload["phone_number"],
+                         PROFILE["phone_number"])
+        self.assertEqual(second_payload["external_url"],
+                         PROFILE["external_url"])
+        self.assertEqual(second_payload["gender"], "1")
         self.assertEqual(client._kraken_edit_profile_fields_cache["first_name"],
                          "Ada Grace Hopper")
 
@@ -557,15 +626,16 @@ class Step7IosApiTests(unittest.TestCase):
                     signed = parse_qs(kwargs.get("data") or "")["signed_body"][0]
                     payload = json.loads(signed.split(".", 1)[1])
                     profile.update({key: payload[key] for key in (
-                        "first_name", "username", "biography", "email", "gender")
-                                    if key in payload})
+                        "first_name", "username", "biography", "external_url",
+                        "email", "phone_number", "gender") if key in payload})
                     return FakeResponse({"status": "ok"})
 
                 client = make_client(
                     respond, account=store.account(account_id))
                 client.account_edit(
                     first_name="Grace Hopper", biography="new bio",
-                    username="grace_hopper", email="grace@example.test",
+                    username="grace_hopper", external_url="https://example.test/grace",
+                    email="grace@example.test", phone_number="+38161111222",
                     gender="1")
                 client.account_edit(full_name="Ada Grace Hopper")
 
@@ -576,7 +646,9 @@ class Step7IosApiTests(unittest.TestCase):
                     "full_name": "Ada Grace Hopper",
                     "biography": "new bio",
                     "username": "grace_hopper",
+                    "external_url": "https://example.test/grace",
                     "email": "grace@example.test",
+                    "phone_number": "+38161111222",
                     "gender": "1",
                 })
                 self.assertEqual(store.account(account_id)["username"],
@@ -651,7 +723,8 @@ class Step7IosApiTests(unittest.TestCase):
         payload = json.loads(parse_qs(
             client.private.calls[-1]["data"])["signed_body"][0].split(".", 1)[1])
         self.assertEqual(set(payload), {
-            "_uid", "_uuid", "device_id", "biography"})
+            "_uid", "_uuid", "device_id", "raw_text"})
+        self.assertEqual(payload["raw_text"], "new bio")
 
     def test_account_edit_with_unchanged_profile_value_skips_post(self):
         client = make_client(lambda *_: FakeResponse({"user": PROFILE}))

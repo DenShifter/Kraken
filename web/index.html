@@ -6296,6 +6296,7 @@ function tkResultSummary(task){
   }
   if (r.bio_update_status) parts.push('Био: ' + r.bio_update_status);
   if (r.avatar_update_status) parts.push('Аватар: ' + r.avatar_update_status);
+  if (r.ig_status) parts.push('IG status: ' + r.ig_status);
   const steps = [];
   if (Array.isArray(r.requested_steps) && r.requested_steps.length)
     steps.push('Запрошено: ' + r.requested_steps.join(', '));

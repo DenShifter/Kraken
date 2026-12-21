@@ -876,7 +876,7 @@ class Runner:
                              account_status: str = "failed",
                              skipped_steps=(), session_expired: bool = False,
                              completed_steps=(), avatar_update_status=None,
-                             bio_update_status=None) -> None:
+                             bio_update_status=None, ig_status=None) -> None:
         """Store only allowlisted failure facts; never persist exception text."""
         step = (failed_step or getattr(exc, "_kraken_task_failed_step", "")
                 or self._ctx_get("_active_task_step") or "publish")
@@ -902,7 +902,7 @@ class Runner:
             completed_steps=list(completed_steps or ()),
             skipped_steps=list(skipped_steps or ()),
             avatar_update_status=avatar_update_status,
-            bio_update_status=bio_update_status)
+            bio_update_status=bio_update_status, ig_status=ig_status)
 
     @staticmethod
     def _profile_failure_code(step: str, status: str = "") -> str:
@@ -4247,6 +4247,12 @@ class Runner:
             avatar_path = Path(folder).expanduser() if folder else None
             path = None
             reason = ""
+
+            def avatar_ig_status(exc=None):
+                value = getattr(exc, "avatar_ig_status", None) if exc else None
+                return (value or getattr(engine, "_kraken_avatar_ig_status", None)
+                        or None)
+
             if not folder:
                 reason = "папка с аватарками не задана"
             elif not avatar_path.is_dir():
@@ -4277,7 +4283,8 @@ class Runner:
                         self._record_task_failure(
                             aid, failed_step="change_profile_picture",
                             error_code="avatar_update_failed",
-                            avatar_update_status="failed")
+                            avatar_update_status="failed",
+                            ig_status=avatar_ig_status())
                     elif ok_av is None:
                         self.store.step(
                             aid, "аватарка не обновлена: клиент не подтвердил "
@@ -4286,13 +4293,15 @@ class Runner:
                         self._record_task_failure(
                             aid, failed_step="change_profile_picture",
                             error_code="avatar_unconfirmed",
-                            avatar_update_status="unconfirmed")
+                            avatar_update_status="unconfirmed",
+                            ig_status=avatar_ig_status())
                     else:
                         avatar_updated = True
                         self._record_task_step(
                             aid, "change_profile_picture")
                         self._record_task_outcome(
-                            aid, avatar_update_status="succeeded")
+                            aid, avatar_update_status="succeeded",
+                            ig_status=avatar_ig_status())
                         self.store.step(
                             aid, f"аватарка обновлена: {Path(path).name}",
                             stage="profile", job_id=jid)
@@ -4330,7 +4339,8 @@ class Runner:
                             aid, exc,
                             failed_step="change_profile_picture",
                             error_code="avatar_bind_failed",
-                            avatar_update_status="failed")
+                            avatar_update_status="failed",
+                            ig_status=avatar_ig_status(exc))
                         self.store.step(
                             aid,
                             "аватарка не обновлена: avatar_update_status=failed · "
@@ -4348,7 +4358,8 @@ class Runner:
                             failed_step="change_profile_picture",
                             error_code=self._profile_failure_code(
                                 "change_profile_picture", avatar_status),
-                            avatar_update_status=avatar_status)
+                            avatar_update_status=avatar_status,
+                            ig_status=avatar_ig_status(exc))
                         self.store.step(
                             aid, f"аватарка не обновлена: {str(exc)[:160]}",
                             stage="profile", level="warn", job_id=jid)

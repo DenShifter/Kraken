@@ -1,6 +1,7 @@
 """Opt-in task HTTP/worker trace coverage and privacy regression tests."""
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import sys
@@ -14,7 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from kraken import http_log  # noqa: E402
+from kraken import http_log, ios_session, tls  # noqa: E402
 from kraken.store import DEFAULT_SETTINGS, Store  # noqa: E402
 
 
@@ -175,6 +176,12 @@ class HttpTraceTests(unittest.TestCase):
             self.assertEqual(neutral_row["timezone_source"],
                              "locale_country.default")
 
+    def test_cookie_redaction_keeps_following_json_header_separate(self):
+        malformed = 'Cookie=[REDACTED]"X-MID":"present"'
+        safe = http_log.mask_trace_text(malformed)
+        self.assertEqual(safe, 'Cookie=[REDACTED] "X-MID":"present"')
+        self.assertNotIn("cookie-value-secret", safe)
+
     def test_worker_trace_masks_bare_handles_and_email_addresses(self):
         http_log.set_trace_enabled(True)
         http_log.trace_event(
@@ -218,6 +225,9 @@ class HttpTraceTests(unittest.TestCase):
         self.assertEqual(row["request_id"], "trace-request-42")
         self.assertEqual(row["auth_mode"], "igt2")
         self.assertEqual(row["request_cookie_names"], ["csrftoken", "sessionid"])
+        self.assertTrue(row["wire_cookie_header_present"])
+        self.assertEqual(row["wire_cookie_names"], ["csrftoken", "sessionid"])
+        self.assertEqual(row["jar_cookie_names"], [])
         self.assertTrue(row["sessionid_cookie_present"])
         self.assertIn("UPLOAD-4242", row["upload_ids"])
         self.assertTrue(row["retry_context_present"])
@@ -230,6 +240,107 @@ class HttpTraceTests(unittest.TestCase):
                        "PERSONAL-USER-ID", "778899",
                        "URL-API-KEY-SECRET"):
             self.assertNotIn(secret, serialized)
+
+    def test_requests_response_hash_uses_pre_request_authorization_snapshot(self):
+        http_log.set_trace_enabled(True)
+        url = "https://i.instagram.com/api/v1/accounts/edit_profile/"
+        old_auth = ios_session.encode_token({
+            "ds_user_id": "123456", "sessionid": "old-request-session"})
+        new_auth = ios_session.encode_token({
+            "ds_user_id": "123456", "sessionid": "new-response-session"})
+        headers = {"Authorization": old_auth}
+
+        def request_callable():
+            # Model a transport that normalizes/mutates the caller's mapping.
+            headers["Authorization"] = new_auth
+            return SimpleNamespace(
+                status_code=403, url=url,
+                headers={"ig-set-authorization": new_auth},
+                text='{"status":"fail","message":"login_required"}')
+
+        http_log.trace_requests_call(
+            "POST", url, request_callable, headers=headers)
+        rows = [json.loads(line) for _level, line, _task_id in self.records]
+        request = next(row for row in rows if row["event"] == "http.request")
+        response = next(row for row in rows if row["event"] == "http.response")
+        state = next(item for item in response["response_set_header_states"]
+                     if item["header"] == "ig-set-authorization")
+        self.assertEqual(state["old_sha8"],
+                         hashlib.sha256(old_auth.encode()).hexdigest()[:8])
+        self.assertEqual(state["new_sha8"],
+                         hashlib.sha256(new_auth.encode()).hexdigest()[:8])
+        self.assertEqual(request["request_id"], response["request_id"])
+        serialized = "\n".join(line for _level, line, _task_id in self.records)
+        self.assertNotIn(old_auth, serialized)
+        self.assertNotIn(new_auth, serialized)
+        self.assertNotIn("old-request-session", serialized)
+        self.assertNotIn("new-response-session", serialized)
+
+    def test_ios_session_response_hash_uses_pre_request_authorization_snapshot(self):
+        http_log.set_trace_enabled(True)
+        url = "https://i.instagram.com/api/v1/accounts/edit_profile/"
+        old_auth = ios_session.encode_token({
+            "ds_user_id": "123456", "sessionid": "old-ios-request-session"})
+        new_auth = ios_session.encode_token({
+            "ds_user_id": "123456", "sessionid": "new-ios-response-session"})
+        raw = SimpleNamespace(
+            status_code=403, url=url, reason="Forbidden", http_version=2,
+            headers={"Content-Type": "application/json",
+                     "ig-set-authorization": new_auth},
+            content=b'{"status":"fail","message":"login_required"}',
+            text='{"status":"fail","message":"login_required"}',
+            encoding="utf-8")
+        session = tls.IosSession(proxy="http://127.0.0.1:1")
+
+        def respond(method, request_url, **kwargs):
+            self.assertEqual(method, "POST")
+            self.assertEqual(request_url, url)
+            wire_headers = kwargs["headers"]
+            self.assertEqual(wire_headers.get("Authorization"), old_auth)
+            # Simulate mutation by the transport after request bytes are chosen.
+            wire_headers["Authorization"] = new_auth
+            return raw
+
+        session._session.request = respond
+        try:
+            session.request("POST", url, headers={"Authorization": old_auth})
+        finally:
+            session.close()
+
+        rows = [json.loads(line) for _level, line, _task_id in self.records]
+        request = next(row for row in rows if row["event"] == "http.request")
+        response = next(row for row in rows if row["event"] == "http.response")
+        state = next(item for item in response["response_set_header_states"]
+                     if item["header"] == "ig-set-authorization")
+        self.assertEqual(state["old_sha8"],
+                         hashlib.sha256(old_auth.encode()).hexdigest()[:8])
+        self.assertEqual(state["new_sha8"],
+                         hashlib.sha256(new_auth.encode()).hexdigest()[:8])
+        self.assertEqual(request["request_id"], response["request_id"])
+        serialized = "\n".join(line for _level, line, _task_id in self.records)
+        self.assertNotIn(old_auth, serialized)
+        self.assertNotIn(new_auth, serialized)
+        self.assertNotIn("old-ios-request-session", serialized)
+        self.assertNotIn("new-ios-response-session", serialized)
+
+    def test_cookie_diagnostic_distinguishes_wire_header_from_cookie_jar(self):
+        http_log.set_trace_enabled(True)
+        jar = SimpleNamespace(get_dict=lambda: {
+            "sessionid": "JAR-SESSION-SECRET",
+            "csrftoken": "JAR-CSRF-SECRET",
+        })
+        http_log.trace_http_request(
+            "POST", "https://i.instagram.com/api/v1/example/",
+            headers={"Content-Type": "application/json"},
+            cookie_jar=jar, request_id="trace-cookie-source-split")
+        row = json.loads(self.records[-1][1])
+        self.assertFalse(row["wire_cookie_header_present"])
+        self.assertEqual(row["wire_cookie_names"], [])
+        self.assertEqual(row["jar_cookie_names"], ["csrftoken", "sessionid"])
+        self.assertEqual(row["request_cookie_names"], ["csrftoken", "sessionid"])
+        serialized = self.records[-1][1]
+        self.assertNotIn("JAR-SESSION-SECRET", serialized)
+        self.assertNotIn("JAR-CSRF-SECRET", serialized)
 
     def test_request_body_safe_values_normalize_serialized_booleans(self):
         http_log.set_trace_enabled(True)
@@ -285,6 +396,80 @@ class HttpTraceTests(unittest.TestCase):
         self.assertIn("/users/[REDACTED]/", row["error"])
         self.assertNotIn("PRIVATE-USER-123", row["error"])
         self.assertNotIn("PRIVATE-API-KEY", row["error"])
+
+    def test_rupload_response_logs_only_status_and_upload_id_match(self):
+        http_log.set_trace_enabled(True)
+        private_upload_id = "RUPLOAD-ID-PRIVATE-731"
+        headers = {"X-Instagram-Rupload-Params": json.dumps({
+            "upload_id": private_upload_id,
+        })}
+        self.assertEqual(http_log._request_upload_id(headers),
+                         private_upload_id)
+        line = http_log.trace_http_response(
+            "r-rupload-ok", "POST",
+            "https://i.instagram.com/rupload_igphoto/entity-name",
+            status=200, headers={"Content-Type": "application/json"},
+            request_upload_id=private_upload_id,
+            body=json.dumps({"status": "ok", "upload_id": private_upload_id}))
+        row = json.loads(line)
+        self.assertEqual(row["response_body_policy"],
+                         "rupload_ack_safe_summary")
+        self.assertEqual(row["response_body_summary"], {
+            "body_kind": "rupload_response", "status": "ok",
+            "upload_id_type": "string", "upload_id_matched": True,
+        })
+        self.assertNotIn(private_upload_id, line)
+
+        fail_line = http_log.trace_http_response(
+            "r-rupload-fail", "POST",
+            "https://i.instagram.com/rupload_igphoto/entity-name",
+            status=200, request_upload_id=private_upload_id,
+            body=json.dumps({"status": "fail",
+                             "upload_id": "DIFFERENT-PRIVATE-UPLOAD"}))
+        failed = json.loads(fail_line)
+        self.assertEqual(failed["response_body_summary"]["status"], "fail")
+        self.assertFalse(failed["response_body_summary"]["upload_id_matched"])
+        self.assertNotIn("DIFFERENT-PRIVATE-UPLOAD", fail_line)
+        self.assertEqual(self.records[-1][0], "warn")
+
+        hostile_status = http_log.rupload_response_summary(
+            {"status": "token=PRIVATE-STATUS-SECRET",
+             "upload_id": private_upload_id},
+            request_upload_id=private_upload_id)
+        self.assertEqual(hostile_status["status"], "other")
+        self.assertNotIn("PRIVATE-STATUS-SECRET", json.dumps(hostile_status))
+
+    def test_current_user_trace_includes_only_allowlisted_blocking_flags(self):
+        http_log.set_trace_enabled(True)
+        payload = {
+            "status": "ok",
+            "user": {
+                "pk": "CURRENT-USER-PRIVATE",
+                "username": "private-user-name",
+                "email": "private-user@example.test",
+                "blocked_by_viewer": True,
+                "is_blocked": False,
+                "is_daily_limit_blocking": 1,
+                "is_restricted_by_viewer": "true",
+                "unrelated_internal_flag": "private-value",
+            },
+        }
+        line = http_log.trace_http_response(
+            "r-current-user", "GET",
+            "https://i.instagram.com/api/v1/accounts/current_user/?edit=true",
+            status=200, body=json.dumps(payload))
+        row = json.loads(line)
+        summary = row["response_body_summary"]
+        self.assertEqual(row["response_body_policy"], "profile_values_omitted")
+        self.assertEqual(summary["blocking_flags"], {
+            "blocked_by_viewer": True,
+            "is_blocked": False,
+            "is_daily_limit_blocking": True,
+            "is_restricted_by_viewer": True,
+        })
+        for private_value in ("CURRENT-USER-PRIVATE", "private-user-name",
+                              "private-user@example.test", "private-value"):
+            self.assertNotIn(private_value, line)
 
     def test_success_json_is_schema_only_and_error_body_is_full_masked(self):
         http_log.set_trace_enabled(True)
@@ -499,6 +684,33 @@ class HttpTraceTests(unittest.TestCase):
                        "PRIVATE-SHBID-SECRET", "private-edit-user",
                        "private-edit-bio"):
             self.assertNotIn(secret, serialized)
+
+    def test_sso_routing_header_state_is_tristate_and_value_free(self):
+        http_log.set_trace_enabled(True)
+        url = "https://i.instagram.com/api/v1/accounts/edit_profile/"
+        cases = (
+            ("absent", {}, "absent", "unchanged"),
+            ("empty", {"ig-set-use-auth-header-for-sso": ""},
+             "empty", "empty_ignored_state_retained"),
+            ("present", {"x-ig-set-use-auth-header-for-sso": "1"},
+             "present", "updated"),
+        )
+        for label, headers, expected_state, expected_action in cases:
+            line = http_log.trace_http_response(
+                f"r-sso-state-{label}", "POST", url, status=400,
+                headers=headers,
+                body='{"status":"fail","message":"login_required"}')
+            row = json.loads(line)
+            states = {item["header"]: item for item in
+                      row["response_set_header_states"]}
+            name = ("x-ig-set-use-auth-header-for-sso"
+                    if label == "present" else
+                    "ig-set-use-auth-header-for-sso")
+            self.assertEqual(states[name]["state"], expected_state)
+            self.assertEqual(states[name]["state_action"], expected_action)
+            self.assertNotIn('"value"', line)
+            if label == "present":
+                self.assertNotIn('"1"', line)
 
     def test_ig_set_authorization_header_state_is_tristate_and_value_free(self):
         http_log.set_trace_enabled(True)

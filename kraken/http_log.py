@@ -146,6 +146,9 @@ _SECRET_FIELD_TEXT = re.compile(
 _COOKIE_FIELD_TEXT = re.compile(
     r"(?i)(?P<prefix>\b(?:cookie|set-cookie)\b[\"']?\s*[:=]\s*[\"']?)"
     r"[^\"\r\n]+")
+_COOKIE_JSON_JOIN = re.compile(
+    r"(?i)(?P<cookie>\bcookie\s*[:=]\s*\[REDACTED\])"
+    r"(?=\"[A-Za-z_][A-Za-z0-9_-]{0,63}\"\s*:)" )
 _URL_CREDENTIALS_TEXT = re.compile(
     r"(?i)(?P<prefix>\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
 _BEARER_TEXT = re.compile(r"(?i)\bBearer\s+[^\s,;\"'}]+")
@@ -325,7 +328,11 @@ def mask_trace_text(value, *, redact_values=()) -> str:
     text, _ = _TRACE_EMAIL_TEXT.subn("[REDACTED]", text)
     text, _ = _TRACE_HANDLE_TEXT.subn("@[REDACTED]", text)
     text = _replace_known_secrets(text, redact_values)
-    return _redact_embedded_urls(text, redact_values=redact_values)
+    text = _redact_embedded_urls(text, redact_values=redact_values)
+    # Repair a malformed concatenation left by a legacy ``Cookie=...`` plus
+    # JSON header dump; this is diagnostic punctuation only, never cookie data.
+    text = _COOKIE_JSON_JOIN.sub(r"\g<cookie> ", text)
+    return text
 
 
 # Необязательный кэш DNS входного gateway. Это не Exit IP; HTTP-логи не
@@ -655,10 +662,14 @@ _TRACE_SAFE_METADATA_KEYS = frozenset({
     "authorization_length", "authorization_sha8", "has_auth",
     "auth_mode", "primary_auth_mode", "fallback_auth_mode",
     "upload_auth_mode", "bind_auth_mode", "auth_mode_matched",
-    "fallback_reason", "igt2_refresh_required",
+    "fallback_reason", "fallback_auth_succeeded", "fallback_error_class",
+    "igt2_refresh_required", "sent_field_lengths",
     "has_cookie", "has_cookie_sessionid", "has_sessionid",
     "cookie_present", "cookie_names",
-    "request_cookie_names", "response_cookie_names", "user_field_states",
+    "request_cookie_names", "response_cookie_names", "wire_cookie_header_present",
+    "wire_cookie_names", "jar_cookie_names", "user_field_states",
+    "preserved_fields", "profile_edit_params", "profile_edit_param_keys",
+    "rupload_status", "upload_id_matched", "upload_id_type",
     "www_claim", "www_claim_kind", "www_claim_action",
     "fresh_www_claim_present", "www_claim_length",
     "www_claim_sha256_prefix", "fresh_www_claim_kind",
@@ -672,7 +683,7 @@ _TRACE_SAFE_METADATA_KEYS = frozenset({
     "changed", "final_task_status", "failed_step", "http_status",
     "error_code", "logout_reason", "logout_expectedness",
     "completed_steps", "skipped_steps", "requested_steps",
-    "avatar_update_status", "account_id", "account_status",
+    "avatar_update_status", "ig_status", "account_id", "account_status",
     "account_results", "has_x_fb_debug",
 })
 _TRACE_SAFE_BODY_FIELDS = frozenset({
@@ -685,8 +696,16 @@ _PROFILE_EDIT_FIELDS = (
     "username", "first_name", "full_name", "biography", "external_url",
     "email", "phone_number", "gender",
 )
+_CURRENT_USER_BLOCKING_FLAGS = (
+    "action_blocked", "blocked_by_viewer", "blocking", "has_blocked_viewer",
+    "is_action_blocked", "is_blocked", "is_blocked_by_viewer", "is_daily_limit_blocking",
+    "is_disabled", "is_restricted", "is_restricted_by_viewer", "is_spam", "is_suspended",
+    "is_user_blocked", "is_viewer_blocked", "restricted_by_viewer",
+    "restricting",
+)
 _EDIT_PROFILE_TRACE_FIELDS = frozenset(
-    _PROFILE_EDIT_FIELDS + ("_uid", "_uuid", "device_id"))
+    _PROFILE_EDIT_FIELDS + ("_uid", "_uuid", "device_id", "raw_text",
+                            "_csrftoken"))
 _RESPONSE_DIAGNOSTIC_FIELDS = (
     "status", "error_type", "message", "feedback_title",
     "feedback_message", "error_title",
@@ -717,6 +736,9 @@ _SET_AUTHORIZATION_HEADERS = (
 _SET_WWW_CLAIM_HEADERS = (
     "ig-set-www-claim", "x-ig-set-www-claim",
     "ig-www-claim", "x-ig-www-claim",
+)
+_SET_SSO_HEADERS = (
+    "ig-set-use-auth-header-for-sso", "x-ig-set-use-auth-header-for-sso",
 )
 _SET_IG_U_HEADERS = (
     "ig-set-ig-u-ds-user-id", "x-ig-set-ig-u-ds-user-id",
@@ -758,7 +780,8 @@ def _trace_safe_value(value, key: str = "", *, allow_field_names: bool = False):
                  or _TRACE_PRIVATE_JSON_KEY.search(low))):
         return "[REDACTED]"
     if isinstance(value, dict):
-        preserve_names = allow_field_names or low == "user_field_states"
+        preserve_names = allow_field_names or low in {
+            "user_field_states", "sent_field_lengths"}
         result = {}
         for name, item in value.items():
             clean_name = str(name)
@@ -832,8 +855,9 @@ _TASK_STEP_NAMES = frozenset({
 _TASK_ERROR_CODES = frozenset({
     "session_expired", "avatar_bind_failed", "avatar_update_failed",
     "avatar_missing", "avatar_unconfirmed", "bio_mismatch", "bio_failed",
-    "bio_unconfirmed", "profile_step_failed", "step_exception",
-    "http_error", "network_error", "task_setup_failed", "task_interrupted",
+    "bio_unconfirmed", "profile_contact_required", "profile_step_failed",
+    "step_exception", "http_error", "network_error", "task_setup_failed",
+    "task_interrupted",
     "no_work", "user_stopped", "task_timeout", "creative_missing",
     "task_error",
 })
@@ -842,6 +866,10 @@ _TASK_BIO_STATUSES = frozenset({
 })
 _TASK_AVATAR_STATUSES = frozenset({
     "succeeded", "failed", "unconfirmed", "skipped", "mixed",
+})
+_TASK_IG_STATUSES = frozenset({
+    "ok", "fail", "error", "success", "other", "missing", "not_sent",
+    "mixed",
 })
 _TASK_LOGOUT_EXPECTEDNESS = frozenset({"expected", "unexpected", "unknown"})
 
@@ -870,6 +898,13 @@ def _safe_task_steps(value):
 def _safe_task_error_code(value):
     value = str(value or "").strip().lower()
     return value if value in _TASK_ERROR_CODES else ("task_error" if value else None)
+
+
+def _safe_task_ig_status(value):
+    value = str(value or "").strip().lower()
+    if not value:
+        return None
+    return value if value in _TASK_IG_STATUSES else "other"
 
 
 def _safe_task_int(value, *, minimum=None, maximum=None):
@@ -913,6 +948,7 @@ def sanitize_task_result(value) -> dict:
             str(value.get("bio_update_status") or "").strip().lower()
             if str(value.get("bio_update_status") or "").strip().lower()
             in _TASK_BIO_STATUSES else None),
+        "ig_status": _safe_task_ig_status(value.get("ig_status")),
     }
     account_results = value.get("account_results")
     safe_accounts = []
@@ -935,7 +971,7 @@ def sanitize_task_result(value) -> dict:
                     "failed_step", "http_status", "error_code",
                     "logout_reason", "logout_expectedness", "completed_steps",
                     "skipped_steps", "requested_steps", "avatar_update_status",
-                    "bio_update_status")},
+                    "bio_update_status", "ig_status")},
             })
     out["account_results"] = safe_accounts
     return out
@@ -948,6 +984,7 @@ def task_error_metadata(exc, *, failed_step=None, error_code=None,
     seen = set()
     http_status = None
     logout_reason = None
+    contact_required = False
     while pending and len(seen) < 32:
         current = pending.pop(0)
         if current is None or id(current) in seen:
@@ -968,23 +1005,36 @@ def task_error_metadata(exc, *, failed_step=None, error_code=None,
                         getattr(candidate, attr, None), minimum=0, maximum=999)
                     if logout_reason is not None:
                         break
-            if logout_reason is None and candidate is response:
+            if candidate is response:
                 try:
                     payload = response.json()
                 except Exception:  # noqa: BLE001
                     payload = _json_parse(getattr(response, "text", ""))
-                found, raw_reason = _find_json_field(payload, "logout_reason")
-                if found:
-                    logout_reason = _safe_task_int(
-                        raw_reason, minimum=0, maximum=999)
+                body = str(getattr(response, "text", "") or "")
+                response_url = str(getattr(response, "url", "") or "")
+                if not response_url:
+                    response_url = str(
+                        getattr(current, "_kraken_endpoint", "") or "")
+                status = _safe_task_int(
+                    getattr(response, "status_code", None),
+                    minimum=100, maximum=599)
+                if (status == 400 and is_profile_edit_url(response_url)
+                        and profile_contact_required(
+                            payload if payload is not None else body)):
+                    contact_required = True
                 if logout_reason is None:
-                    body = str(getattr(response, "text", "") or "")
-                    match = re.search(
-                        r"[\"']?logout_reason[\"']?\s*[:=]\s*[\"']?(\d+)",
-                        body, re.IGNORECASE)
-                    if match:
+                    found, raw_reason = _find_json_field(
+                        payload, "logout_reason")
+                    if found:
                         logout_reason = _safe_task_int(
-                            match.group(1), minimum=0, maximum=999)
+                            raw_reason, minimum=0, maximum=999)
+                    if logout_reason is None:
+                        match = re.search(
+                            r"[\"']?logout_reason[\"']?\s*[:=]\s*"
+                            r"[\"']?(\d+)", body, re.IGNORECASE)
+                        if match:
+                            logout_reason = _safe_task_int(
+                                match.group(1), minimum=0, maximum=999)
         for name in ("raw", "__cause__", "__context__"):
             try:
                 nested = getattr(current, name, None)
@@ -993,7 +1043,8 @@ def task_error_metadata(exc, *, failed_step=None, error_code=None,
             if nested is not None and id(nested) not in seen:
                 pending.append(nested)
 
-    code = _safe_task_error_code(error_code)
+    code = ("profile_contact_required" if contact_required
+            else _safe_task_error_code(error_code))
     expectedness = None
     if session_expired:
         expectedness = "expected" if logout_reason == 2 else "unknown"
@@ -1035,6 +1086,8 @@ def format_task_final_line(result) -> str:
                        ("bio", "bio_update_status")):
         if safe[key]:
             parts.append(f"{label}_update_status={safe[key]}")
+    if safe["ig_status"]:
+        parts.append(f"ig_status={safe['ig_status']}")
     context = f" ({', '.join(parts)})" if parts else ""
     return f"задание завершено: {safe['final_task_status']}{context}"
 
@@ -1047,6 +1100,8 @@ def trace_task_final_result(task_id: int, result) -> str:
 
 def trace_edit_profile_fields(*, stage: str = "request",
                               requested_fields=(), sent_fields=(),
+                              sent_field_lengths=None,
+                              preserved_fields=(), profile_edit_params=(),
                               skipped_missing_fields=(),
                               name_source: str = "missing",
                               bio_update_status: str = "",
@@ -1083,10 +1138,22 @@ def trace_edit_profile_fields(*, stage: str = "request",
     fields = {
         "requested_fields": field_names(requested_fields),
         "sent_fields": field_names(sent_fields),
+        "preserved_fields": field_names(preserved_fields),
+        "profile_edit_params": field_names(profile_edit_params),
         "skipped_missing_fields": field_names(skipped_missing_fields),
         "changed_fields": field_names(changed_fields),
         "name_source": source,
     }
+    if sent_field_lengths is not None:
+        safe_lengths = {}
+        if isinstance(sent_field_lengths, dict):
+            for raw_name, value in sent_field_lengths.items():
+                name = str(raw_name or "").strip().lower()
+                if (name in _EDIT_PROFILE_TRACE_FIELDS
+                        and isinstance(value, int)
+                        and not isinstance(value, bool) and value >= 0):
+                    safe_lengths[name] = value
+        fields["sent_field_lengths"] = safe_lengths
     status = str(bio_update_status or "").strip().lower()
     if status in {"updated", "unconfirmed", "mismatch", "failed"}:
         fields["bio_update_status"] = status
@@ -1382,6 +1449,19 @@ def _authorization_stub(value) -> bool:
         r"(?i)(?:Bearer(?:[ \t]+IGT:2:?)?|IGT:2:?)", text))
 
 
+def _request_upload_id(headers) -> str:
+    """Read an outbound rupload ID for boolean response correlation only."""
+    raw = _header_value(headers, "X-Instagram-Rupload-Params")
+    if not raw:
+        return ""
+    try:
+        params = json.loads(raw)
+    except (TypeError, ValueError):
+        return ""
+    value = params.get("upload_id") if isinstance(params, dict) else None
+    return value if isinstance(value, str) else ""
+
+
 def _safe_request_headers(headers, cookie_names: list[str]) -> dict:
     names = []
     values = {}
@@ -1504,7 +1584,8 @@ def response_set_header_states(headers, *, authorization_before=None) -> list[di
     old_length = len(previous) if _is_valid_ig_authorization(previous) else None
     old_sha8 = _authorization_sha8(previous)
     result = []
-    for name in (*_SET_AUTHORIZATION_HEADERS, *_SET_IG_U_HEADERS):
+    for name in (*_SET_AUTHORIZATION_HEADERS, *_SET_IG_U_HEADERS,
+                 *_SET_SSO_HEADERS):
         if name in _SET_AUTHORIZATION_HEADERS:
             present = name in raw_values
             value = raw_values.get(name, "").strip()
@@ -1608,7 +1689,8 @@ def is_edit_profile_url(url: str) -> bool:
     try:
         parsed = urlsplit(str(url or ""))
         path = (parsed.path or "").lower().rstrip("/")
-        return path.endswith("/accounts/edit_profile")
+        return (path.endswith("/accounts/edit_profile")
+                or path.endswith("/accounts/set_biography"))
     except Exception:  # noqa: BLE001
         return False
 
@@ -1655,6 +1737,70 @@ def _find_json_field(payload, wanted: str) -> tuple[bool, object]:
             if found:
                 return True, item
     return False, None
+
+
+def profile_contact_required(body) -> bool:
+    """Recognize Instagram's explicit email/confirmed-phone profile blocker."""
+    payload = _json_parse(body)
+    source = (json.dumps(payload, ensure_ascii=False, default=str)
+              if payload is not None else str(body or ""))
+    normalized = " ".join(source.lower().split())
+    return "you need an email or confirmed phone number" in normalized
+
+
+def rupload_response_summary(body, *, request_upload_id=None) -> dict:
+    """Summarize avatar rupload acknowledgements without exposing upload IDs."""
+    payload = _json_parse(body)
+    if not isinstance(payload, dict):
+        payload = {}
+    status_value = str(payload.get("status") or "").strip().lower()
+    status = (status_value if status_value in {"ok", "fail", "error", "success"}
+              else "missing" if not status_value else "other")
+    returned_id = payload.get("upload_id")
+    if "upload_id" not in payload or returned_id is None or returned_id == "":
+        upload_id_type = "missing"
+    elif isinstance(returned_id, bool):
+        upload_id_type = "boolean"
+    elif isinstance(returned_id, str):
+        upload_id_type = "string"
+    elif isinstance(returned_id, (int, float)):
+        upload_id_type = "number"
+    else:
+        upload_id_type = "other"
+    expected = str(request_upload_id or "")
+    return {
+        "body_kind": "rupload_response",
+        "status": status,
+        "upload_id_type": upload_id_type,
+        "upload_id_matched": bool(
+            expected and isinstance(returned_id, str)
+            and returned_id == expected),
+    }
+
+
+def current_user_blocking_flags(body) -> dict:
+    """Return only allowlisted boolean block/restriction flags from ``user``."""
+    payload = _json_parse(body)
+    user = payload.get("user") if isinstance(payload, dict) else None
+    if not isinstance(user, dict):
+        return {}
+    flags = {}
+    for name in _CURRENT_USER_BLOCKING_FLAGS:
+        if name not in user:
+            continue
+        value = user[name]
+        if isinstance(value, bool):
+            flags[name] = value
+        elif isinstance(value, int) and value in (0, 1):
+            flags[name] = bool(value)
+        elif isinstance(value, str) and value.strip().lower() in {
+                "true", "false", "1", "0"}:
+            flags[name] = value.strip().lower() in {"true", "1"}
+        else:
+            # Preserve the fact that the server returned a non-boolean type,
+            # without serializing arbitrary response data.
+            flags[name] = "non_boolean"
+    return flags
 
 
 def _safe_response_diagnostic_value(value, *, max_length: int = 180):
@@ -1846,6 +1992,10 @@ def response_diagnostics_summary(body, *, url: str = "",
         result[name] = value if found else None
         if found and value is not None and str(value).strip():
             has_safe_diagnostic = True
+    if edit_profile_error and profile_contact_required(payload):
+        # This is an account-profile validation blocker, not evidence of an
+        # expired session. Emit a fixed code, never the server-supplied text.
+        result["error_code"] = "profile_contact_required"
     # A logout marker can trigger safe-diagnostic handling, but is not itself
     # emitted. Avoid returning an empty object when no allowlisted detail exists.
     if not edit_profile_error and not has_safe_diagnostic:
@@ -1988,10 +2138,20 @@ def trace_http_request(method: str, url: str, *, headers=None,
     rid = str(request_id or _trace_request_id())
     cookie_names = _cookie_names_from_sources(
         headers, cookies, cookie_jar, url=url)
+    wire_cookie_header_present = bool(_header_value(headers, "Cookie"))
+    wire_cookie_names = _cookie_names_from_sources(headers, url=url)
+    jar_cookie_names = _cookie_names_from_sources(
+        {}, cookies, cookie_jar, url=url)
     safe_headers = _safe_request_headers(headers, cookie_names)
     shape = _request_body_shape(
         data=data, json_body=json_body, content=content, params=params,
         headers=headers)
+    if is_profile_edit_url(url):
+        allowed_profile_params = _EDIT_PROFILE_TRACE_FIELDS
+        shape["profile_edit_params"] = [
+            str(key).strip().lower()
+            for key in shape.get("request_body_keys") or ()
+            if str(key).strip().lower() in allowed_profile_params]
     proxy_label = _proxy_label(proxy, exit_ip) if proxy else ""
     return trace_event(
         "http.request", task_id=task_id, level="info",
@@ -2001,12 +2161,16 @@ def trace_http_request(method: str, url: str, *, headers=None,
         proxy=proxy_label or None,
         exit_ip=_normalize_exit_ip(exit_ip) or None,
         elapsed_ms=elapsed_ms,
+        wire_cookie_header_present=wire_cookie_header_present,
+        wire_cookie_names=wire_cookie_names,
+        jar_cookie_names=jar_cookie_names,
         **safe_headers, **shape)
 
 
 def trace_http_response(request_id: str, method: str, requested_url: str, *,
                         status: int = 0, final_url: str = "", headers=None,
-                        authorization_before: str = "", body=None,
+                        authorization_before: str = "", request_upload_id: str = "",
+                        body=None,
                         http_version=None, elapsed_ms=None,
                         error: str = "", task_id: int | None = None,
                         redact_values=()) -> str:
@@ -2024,6 +2188,10 @@ def trace_http_response(request_id: str, method: str, requested_url: str, *,
                        or is_profile_edit_url(requested_url))
     is_avatar_bind = (is_change_profile_picture_url(response_url)
                       or is_change_profile_picture_url(requested_url))
+    is_photo_rupload = ("/rupload_igphoto/" in response_url.lower()
+                        or "/rupload_igphoto/" in requested_url.lower())
+    current_user_path = urlsplit(response_url).path.lower().rstrip("/")
+    is_current_user = current_user_path.endswith("/accounts/current_user")
     payload = _json_parse(body_text)
     semantic_error = False
     if isinstance(payload, dict):
@@ -2061,7 +2229,14 @@ def trace_http_response(request_id: str, method: str, requested_url: str, *,
     }
     if response_diagnostics is not None:
         fields["response_diagnostics"] = response_diagnostics
-    if is_avatar_bind:
+    if is_current_user:
+        current_user_summary = profile_edit_response_summary(
+            body_text, url=response_url, http_status=status_code)
+        current_user_summary["blocking_flags"] = current_user_blocking_flags(
+            payload)
+        fields["response_body_summary"] = current_user_summary
+        fields["response_body_policy"] = "profile_values_omitted"
+    elif is_avatar_bind:
         avatar_url = (response_url
                       if is_change_profile_picture_url(response_url)
                       else requested_url)
@@ -2074,6 +2249,11 @@ def trace_http_response(request_id: str, method: str, requested_url: str, *,
         fields["response_body_summary"] = profile_edit_response_summary(
             body_text, url=profile_url, http_status=status_code)
         fields["response_body_policy"] = "profile_values_omitted"
+    elif is_photo_rupload:
+        fields["response_body_summary"] = rupload_response_summary(
+            body_text, request_upload_id=request_upload_id
+            or _request_upload_id(headers))
+        fields["response_body_policy"] = "rupload_ack_safe_summary"
     elif is_error:
         # No maximum length here: the trace file and trace task_log are full
         # diagnostic sinks, unlike the UI-oriented detail logger.
@@ -2113,6 +2293,9 @@ def trace_requests_call(method: str, url: str, request_callable, *,
     if not _TRACE_ENABLED:
         return request_callable()
     request_id = f"requests-{_trace_request_id()}"
+    # Capture before invoking the callable: it may mutate the caller's header
+    # mapping after the outbound trace has been written.
+    authorization_before = _header_value(headers, "Authorization")
     try:
         trace_http_request(
             method, url, headers=headers, params=params, data=data,
@@ -2144,7 +2327,7 @@ def trace_requests_call(method: str, url: str, request_callable, *,
             status=getattr(response, "status_code", 0),
             final_url=getattr(response, "url", "") or url,
             headers=getattr(response, "headers", {}) or {},
-            authorization_before=_header_value(headers, "Authorization"),
+            authorization_before=authorization_before,
             body=body, elapsed_ms=elapsed_ms,
             task_id=task_id, redact_values=redact_values)
     except Exception as exc:  # noqa: BLE001
@@ -2256,7 +2439,7 @@ def record(method: str, url: str, proxy: str = "", status: int = 0,
             safe_states = []
             allowed_set_headers = frozenset(
                 (*_SET_AUTHORIZATION_HEADERS, *_SET_IG_U_HEADERS,
-                 *_SET_WWW_CLAIM_HEADERS))
+                 *_SET_SSO_HEADERS, *_SET_WWW_CLAIM_HEADERS))
             claim_set_headers = frozenset(_SET_WWW_CLAIM_HEADERS)
             for row in set_header_states:
                 if not isinstance(row, dict):

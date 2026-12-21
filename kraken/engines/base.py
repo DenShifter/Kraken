@@ -642,6 +642,24 @@ def classify_exception(exc: Exception) -> EngineError:
         status = int(getattr(response, "status_code", 0) or 0)
         body = str(getattr(response, "text", "") or "")
         low = f"{exc} {body}".lower()
+        response_url = str(getattr(response, "url", "")
+                           or getattr(exc, "_kraken_endpoint", "") or "")
+        if status == 400:
+            try:
+                from .. import http_log
+                contact_required = (
+                    http_log.is_profile_edit_url(response_url)
+                    and http_log.profile_contact_required(body))
+            except Exception:  # noqa: BLE001
+                contact_required = False
+            if contact_required:
+                error = EngineError(
+                    "Instagram requires an email address or confirmed phone "
+                    "number before this profile edit can be accepted.",
+                    ErrorKind.UNKNOWN, retryable=False, raw=exc,
+                    short="profile_contact_required")
+                error._kraken_task_error_code = "profile_contact_required"
+                return error
         # прокси: 407 и явные отказы туннеля
         if status == 407 or any(m in low for m in (
                 "response 407", "407 proxy authentication required",

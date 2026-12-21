@@ -13,7 +13,7 @@ from requests.structures import CaseInsensitiveDict
 
 from kraken import http_log, ios_session, tls
 from kraken.engines.api_engine import ApiEngine
-from kraken.engines.base import EngineError, ErrorKind
+from kraken.engines.base import EngineError, ErrorKind, classify_exception
 from kraken.store import Store
 
 
@@ -151,11 +151,18 @@ class AuthModeFallbackTests(unittest.TestCase):
         def respond(method, url, kwargs):
             if method == "GET" and "/accounts/current_user/" in url:
                 return FakeResponse(
-                    200, {"user": dict(profile)}, headers=LIVE_HEADERS, url=url)
-            if method == "POST" and "/accounts/edit_profile/" in url:
+                    200, {"status": "ok", "user": dict(profile)},
+                    headers=LIVE_HEADERS, url=url)
+            if (method == "POST" and any(
+                    path in url for path in ("/accounts/edit_profile/",
+                                             "/accounts/set_biography/"))):
                 payload = signed_body({"kwargs": kwargs})
                 posted_payloads.append(payload)
-                body = post_body(payload) if callable(post_body) else post_body
+                callback_payload = dict(payload)
+                if "raw_text" in payload:
+                    callback_payload.setdefault("biography", payload["raw_text"])
+                body = (post_body(callback_payload) if callable(post_body)
+                        else post_body)
                 return FakeResponse(200, body, url=url)
             self.fail(f"unexpected profile edit request: {method} {url}")
 
@@ -188,7 +195,9 @@ class AuthModeFallbackTests(unittest.TestCase):
             nonlocal posts
             if method == "GET":
                 return self._profile_response(url)
-            if method == "POST" and "/accounts/edit_profile/" in url:
+            if (method == "POST" and "/accounts/" in url
+                    and url.endswith(("/accounts/edit_profile/",
+                                      "/accounts/set_biography/"))):
                 posts += 1
                 if posts == 1:
                     return FakeResponse(
@@ -256,7 +265,9 @@ class AuthModeFallbackTests(unittest.TestCase):
             nonlocal posts
             if method == "GET":
                 return self._profile_response(url)
-            if method == "POST" and "/accounts/edit_profile/" in url:
+            if (method == "POST" and "/accounts/" in url
+                    and url.endswith(("/accounts/edit_profile/",
+                                      "/accounts/set_biography/"))):
                 posts += 1
                 return FakeResponse(
                     403, {"status": "fail", "message": "login_required"},
@@ -303,7 +314,9 @@ class AuthModeFallbackTests(unittest.TestCase):
             nonlocal posts
             if method == "GET":
                 return self._profile_response(url)
-            if method == "POST" and "/accounts/edit_profile/" in url:
+            if (method == "POST" and "/accounts/" in url
+                    and url.endswith(("/accounts/edit_profile/",
+                                      "/accounts/set_biography/"))):
                 posts += 1
                 return FakeResponse(
                     403, {"status": "fail", "message": "login_required"},
@@ -342,7 +355,9 @@ class AuthModeFallbackTests(unittest.TestCase):
             nonlocal posts
             if method == "GET":
                 return self._profile_response(url)
-            if method == "POST" and "/accounts/edit_profile/" in url:
+            if (method == "POST" and "/accounts/" in url
+                    and url.endswith(("/accounts/edit_profile/",
+                                      "/accounts/set_biography/"))):
                 posts += 1
                 return FakeResponse(
                     400, {"status": "fail", "message": "invalid form"},
@@ -366,6 +381,116 @@ class AuthModeFallbackTests(unittest.TestCase):
             json.loads(line).get("event", "").startswith("auth_mode_fallback_")
             for line in records))
 
+    def test_cookie_validation_400_is_auth_success_and_persists_400_response_state(self):
+        refreshed_token = ios_session.extract_token(ios_session.encode_token({
+            "ds_user_id": USER_ID,
+            "sessionid": "123456:" + ("x" * 78),
+        }))
+        self.assertEqual(len(refreshed_token), 177)
+        client_ref = {}
+        posts = 0
+        records = self._enable_trace(self)
+
+        def respond(method, url, _kwargs):
+            nonlocal posts
+            if method == "GET" and "/accounts/current_user/" in url:
+                return self._profile_response(url)
+            if method == "POST" and "/accounts/set_biography/" in url:
+                posts += 1
+                if posts == 1:
+                    return FakeResponse(
+                        403, {"status": "fail", "message": "login_required"},
+                        headers={
+                            "ig-set-authorization": "Bearer IGT:2:",
+                            "ig-set-ig-u-ds-user-id": USER_ID,
+                            "ig-set-ig-u-rur": "RVA,403",
+                        }, url=url)
+                current = client_ref["client"]
+                # The 13-byte auth stub from the IGT:2 403 was ignored.
+                self.assertEqual(current.headers["Authorization"],
+                                 current._kraken_initial_auth_for_test)
+                return FakeResponse(
+                    400,
+                    {"status": "fail", "message":
+                     '{"errors":["You need an email or confirmed phone number."]}'},
+                    headers={
+                        "ig-set-authorization": refreshed_token,
+                        "ig-set-ig-u-ds-user-id": USER_ID,
+                        "ig-set-ig-u-rur": "RVA,400",
+                        "ig-set-ig-u-shbid": "",
+                        "ig-set-ig-u-shbts": "",
+                        "ig-set-ig-u-ig-direct-region-hint": "",
+                        "ig-set-use-auth-header-for-sso": "1",
+                    }, url=url)
+            self.fail(f"unexpected auth fallback request: {method} {url}")
+
+        client, private, account_id, old_token, session_file = self._make_client(
+            respond, with_sessionid=True, name="fallback-validation-400")
+        client_ref["client"] = client
+        client._kraken_initial_auth_for_test = old_token
+        prior_routing = {
+            "shbid": "SHBID-OLD", "shbts": "SHBTS-OLD",
+            "direct_region_hint": "DEU-OLD",
+        }
+        client.state.update(prior_routing)
+
+        with self.assertRaises(tls.NativeHttpError) as raised:
+            client.account_edit(biography="new bio")
+
+        self.assertEqual(raised.exception.response.status_code, 400)
+        self.assertEqual(posts, 2)
+        self.assertEqual([call["method"] for call in private.calls],
+                         ["GET", "POST", "POST"])
+        self.assertEqual(client.headers["Authorization"], refreshed_token)
+        self.assertEqual(client.state["authorization"], refreshed_token)
+        self.assertEqual(client.account["ios_token"], refreshed_token)
+        self.assertEqual(client.headers["ig-u-ds-user-id"], USER_ID)
+        self.assertEqual(client.state["ds_user_id"], USER_ID)
+        self.assertEqual(client.headers["ig-u-rur"], "RVA,400")
+        self.assertEqual(client.state["rur"], "RVA,400")
+        for key, value in prior_routing.items():
+            self.assertEqual(client.state[key], value)
+        row = self.store.account(account_id)
+        self.assertEqual(row["ios_token"], refreshed_token)
+        saved_meta = json.loads(row["ios_meta_json"])
+        self.assertEqual(saved_meta["authorization"], refreshed_token)
+        self.assertEqual(saved_meta["ds_user_id"], USER_ID)
+        self.assertEqual(saved_meta["rur"], "RVA,400")
+        self.assertTrue(saved_meta["igt2_needs_refresh"])
+        saved_session = json.loads(session_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved_session["authorization"], refreshed_token)
+        self.assertTrue(saved_session["igt2_needs_refresh"])
+        self.assertTrue(client._kraken_igt2_refresh_required)
+        self.assertFalse(client._kraken_profile_changes_stopped)
+
+        failed = next(json.loads(line) for line in records
+                      if json.loads(line).get("event")
+                      == "auth_mode_fallback_failed")
+        self.assertEqual(failed["http_status"], 400)
+        self.assertEqual(failed["fallback_reason"],
+                         "cookie_validation_http_400")
+        self.assertEqual(failed["fallback_error_class"], "validation_error")
+        self.assertTrue(failed["fallback_auth_succeeded"])
+        self.assertTrue(failed["igt2_refresh_required"])
+        self.assertFalse(any("Bearer" in line or SESSIONID in line
+                             or "x" * 78 in line for line in records))
+
+        states = {item["header"]: item
+                  for item in http_log.response_set_header_states(
+                      raised.exception.response.headers,
+                      authorization_before=old_token)}
+        self.assertEqual(states["ig-set-authorization"]["state"],
+                         "present(len=177)")
+        self.assertEqual(states["ig-set-authorization"]["state_action"],
+                         "updated")
+        self.assertEqual(states["ig-set-use-auth-header-for-sso"]["state"],
+                         "present")
+        for header_name in (
+                "ig-set-ig-u-shbid", "ig-set-ig-u-shbts",
+                "ig-set-ig-u-ig-direct-region-hint"):
+            self.assertEqual(states[header_name]["state_action"],
+                             "empty_ignored_state_retained")
+
     def _avatar_responder(self, profile_status):
         profile_posts = 0
 
@@ -385,8 +510,7 @@ class AuthModeFallbackTests(unittest.TestCase):
                     if profile_status == 403:
                         return FakeResponse(
                             403,
-                            {"status": "fail", "message": "login_required",
-                             "logout_reason": 2},
+                            {"status": "fail", "message": "login_required"},
                             url=url)
                     return FakeResponse(
                         400, {"status": "fail", "message": "invalid avatar"},
@@ -411,39 +535,46 @@ class AuthModeFallbackTests(unittest.TestCase):
                 auth_mode=auth_mode)
         return result, client, private, account_id, old_token, session_file
 
-    def test_ios_avatar_flow_uses_one_verified_profile_fallback_and_preserves_state(self):
-        records = self._enable_trace(self)
-        result, client, private, account_id, old_token, session_file = (
-            self._run_avatar_change(
-                profile_status=403, name="avatar-fallback-success",
-                auth_mode="igt2"))
+    def test_ios_avatar_login_required_403_does_not_retry_or_switch_auth_mode(self):
+        from kraken import ios_avatar
 
-        self.assertTrue(result["ok"], result)
+        records = self._enable_trace(self)
+        client, private, account_id, old_token, session_file = self._make_client(
+            self._avatar_responder(403), with_sessionid=True,
+            name="avatar-login-required-no-retry")
+        source = self.root / "avatar-login-required-no-retry.png"
+        source.write_bytes(b"test image placeholder")
+        with patch("kraken.ios_avatar._image_bytes",
+                   return_value=(b"binary-jpeg", "image/jpeg")), \
+                patch("kraken.tls.time.sleep", return_value=None):
+            with self.assertRaises(tls.NativeHttpError) as raised:
+                ios_avatar.set_profile_picture(
+                    client, source, dump=False, raise_native_http_errors=True,
+                    auth_mode="igt2")
+
+        self.assertEqual(raised.exception.response.status_code, 403)
         calls = private.calls
         self.assertEqual([call["method"] for call in calls],
-                         ["GET", "POST", "POST", "POST"])
+                         ["GET", "POST", "POST"])
         self.assertIn("/rupload_igphoto/", calls[1]["url"])
-        self.assertTrue(calls[1]["headers"].get("Authorization", "")
-                        .startswith("Bearer IGT:2:"))
-        self.assertEqual(calls[1]["headers"].get("Cookie", ""), "")
         self.assertIn("/change_profile_picture/", calls[2]["url"])
         self.assertTrue(calls[2]["headers"].get("Authorization", "")
                         .startswith("Bearer IGT:2:"))
         self.assertEqual(calls[2]["headers"].get("Cookie", ""), "")
-        self.assertIn("sessionid=" + SESSIONID,
-                      calls[3]["headers"].get("Cookie", ""))
-        self.assertEqual(calls[3]["headers"].get("Authorization", ""), "")
         self.assertEqual(self.store.account(account_id)["ios_token"], old_token)
         self.assertEqual(client.headers["Authorization"], old_token)
         self.assertEqual(client._route_cookie_values()["sessionid"], SESSIONID)
         self.assertEqual(json.loads(session_file.read_text(
             encoding="utf-8"))["authorization"], old_token)
-        self.assertTrue(client.state["igt2_needs_refresh"])
-        self.assertTrue(any(
-            json.loads(line).get("event") == "auth_mode_fallback_succeeded"
+        self.assertNotIn("igt2_needs_refresh", client.state)
+        self.assertFalse(any(
+            json.loads(line).get("event") in {
+                "auth_mode_fallback_succeeded", "avatar_bind_fallback"}
             for line in records))
+        self.assertEqual(client._kraken_last_avatar_bind_auth_metadata[
+            "bind_auth_mode"], "igt2")
 
-    def test_ios_avatar_igt2_bind_keeps_jar_for_one_verified_cookie_fallback(self):
+    def test_ios_avatar_igt2_login_required_keeps_native_jar_without_retry(self):
         from kraken import ios_avatar
 
         bind_posts = 0
@@ -461,26 +592,23 @@ class AuthModeFallbackTests(unittest.TestCase):
                     url=url)
             if method == "POST" and "/change_profile_picture/" in url:
                 bind_posts += 1
-                if bind_posts == 1:
-                    return FakeResponse(403, {
-                        "status": "fail", "message": "login_required",
-                        "logout_reason": 2}, url=url)
-                return FakeResponse(200, {"status": "ok"}, url=url)
+                return FakeResponse(403, {
+                    "status": "fail", "message": "login_required"}, url=url)
             self.fail(f"unexpected request: {method} {url}")
 
         records = self._enable_trace(self)
         client, private, _account_id, _token, _session_file = self._make_client(
-            respond, with_sessionid=False, name="avatar-jar-only")
+            respond, with_sessionid=False, name="avatar-jar-no-retry")
         for cookie_name, value in (
                 ("sessionid", SESSIONID), ("ds_user_id", USER_ID),
                 ("mid", "MID-NATIVE"), ("rur", "RVA,NATIVE")):
             private.cookies.set(cookie_name, value,
                                 domain=".instagram.com", path="/")
-        source = self.root / "avatar-jar-only.png"
+        source = self.root / "avatar-jar-no-retry.png"
 
         def inject_non_native_bind_cookies(_seconds):
-            # Add web-only cookies after rupload so change_profile_picture's
-            # own IGT:2 cookie policy must prune them before the bind request.
+            # Verify the native IGT:2 path prunes browser-only cookies before
+            # the one bind attempt; there is deliberately no Cookie retry.
             private.cookies.set("csrftoken", "bind-web-csrf",
                                 domain=".instagram.com", path="/")
             private.cookies.set("ig_did", "bind-web-device",
@@ -491,15 +619,16 @@ class AuthModeFallbackTests(unittest.TestCase):
                 patch("kraken.ios_avatar.time.sleep",
                       side_effect=inject_non_native_bind_cookies), \
                 patch("kraken.ios_avatar.random.uniform", return_value=0):
-            result = ios_avatar.set_profile_picture(
-                client, source, dump=False, raise_native_http_errors=True,
-                auth_mode="igt2")
+            with self.assertRaises(tls.NativeHttpError) as raised:
+                ios_avatar.set_profile_picture(
+                    client, source, dump=False, raise_native_http_errors=True,
+                    auth_mode="igt2")
 
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(bind_posts, 2)
+        self.assertEqual(raised.exception.response.status_code, 403)
+        self.assertEqual(bind_posts, 1)
         self.assertEqual([call["method"] for call in private.calls],
-                         ["GET", "POST", "POST", "POST"])
-        upload, primary_bind, cookie_fallback = private.calls[1:]
+                         ["GET", "POST", "POST"])
+        upload, primary_bind = private.calls[1:]
         self.assertTrue(upload["headers"].get("Authorization", "")
                         .startswith("Bearer IGT:2:"))
         self.assertEqual(upload["headers"].get("Cookie", ""), "")
@@ -511,19 +640,12 @@ class AuthModeFallbackTests(unittest.TestCase):
             {"sessionid", "ds_user_id", "mid", "rur"})
         self.assertNotIn("csrftoken", primary_bind["cookies_at_request"])
         self.assertNotIn("ig_did", primary_bind["cookies_at_request"])
-        self.assertEqual(cookie_fallback["headers"].get("Authorization", ""), "")
-        self.assertIn("sessionid", {
-            part.partition("=")[0].strip().lower()
-            for part in cookie_fallback["headers"].get("Cookie", "").split(";")
-            if part.partition("=")[2].strip()
-        })
         self.assertEqual(private.cookies.get_dict().get("sessionid"), SESSIONID)
         self.assertEqual(client._route_cookie_values().get("sessionid"), SESSIONID)
         events = [json.loads(line) for line in records]
-        fallback = [row for row in events
-                    if row.get("event") == "auth_mode_fallback_succeeded"]
-        self.assertEqual(len(fallback), 1)
-        self.assertTrue(fallback[0]["sessionid_cookie_present"])
+        self.assertFalse(any(row.get("event") in {
+            "auth_mode_fallback_succeeded", "avatar_bind_fallback"
+        } for row in events))
 
     def test_ios_avatar_http_400_does_not_switch_or_retry(self):
         from kraken import ios_avatar
@@ -558,6 +680,7 @@ class AuthModeFallbackTests(unittest.TestCase):
             "POST", "/api/v1/accounts/change_profile_picture/")
         self.assertEqual(tuple(rupload["modes"]), ("cookie", "igt2"))
         self.assertEqual(tuple(bind["modes"]), ("cookie", "igt2"))
+        self.assertEqual(bind["fallback_on"], "never")
 
         def respond(method, url, _kwargs):
             if method == "GET":
@@ -999,6 +1122,8 @@ class AuthModeFallbackTests(unittest.TestCase):
 
         error = raised.exception
         self.assertEqual(error.avatar_update_status, "failed")
+        self.assertEqual(error.avatar_ig_status, "fail")
+        self.assertEqual(engine._kraken_avatar_ig_status, "fail")
         self.assertEqual(error.avatar_update_http_status, 400)
         self.assertEqual(error.avatar_update_reason,
                          "Invalid request; rejected_fields=use_fbuploader")
@@ -1059,17 +1184,23 @@ class AuthModeFallbackTests(unittest.TestCase):
                          == "avatar.update_result"]
         self.assertEqual(len(result_events), 1)
         self.assertEqual(result_events[0]["avatar_update_status"], "failed")
+        self.assertEqual(result_events[0]["ig_status"], "fail")
         self.assertEqual(result_events[0]["reason"], error.avatar_update_reason)
 
         class CaptureStore:
             def __init__(self):
                 self.steps = []
+                self.outcomes = []
 
             def step(self, _account_id, message, **kwargs):
                 self.steps.append((message, kwargs))
 
+            def record_task_outcome(self, tid, aid, **kwargs):
+                self.outcomes.append((tid, aid, kwargs))
+
         worker = Runner.__new__(Runner)
         worker.store = CaptureStore()
+        worker._ctx_set("_job_task_id", 99)
 
         class FailedAvatarEngine:
             def change_avatar(self, _path):
@@ -1086,6 +1217,37 @@ class AuthModeFallbackTests(unittest.TestCase):
         self.assertIn("avatar_update_status=failed", worker_messages[0])
         self.assertIn("Invalid request", worker_messages[0])
         self.assertNotIn("аватарка обновлена", worker_messages[0])
+        self.assertEqual(len(worker.store.outcomes), 1)
+        self.assertEqual(worker.store.outcomes[0][0], 99)
+        self.assertEqual(worker.store.outcomes[0][2]["ig_status"], "fail")
+
+    def test_contact_required_edit_profile_error_has_safe_specific_code(self):
+        url = "https://i.instagram.com/api/v1/accounts/edit_profile/"
+        payload = {
+            "status": "fail",
+            "message": "You need an email or confirmed phone number",
+        }
+        response = FakeResponse(400, payload, url=url)
+        rejected = tls.NativeHttpError(response)
+
+        classified = classify_exception(rejected)
+        self.assertEqual(classified.kind, ErrorKind.UNKNOWN)
+        self.assertFalse(classified.retryable)
+        self.assertEqual(classified.short, "profile_contact_required")
+        self.assertEqual(
+            classified._kraken_task_error_code, "profile_contact_required")
+
+        metadata = http_log.task_error_metadata(
+            rejected, failed_step="bio", error_code="bio_failed")
+        self.assertEqual(metadata["http_status"], 400)
+        self.assertEqual(metadata["error_code"], "profile_contact_required")
+
+        summary = http_log.response_diagnostics_summary(
+            payload, url=url, http_status=400)
+        self.assertEqual(summary["error_code"], "profile_contact_required")
+        serialized = json.dumps(summary, ensure_ascii=False)
+        self.assertNotIn("private@example.test", serialized)
+        self.assertNotIn("381611234721", serialized)
 
     def test_edit_profile_bio_only_sends_explicit_field_and_traces_safe_metadata(self):
         requested_bio = "Привет\n#bio+% &"
@@ -1118,16 +1280,20 @@ class AuthModeFallbackTests(unittest.TestCase):
         self.assertEqual([call["method"] for call in private.calls], ["GET", "POST"])
         self.assertIn("current_user/?edit=true", private.calls[0]["url"])
         payload = posted_payloads[0]
-        self.assertEqual(payload["biography"], requested_bio)
+        self.assertEqual(payload["raw_text"], requested_bio)
         self.assertEqual(set(payload), {
-            "_uid", "_uuid", "device_id", "biography"})
+            "_uid", "_uuid", "device_id", "raw_text"})
         for field in ("email", "username", "gender", "phone_number",
-                      "first_name", "full_name", "external_url"):
+                      "first_name", "full_name", "external_url", "biography"):
             self.assertNotIn(field, payload)
         self.assertEqual(engine._kraken_bio_update_status, "updated")
         engine.save.assert_called_once_with()
         self.assertTrue(any("био обновлено" in step[0] for step in steps))
 
+        post_call = private.calls[-1]
+        wire_request_row = json.loads(http_log.trace_http_request(
+            "POST", post_call["url"], headers=post_call["headers"],
+            data=post_call["kwargs"].get("data")))
         rows = [json.loads(line) for line in records]
         request_row = next(row for row in rows
                            if row.get("event") == "edit_profile.request")
@@ -1135,7 +1301,16 @@ class AuthModeFallbackTests(unittest.TestCase):
                           if row.get("event") == "edit_profile.result")
         self.assertEqual(request_row["requested_fields"], ["biography"])
         self.assertEqual(request_row["sent_fields"], [
-            "_uid", "_uuid", "device_id", "biography"])
+            "_uid", "_uuid", "device_id", "raw_text"])
+        self.assertEqual(request_row["preserved_fields"], [
+            "email", "external_url", "first_name", "gender",
+            "phone_number", "username"])
+        self.assertEqual(request_row["profile_edit_params"], [
+            "_uid", "_uuid", "device_id", "raw_text"])
+        self.assertEqual(wire_request_row["profile_edit_params"], [
+            "_uid", "_uuid", "device_id", "raw_text"])
+        self.assertEqual(request_row["sent_field_lengths"]["raw_text"],
+                         len(requested_bio))
         self.assertEqual(request_row["skipped_missing_fields"], [])
         self.assertEqual(request_row["name_source"], "full_name")
         self.assertEqual(request_row["bio_len_requested"], len(requested_bio))
@@ -1155,6 +1330,56 @@ class AuthModeFallbackTests(unittest.TestCase):
             json.dumps({"user": profile}, ensure_ascii=False))
         self.assertEqual(summary["name_source"], "full_name")
         self.assertNotIn("Private Full Name 721", json.dumps(summary))
+
+    def test_multi_field_edit_profile_preserves_nonempty_contacts_and_traces_lengths(self):
+        profile = dict(PROFILE_USER)
+        profile.update({
+            "username": "private-username-contacts",
+            "first_name": "None",
+            "full_name": "Actual Full Name",
+            "biography": "old bio",
+            "external_url": "https://old.example.invalid",
+            "email": "private-contact@example.invalid",
+            "phone_number": "+381611234567",
+            "gender": "2",
+        })
+        (client, _private, _account_id, _token, _session_file,
+         posted_payloads) = self._make_profile_edit_client(
+            profile, {"status": "ok"}, name="profile-preserve-contacts")
+        records = self._enable_trace(self)
+
+        result = client.account_edit(
+            biography="new bio", external_url="https://new.example.invalid",
+            email="", phone_number="")
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(len(posted_payloads), 1)
+        payload = posted_payloads[0]
+        self.assertEqual(payload["biography"], "new bio")
+        self.assertEqual(payload["external_url"], "https://new.example.invalid")
+        self.assertEqual(payload["email"], "private-contact@example.invalid")
+        self.assertEqual(payload["phone_number"], "+381611234567")
+        self.assertEqual(payload["username"], "private-username-contacts")
+        self.assertEqual(payload["first_name"], "Actual Full Name")
+        self.assertEqual(payload["gender"], "2")
+        self.assertNotIn("full_name", payload)
+        self.assertNotIn("", payload.values())
+        self.assertEqual(client.private.calls[-1]["url"].rstrip("/"),
+                         "https://i.instagram.com/api/v1/accounts/edit_profile")
+
+        request_row = next(json.loads(line) for line in records
+                           if json.loads(line).get("event")
+                           == "edit_profile.request")
+        self.assertIn("email", request_row["sent_fields"])
+        self.assertIn("phone_number", request_row["sent_fields"])
+        self.assertEqual(request_row["sent_field_lengths"]["email"],
+                         len("private-contact@example.invalid"))
+        self.assertEqual(request_row["sent_field_lengths"]["phone_number"],
+                         len("+381611234567"))
+        self.assertEqual(request_row["name_source"], "full_name")
+        serialized = "\n".join(records)
+        self.assertNotIn("private-contact@example.invalid", serialized)
+        self.assertNotIn("+381611234567", serialized)
 
     def test_current_user_edit_name_source_prefers_first_name_then_full_name(self):
         cases = (
@@ -1210,7 +1435,8 @@ class AuthModeFallbackTests(unittest.TestCase):
         self.assertEqual(result, {"status": "ok"})
         payload = posted_payloads[0]
         self.assertEqual(set(payload), {
-            "_uid", "_uuid", "device_id", "biography"})
+            "_uid", "_uuid", "device_id", "raw_text"})
+        self.assertNotIn("biography", payload)
         self.assertNotIn("first_name", payload)
         self.assertNotIn("None", payload.values())
         self.assertNotIn("", payload.values())
@@ -1232,9 +1458,12 @@ class AuthModeFallbackTests(unittest.TestCase):
         )
         for name, response_body, expected_status, expected_result in cases:
             with self.subTest(case=name):
-                (client, _private, _account_id, _token, _session_file,
+                verification_profile = dict(PROFILE_USER)
+                if name == "unconfirmed":
+                    verification_profile.pop("biography", None)
+                (client, private, _account_id, _token, _session_file,
                  _payloads) = self._make_profile_edit_client(
-                    dict(PROFILE_USER), response_body,
+                    verification_profile, response_body,
                     name=f"bio-verify-{name}")
                 records = self._enable_trace(self)
                 engine = self._engine(client)
@@ -1253,6 +1482,14 @@ class AuthModeFallbackTests(unittest.TestCase):
 
                 self.assertEqual(engine._kraken_bio_update_status,
                                  expected_status)
+                if name == "unconfirmed":
+                    self.assertEqual([call["method"] for call in private.calls],
+                                     ["GET", "POST", "GET"])
+                    self.assertIn("current_user/?edit=true",
+                                  private.calls[-1]["url"])
+                else:
+                    self.assertEqual([call["method"] for call in private.calls],
+                                     ["GET", "POST"])
                 if expected_status != "updated":
                     self.assertFalse(any("био обновлено" in step[0]
                                          for step in steps))
@@ -1267,6 +1504,58 @@ class AuthModeFallbackTests(unittest.TestCase):
                 elif name in {"mismatch", "updated", "updated-top-level"}:
                     self.assertTrue(result_row["bio_returned_present"])
                     self.assertIn("bio_len_returned", result_row)
+
+    def test_bio_response_without_value_is_confirmed_by_current_user_and_one_char_is_preserved(self):
+        profile = dict(PROFILE_USER)
+        calls = []
+
+        def respond(method, url, kwargs):
+            calls.append((method, url))
+            if method == "GET" and "/accounts/current_user/" in url:
+                return FakeResponse(
+                    200, {"status": "ok", "user": dict(profile)},
+                    headers=LIVE_HEADERS, url=url)
+            if method == "POST" and "/accounts/set_biography/" in url:
+                payload = signed_body({"kwargs": kwargs})
+                self.assertEqual(payload["raw_text"], "x")
+                profile["biography"] = payload["raw_text"]
+                return FakeResponse(200, {"status": "ok"}, url=url)
+            self.fail(f"unexpected bio verification request: {method} {url}")
+
+        records = self._enable_trace(self)
+        client, private, account_id, _token, _session_file = self._make_client(
+            respond, with_sessionid=True, name="bio-confirm-current-user")
+        engine = self._engine(client)
+        engine._logged_in = True
+        engine.save = Mock()
+        engine.step = Mock()
+
+        self.assertTrue(engine.change_bio("x"))
+
+        self.assertEqual(calls, [
+            ("GET", calls[0][1]), ("POST", calls[1][1]),
+            ("GET", calls[2][1])])
+        self.assertIn("current_user/?edit=true", calls[0][1])
+        self.assertIn("/accounts/set_biography/", calls[1][1])
+        self.assertIn("current_user/?edit=true", calls[2][1])
+        self.assertEqual(engine._kraken_bio_update_status, "updated")
+        self.assertEqual(len(private.calls), 3)
+        request_row = next(json.loads(line) for line in records
+                           if json.loads(line).get("event")
+                           == "edit_profile.request")
+        result_row = next(json.loads(line) for line in records
+                          if json.loads(line).get("event")
+                          == "edit_profile.result")
+        self.assertEqual(request_row["bio_len_requested"], 1)
+        self.assertEqual(request_row["sent_field_lengths"]["raw_text"], 1)
+        self.assertEqual(request_row["sent_fields"], [
+            "_uid", "_uuid", "device_id", "raw_text"])
+        self.assertEqual(result_row["bio_update_status"], "updated")
+        self.assertEqual(result_row["bio_len_returned"], 1)
+        self.assertTrue(result_row["bio_returned_present"])
+        stored = json.loads(self.store.account(account_id)["profile_fields_json"])
+        self.assertEqual(stored["biography"], "x")
+        self.assertNotIn('"raw_text":"x"', "\n".join(records))
 
     def test_http_trace_exposes_only_safe_profile_auth_cookie_and_header_flags(self):
         previous_enabled = http_log.is_trace_enabled()

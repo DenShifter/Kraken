@@ -84,6 +84,7 @@ jobs:
             --title "KRAKEN v$v" `
             --generate-notes `
             --verify-tag `
+            --latest `
             "build/dist/KRAKEN-Setup-$v.exe" `
             "build/dist/KRAKEN-$v-win64.zip" `
             build/dist/update.json

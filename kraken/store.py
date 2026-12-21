@@ -2044,6 +2044,8 @@ class Store:
 
     def close(self) -> None:
         self.conn.close()
+        if Store._ACTIVE is self:
+            Store._ACTIVE = None
 
     def _exec(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
         with self._lock:
@@ -2351,7 +2353,7 @@ class Store:
                             http_status=None, error_code=None,
                             logout_reason=None, logout_expectedness=None,
                             avatar_update_status=None,
-                            bio_update_status=None,
+                            bio_update_status=None, ig_status=None,
                             job_id: int | None = None) -> dict:
         """Merge one account's safe step outcome into the task result JSON.
 
@@ -2377,6 +2379,7 @@ class Store:
                 "requested_steps": list(requested_steps or ()),
                 "avatar_update_status": avatar_update_status,
                 "bio_update_status": bio_update_status,
+                "ig_status": ig_status,
             })
         except Exception:  # noqa: BLE001
             safe = {}
@@ -2459,7 +2462,8 @@ class Store:
                                 "logout_reason", "logout_expectedness"):
                         if safe.get(key) is not None:
                             current[key] = safe[key]
-                for key in ("avatar_update_status", "bio_update_status"):
+                for key in ("avatar_update_status", "bio_update_status",
+                            "ig_status"):
                     if safe.get(key) is not None:
                         current[key] = safe[key]
                 accounts.sort(key=lambda item: int(item.get("account_id") or 0))
@@ -2490,7 +2494,8 @@ class Store:
                 completed_steps=safe.get("completed_steps", []),
                 skipped_steps=safe.get("skipped_steps", []),
                 avatar_update_status=safe.get("avatar_update_status"),
-                bio_update_status=safe.get("bio_update_status"))
+                bio_update_status=safe.get("bio_update_status"),
+                ig_status=safe.get("ig_status"))
         except Exception:  # noqa: BLE001
             pass
         return result
@@ -2749,6 +2754,7 @@ class Store:
                     "requested_steps": item.get("requested_steps", []),
                     "avatar_update_status": item.get("avatar_update_status"),
                     "bio_update_status": item.get("bio_update_status"),
+                    "ig_status": item.get("ig_status"),
                 })
             failed_account = next((item for item in finalized_accounts
                                    if item.get("account_status") == "session_expired"), None)
@@ -2781,9 +2787,11 @@ class Store:
                 "requested_steps": requested_steps,
                 "avatar_update_status": None,
                 "bio_update_status": None,
+                "ig_status": None,
                 "account_results": safe_account_rows,
             }
-            for field in ("avatar_update_status", "bio_update_status"):
+            for field in ("avatar_update_status", "bio_update_status",
+                          "ig_status"):
                 values = list(dict.fromkeys(
                     item.get(field) for item in finalized_accounts
                     if item.get(field) is not None))
@@ -3021,8 +3029,8 @@ class Store:
         # append-only trace file remain byte-for-byte consistent.
         message = (str(message or "") if is_trace
                    else _sanitize_log_message(message))
-        stored_message = (message if is_trace or
-                          _is_full_http_diagnostic(message)
+        stored_message = (message if is_trace
+                          or _is_full_http_diagnostic(message)
                           else message[:2000])
         self._exec(
             "INSERT INTO task_logs (task_id, level, account_login, message,"
@@ -3328,7 +3336,7 @@ class Store:
     def save_profile_fields(self, aid: int, fields: dict) -> bool:
         """Merge explicitly changed native profile values into the account row."""
         allowed = {"first_name", "full_name", "biography", "username",
-                   "email", "gender"}
+                   "external_url", "email", "phone_number", "gender"}
         incoming = {}
         if isinstance(fields, dict):
             for raw_name, value in fields.items():

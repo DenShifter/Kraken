@@ -316,14 +316,24 @@ def set_profile_picture(client, path: Path, *, token: str = "",
     out = {
         "ok": False, "file": path.name, "upload_id": "", "error": "",
         "avatar_update_status": "pending", "avatar_update_reason": "",
-        "avatar_update_http_status": 0,
+        "avatar_update_http_status": 0, "ig_status": None,
     }
 
-    def set_bind_failure(exc=None, *, response=None, status_code=0):
+    def safe_ig_status(value):
+        if isinstance(value, dict):
+            value = value.get("status")
+        status = str(value or "").strip().lower()
+        allowed = {"ok", "fail", "error", "success", "other", "missing",
+                   "not_sent"}
+        return status if status in allowed else ("other" if status else "missing")
+
+    def set_bind_failure(exc=None, *, response=None, status_code=0,
+                         response_is_bind: bool = False):
         if response is None:
             response = getattr(exc, "response", None)
         try:
-            status = int(status_code or getattr(response, "status_code", 0) or 0)
+            status = int(status_code or getattr(response, "status_code", 0)
+                         or getattr(exc, "avatar_update_http_status", 0) or 0)
         except (TypeError, ValueError):
             status = 0
         if status == 400:
@@ -337,6 +347,24 @@ def set_profile_picture(client, path: Path, *, token: str = "",
                 str(exc or "avatar bind was not confirmed"))[:260]
         reason = reason or (f"HTTP {status}" if status else
                             "avatar bind was rejected")
+        ig_status = (getattr(exc, "avatar_ig_status", None) if exc else None)
+        ig_status = (ig_status or
+                     getattr(client, "_kraken_avatar_ig_status", None))
+        response_endpoint = (
+            getattr(exc, "_kraken_endpoint", "") if exc else "") or (
+                getattr(exc, "_kraken_request_path", "") if exc else "") or (
+                    getattr(response, "url", "")
+                    or getattr(response, "_kraken_request_url", ""))
+        response_is_bind = (
+            response_is_bind
+            or http_log.is_change_profile_picture_url(response_endpoint))
+        if not ig_status and response is not None and response_is_bind:
+            try:
+                ig_status = response.json()
+            except Exception:  # noqa: BLE001
+                ig_status = http_log._json_parse(getattr(response, "text", ""))
+        if ig_status is not None:
+            out["ig_status"] = safe_ig_status(ig_status)
         out["avatar_update_status"] = "failed"
         out["avatar_update_reason"] = reason
         out["avatar_update_http_status"] = status
@@ -345,6 +373,8 @@ def set_profile_picture(client, path: Path, *, token: str = "",
                 exc.avatar_update_status = "failed"
                 exc.avatar_update_reason = reason
                 exc.avatar_update_http_status = status
+                if out["ig_status"] is not None:
+                    exc.avatar_ig_status = out["ig_status"]
             except Exception:  # noqa: BLE001
                 pass
         return status, reason
@@ -379,12 +409,17 @@ def set_profile_picture(client, path: Path, *, token: str = "",
             auth_options = ({"auth_mode": auth_mode}
                             if auth_mode is not None else {})
             if use_fbuploader is True:
-                client.change_profile_picture(
+                bind_result = client.change_profile_picture(
                     data, upload_id, **auth_options)
             else:
-                client.change_profile_picture(
+                bind_result = client.change_profile_picture(
                     data, upload_id, use_fbuploader=use_fbuploader,
                     **auth_options)
+            bind_ig_status = (getattr(
+                client, "_kraken_avatar_ig_status", None)
+                or (bind_result if isinstance(bind_result, dict) else None))
+            if bind_ig_status is not None:
+                out["ig_status"] = safe_ig_status(bind_ig_status)
             out["upload_id"] = str(getattr(
                 client, "_kraken_last_avatar_upload_id", upload_id) or upload_id)
             out["avatar_update_status"] = "succeeded"
@@ -508,6 +543,8 @@ def set_profile_picture(client, path: Path, *, token: str = "",
             method="POST", headers={}, params=None,
             body=body, tag="аватарка: change_profile_picture")
 
+    if isinstance(resp, dict):
+        out["ig_status"] = safe_ig_status(resp)
     if isinstance(resp, dict) and str(resp.get("status") or "").lower() in {
             "fail", "error"}:
         reason = http_log.change_profile_picture_failure_reason(
@@ -524,7 +561,7 @@ def set_profile_picture(client, path: Path, *, token: str = "",
         status_code = int(getattr(resp, "status_code", 200) or 200)
         if status_code >= 400:
             _, reason = set_bind_failure(
-                response=resp, status_code=status_code)
+                response=resp, status_code=status_code, response_is_bind=True)
             if status_code == 400 and raise_native_http_errors:
                 error = tls.NativeHttpError(
                     resp, "HTTP 400 change_profile_picture: " + reason)
@@ -546,6 +583,7 @@ def set_profile_picture(client, path: Path, *, token: str = "",
         payload = resp.json() if hasattr(resp, "json") else {}
     except Exception:  # noqa: BLE001
         payload = {}
+    out["ig_status"] = safe_ig_status(payload)
     if (isinstance(payload, dict)
             and str(payload.get("status") or "").lower() in {"fail", "error"}):
         reason = http_log.change_profile_picture_failure_reason(
