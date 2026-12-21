@@ -177,6 +177,7 @@ class SuspendedChallengeTests(unittest.TestCase):
                 self.assertIsNotNone(creative_id)
                 job_id = store.add_job(account_id, creative_id,
                                        scheduled_at=0, force_now=True)
+                self.assertTrue(store.claim_job(job_id))
                 later_id = store.add_job(account_id, creative_id,
                                          scheduled_at=0, force_now=True)
                 job = store.job(job_id)

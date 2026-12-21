@@ -304,15 +304,17 @@ class DeepUniqueAudioTests(unittest.TestCase):
             src.write_bytes(b"input")
             captured = {}
 
-            def fake_run(command, _timeout):
+            def fake_run(command, _timeout, **_kwargs):
                 captured["command"] = list(command)
                 Path(command[-1]).write_bytes(b"x" * 2048)
 
             with patch.object(deep_unique, "have_ffmpeg", return_value=True), \
                     patch.object(deep_unique, "ffmpeg_path", return_value="ffmpeg"), \
-                    patch.object(deep_unique, "probe_size",
-                                 return_value=(1080, 1920, 1.0)), \
-                    patch.object(deep_unique, "probe_audio", return_value=True), \
+                    patch.object(deep_unique, "probe_streams",
+                                 return_value={"width": 1080, "height": 1920,
+                                               "duration": 1.0,
+                                               "has_audio": True,
+                                               "audio_sample_rate": 44100}), \
                     patch.object(deep_unique, "build_visual_filter",
                                  return_value=("[0:v]null[vout]", "test 1.000x", [])), \
                     patch.object(deep_unique, "build_audio_filter") as audio_filter, \

@@ -20,9 +20,14 @@ import time
 import uuid
 from pathlib import Path
 
-from .. import tls
+from .. import http_log, tls
+from ..egress_locale import (
+    EgressLocaleResolver, apply_profile_to_account, apply_profile_to_client,
+    manual_overrides,
+)
 
 from ..paths import TMP_DIR
+from ..media_types import IMAGE_EXT
 from .base import (
     AccountInfo, BaseEngine, EngineError, ErrorKind, HealthStatus, UploadResult,
     _has_challenge_response, _suspended_challenge_url, classify_exception,
@@ -502,9 +507,8 @@ class ApiEngine(BaseEngine):
 
     def __init__(self, account, sessions_dir, proxy_dsn=None, settings=None):
         super().__init__(account, sessions_dir, proxy_dsn, settings)
-        self._ios_token_needs_persist = False
-        # Database rows can predate the import-time token enrichment. Repair
-        # their IGT:2 payload as soon as the account enters the runtime engine.
+        # Read legacy auth metadata without writing credentials here. The
+        # NativeIosClient response-state callback owns validated persistence.
         self._hydrate_ios_account_auth()
         self.should_stop = None
         if not str(proxy_dsn or "").strip():
@@ -554,33 +558,26 @@ class ApiEngine(BaseEngine):
         self.upload_mode = self.settings.get("upload_mode", "clip")
         # какой TLS реально применён: normal | ios | android (в _build)
         self.tls_applied = "normal"
+        # The startup proxy probe returns both the live Exit IP and GeoIP
+        # fields. Cache the normalized profile per egress IP for this engine
+        # session; a rotated/reconnected proxy IP naturally gets a new entry.
+        self._egress_locale_resolver = EgressLocaleResolver()
+        self._egress_locale_profile: dict = {}
+        self._egress_locale_ready = False
+        self._egress_locale_logged = False
 
     def _hydrate_ios_account_auth(self) -> tuple[str, str]:
-        """Normalize legacy DB auth state before any API/rupload setup."""
+        """Read and validate legacy DB auth state without persisting it here."""
         if not self.ios_strict:
             return "", ""
         try:
             from .. import ios_session
             account = self.account if isinstance(self.account, dict) else {}
-            stored_token = str(account.get("ios_token") or "")
             token, claim = ios_session.account_auth_from_record(account)
-            if token:
-                account["ios_token"] = token
-                if token != stored_token:
-                    self._ios_token_needs_persist = True
+            if not ios_session.is_valid_ig_authorization(token):
+                token = ""
             if claim:
                 account["www_claim"] = claim
-            if token and getattr(self, "_ios_token_needs_persist", False):
-                try:
-                    from ..store import Store
-                    store = getattr(Store, "_ACTIVE", None)
-                    aid = int(account.get("id") or 0)
-                    if store is not None and aid:
-                        store.update_account(aid, ios_token=token)
-                        self._ios_token_needs_persist = False
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("[%s] обновлённый IGT:2 не записан в БД: %s",
-                              self.account_name, exc)
             return token, claim
         except Exception as exc:  # noqa: BLE001
             log.debug("[%s] iOS auth hydration failed: %s",
@@ -636,8 +633,12 @@ class ApiEngine(BaseEngine):
         from .. import ios_session as ios
         raw = str((self.account or {}).get("ios_token") or
                   (self.account or {}).get("cookies") or
-                  (self.account or {}).get("cookies_json") or "")
-        return ios.extract_token(raw)
+                  (self.account or {}).get("cookies_json") or "").strip()
+        if raw[:6].lower() == "bearer" \
+                and not ios.is_valid_ig_authorization(raw):
+            return ""
+        token = ios.extract_token(raw)
+        return token if ios.is_valid_ig_authorization(token) else ""
 
     # ---------------- устройство ----------------
 
@@ -883,17 +884,157 @@ class ApiEngine(BaseEngine):
 
     # ---------------- клиент ----------------
 
+    def _resolve_startup_network_profile(self) -> dict:
+        """Probe the account proxy once and cache its locale profile by IP."""
+        geo_result = {}
+        try:
+            from ..proxy_precheck import check_proxy
+            candidate = check_proxy(self.proxy_dsn or "", timeout_seconds=5)
+            if isinstance(candidate, dict):
+                geo_result = dict(candidate)
+            geo_result["exit_ip"] = http_log._normalize_exit_ip(
+                geo_result.get("exit_ip"))
+        except Exception:  # noqa: BLE001
+            # Don't expose a transport exception that may include user:pass.
+            geo_result = {
+                "status": "error",
+                "error": "проверка через прокси завершилась ошибкой",
+                "exit_ip": "",
+            }
+
+        overrides = manual_overrides(self.settings, self.account)
+        profile = self._egress_locale_resolver.resolve(
+            geo_result,
+            manual_locale=overrides.get("locale"),
+            manual_timezone=overrides.get("timezone"),
+            manual_timezone_offset=overrides.get("timezone_offset"),
+            session_timezone=overrides.get("session_timezone"),
+            session_timezone_offset=overrides.get("session_timezone_offset"),
+            session_timezone_offset_raw=overrides.get(
+                "session_timezone_offset_raw"),
+        )
+        self._egress_locale_profile = dict(profile)
+        self._egress_locale_ready = True
+        self._egress_locale_logged = False
+        http_log.trace_event(
+            "timezone.resolved",
+            level=("warn" if profile.get("warning") else "info"),
+            resolved_timezone=profile.get("resolved_timezone")
+            or profile.get("iana_tz") or "",
+            resolved_timezone_offset=profile.get("resolved_timezone_offset"),
+            timezone_source=profile.get("timezone_source") or "fallback",
+            proxy_geo_timezone=profile.get("proxy_geo_timezone") or "",
+            timezone_mismatch=bool(profile.get("timezone_mismatch")))
+
+        exit_ip = profile.get("exit_ip") or ""
+        self.account["proxy_ip"] = exit_ip
+        return dict(profile)
+
+    def _account_with_startup_network_profile(self, profile=None) -> dict:
+        """Prepare an isolated account copy before NativeIosClient hydration."""
+        resolved = profile or self._egress_locale_profile
+        account = dict(self.account or {})
+        exit_ip = str((resolved or {}).get("exit_ip") or "").strip()
+        if exit_ip:
+            account["proxy_ip"] = exit_ip
+        else:
+            # Never let a cached database Exit IP survive a failed live probe.
+            for key in ("proxy_ip", "proxy_exit_ip", "exit_ip", "last_ip"):
+                account[key] = ""
+        apply_profile_to_account(account, resolved or {})
+        return account
+
+    def _log_startup_network_profile(self, client) -> dict:
+        """Apply and emit one startup line for the live account network profile.
+
+        The proxy probe runs before NativeIosClient construction so its
+        locale/timezone can participate in strict profile hydration. This
+        method consumes that cached result and never makes a duplicate lookup.
+        """
+        if not self._egress_locale_ready:
+            self._resolve_startup_network_profile()
+        profile = dict(self._egress_locale_profile)
+        apply_profile_to_client(client, profile)
+
+        exit_ip = profile.get("exit_ip") or ""
+        client_account = getattr(client, "account", None)
+        private = getattr(client, "private", None)
+        if exit_ip:
+            self.account["proxy_ip"] = exit_ip
+            if isinstance(client_account, dict):
+                client_account["proxy_ip"] = exit_ip
+            if private is not None:
+                try:
+                    private.last_ip = exit_ip
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
+            # The old proxy-row value is only a cache. Don't let later error
+            # diagnostics label it as a live Exit IP after this tunnel check
+            # failed.
+            self.account["proxy_ip"] = ""
+            if isinstance(client_account, dict):
+                for key in ("proxy_ip", "proxy_exit_ip", "exit_ip", "last_ip"):
+                    client_account[key] = ""
+            if private is not None:
+                try:
+                    private.last_ip = ""
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if not self._egress_locale_logged:
+            headers = getattr(client, "headers", {}) or {}
+            language = " ".join(
+                str(headers.get("Accept-Language") or "").split())[:120]
+            country = " ".join(
+                str(profile.get("country") or "").split())[:80]
+            source = str(profile.get("source") or "fallback")
+            locale_source = str(profile.get("locale_source") or source)
+            timezone_source = str(profile.get("timezone_source") or source)
+            offset_source = str(profile.get("tz_offset_source") or timezone_source)
+            message = (
+                "Профиль сети аккаунта: "
+                f"egress_ip={exit_ip or 'не определён'} "
+                f"(Exit IP через прокси {exit_ip or 'не определён'}) · "
+                f"country={country or 'не определена'} · "
+                f"iana_tz={profile.get('iana_tz') or 'не определена'} "
+                f"({timezone_source}) · "
+                f"tz_offset_sec={profile.get('resolved_timezone_offset', profile.get('tz_offset_sec', 0))} "
+                f"({offset_source}) · "
+                f"proxy_geo_timezone={profile.get('proxy_geo_timezone') or 'не определена'} · "
+                f"timezone_mismatch={'yes' if profile.get('timezone_mismatch') else 'no'} · "
+                f"locale={profile.get('locale') or 'en_US'} "
+                f"({locale_source}) · source={source} · "
+                f"Accept-Language={language or 'не задан'}"
+            )
+            warning = str(profile.get("warning") or "").strip()
+            if warning:
+                try:
+                    warning = http_log.mask_secrets(warning, max_length=240)
+                except Exception:  # noqa: BLE001
+                    warning = "GeoIP fallback applied; details hidden"
+                warning = " ".join(str(warning).split())
+                message += f" · предупреждение: {warning}"
+            self.step(message, "network", "warn" if warning else "info")
+            self._egress_locale_logged = True
+        return profile
+
     def _build(self, for_login: bool = False):
         # Re-check at each client construction: a DB row may have been updated
         # or may have been imported before the runtime repair existed.
         self._hydrate_ios_account_auth()
+        # Resolve GeoIP before client hydration: strict session profiles may
+        # lack locale/timezone fields that can be supplied by the live egress.
+        profile = self._resolve_startup_network_profile()
+        client_account = self._account_with_startup_network_profile(profile)
         from ..tls import NativeIosClient
         try:
             explicit_session = (self.platform == "ios" and any(
                 is_from_session(self.settings.get(key, ""))
                 for key in ("ios_version", "ig_version")))
             cl = NativeIosClient(
-                self.session_file, self.account, proxy=self.proxy_dsn or "",
+                self.session_file, client_account,
+                proxy=self.proxy_dsn or "",
                 strict_fingerprint=explicit_session)
         except tls.TransportUnavailable as exc:
             raise EngineError(str(exc), ErrorKind.PROXY, True) from exc
@@ -908,6 +1049,9 @@ class ApiEngine(BaseEngine):
         # всегда оставалось «normal», и в отчёте проверки стояло бы
         # «normal» даже при нашем TLS.
         self.tls_applied = "ios" if tls.ensure_transport(cl) else "normal"
+        # Account JSON was already seeded before construction; now align live
+        # transport/state headers before login sends its first native request.
+        apply_profile_to_client(cl, profile)
         return cl
 
     def save(self) -> None:
@@ -1005,7 +1149,7 @@ class ApiEngine(BaseEngine):
                     if value and not base.get(key):
                         base[key] = str(value)
             ds = (base.get("ds_user_id")
-                  or str((iossess.decode_token(iossess.extract_token(acc_raw))
+                  or str((iossess.decode_token(self.ios_token)
                           or {}).get("ds_user_id") or ""))
             if ds:
                 uuids, changed = dev.ensure_deterministic(
@@ -1317,6 +1461,7 @@ class ApiEngine(BaseEngine):
             self.save()
             return True
         cl = self._build(for_login=True)
+        self._log_startup_network_profile(cl)
         user = self._validated_current_user(cl)
         self._set_current_user(cl, user)
         self.cl = cl
@@ -1424,6 +1569,8 @@ class ApiEngine(BaseEngine):
         набор и `signed_body` берутся из `NativeIosClient._form()`, поэтому
         GET-цепочка сюда не примешивается.
         """
+        payload = tls.normalize_request_payload(
+            dict(payload or {}), encoding="signed_body")
         try:
             return self.cl._form(endpoint, payload)
         except AttributeError:
@@ -1603,6 +1750,24 @@ class ApiEngine(BaseEngine):
         # fallback keeps the existing engine API usable outside the worker.
         return bool(thumb)
 
+    @staticmethod
+    def _discard_generated_thumb(path) -> None:
+        """Delete only generated image files inside the application's tmp dir."""
+        if not path:
+            return
+        try:
+            candidate = Path(path)
+            if candidate.is_symlink() or candidate.suffix.lower() not in IMAGE_EXT:
+                return
+            resolved = candidate.resolve()
+            resolved.relative_to(TMP_DIR.resolve())
+            if candidate.is_file():
+                candidate.unlink()
+        except ValueError:
+            return
+        except (OSError, RuntimeError, TypeError) as exc:
+            log.debug("temporary cover cleanup skipped: %s", type(exc).__name__)
+
     def _ensure_thumb(self, video: Path, thumb: Path | None) -> Path:
         """Prepare a cover only when the caller's cover toggle is enabled."""
         from .. import media as _media
@@ -1613,7 +1778,9 @@ class ApiEngine(BaseEngine):
         # Раньше получалось `<ролик>.thumb.jpg` в папке пресета: в папке
         # пользователя оставался мусор, а сам файл потом выглядел как
         # отдельный креатив (clip.mp4.jpg — «почти видео»).
-        dst = TMP_DIR / f"{video.stem}_{video.stat().st_mtime_ns}.thumb.jpg"
+        dst = TMP_DIR / (
+            f"{video.stem}_{video.stat().st_mtime_ns}_"
+            f"{uuid.uuid4().hex}.thumb.jpg")
         TMP_DIR.mkdir(parents=True, exist_ok=True)
         probe = None
         try:
@@ -1625,6 +1792,7 @@ class ApiEngine(BaseEngine):
             path, how = _media.frame_for_upload(
                 video, dst, probe.duration if probe else 0)
         except Exception as exc:  # noqa: BLE001
+            self._discard_generated_thumb(dst)
             raise EngineError(
                 f"не смог сделать кадр для обложки: {str(exc)[:160]} "
                 f"— залив отменён", ErrorKind.MEDIA, False) from exc
@@ -1636,7 +1804,7 @@ class ApiEngine(BaseEngine):
 
     @staticmethod
     def _is_rupload_login_rejection(exc: Exception) -> bool:
-        """Only a rupload HTTP 403 login_required gets a control session check."""
+        """Only a rupload 403 login_required without logout_reason:2 is probed."""
         if not isinstance(exc, tls.NativeHttpError):
             return False
         response = getattr(exc, "response", None)
@@ -1650,18 +1818,373 @@ class ApiEngine(BaseEngine):
                 or not any(marker in endpoint for marker in (
                     "rupload_igvideo", "rupload_igphoto"))):
             return False
-        body = str(getattr(response, "text", "") or "").lower()
+        body = str(getattr(response, "text", "") or "")
+        payload = getattr(exc, "_kraken_last_json", None)
+        # An explicit logout_reason:2 is already a concrete session rejection;
+        # don't delay its existing classification with a control request.
+        if (is_logout_reason_2(body) or is_logout_reason_2(str(exc))
+                or is_logout_reason_2(payload)):
+            return False
+        try:
+            classified = classify_exception(exc)
+            if classified.kind in (ErrorKind.BANNED, ErrorKind.CHALLENGE):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
         text = f"{exc} {body}".lower()
         return any(marker in text for marker in (
             "login_required", "login required", "user_has_logged_out"))
 
-    def _control_rupload_session(self, rupload_exc: Exception) -> EngineError:
-        """Recheck current_user after rupload's false-looking 403 response."""
+    @staticmethod
+    def _is_edit_profile_forbidden(exc: Exception) -> bool:
+        """Whether an exception represents HTTP 403 from edit_profile."""
+        if not isinstance(exc, tls.NativeHttpError):
+            return False
+        response = getattr(exc, "response", None)
+        try:
+            status = int(getattr(response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            status = 0
+        endpoint = str(getattr(exc, "_kraken_endpoint", "")
+                       or getattr(response, "url", "") or "")
+        return status == 403 and http_log.is_edit_profile_url(endpoint)
+
+    @staticmethod
+    def _fallback_requires_session_stop(exc: Exception) -> bool:
+        """Whether NativeIosClient exhausted/skipped its sole profile fallback."""
+        state = str(getattr(exc, "_kraken_auth_mode_fallback", "") or "")
+        return bool(
+            getattr(exc, "_kraken_auth_mode_fallback_session_expired", False)
+            or state in {"skipped_no_sessionid",
+                         "skipped_cookie_identity_unverified"})
+
+    def _account_edit_with_control_get(self, **fields):
+        """Run edit_profile and probe current_user after any HTTP 403."""
+        try:
+            return self.cl.account_edit(**fields)
+        except Exception as exc:  # noqa: BLE001
+            if self._is_edit_profile_forbidden(exc):
+                raise self._control_edit_profile_session(exc) from exc
+            raise
+
+    def _trace_edit_profile_control_get(self, *, path: str, status: int,
+                                        response, user_pk: str,
+                                        request_authorization: str | None = None,
+                                        request_cookie_names=None) -> None:
+        """Trace only auth/cookie metadata and response-header state flags."""
+        headers = getattr(self.cl, "headers", {}) or {}
+        authorization = (http_log._header_value(headers, "Authorization")
+                         if request_authorization is None
+                         else str(request_authorization))
+        auth_valid = False
+        try:
+            from .. import ios_session
+            auth_valid = ios_session.is_valid_ig_authorization(authorization)
+        except Exception:  # noqa: BLE001
+            pass
+        if auth_valid:
+            auth_token = (authorization.split(None, 1)[1]
+                          if authorization.lower().startswith("bearer ")
+                          else authorization)
+            auth_mode = ("igt2" if auth_token.upper().startswith("IGT:2:")
+                         else "bearer")
+        else:
+            auth_mode = "invalid" if authorization else "none"
+        private = getattr(self.cl, "private", None)
+        cookie_jar = getattr(private, "cookies", None)
+        try:
+            url = self.cl.build_url(path)
+        except Exception:  # noqa: BLE001
+            url = path
+        if request_cookie_names is not None:
+            cookie_names = list(request_cookie_names)
+        else:
+            try:
+                cookie_names = http_log._cookie_names_from_sources(
+                    headers, cookie_jar, url=url)
+            except Exception:  # noqa: BLE001
+                cookie_names = []
+        if not auth_valid and cookie_names:
+            auth_mode = "cookie"
+        response_headers = getattr(response, "headers", {}) or {}
+        try:
+            header_summary = http_log._response_header_summary(response_headers)
+            set_header_states = http_log.response_set_header_states(
+                response_headers, authorization_before=authorization)
+        except Exception:  # noqa: BLE001
+            header_summary = {"response_header_names": [],
+                              "response_cookie_names": []}
+            set_header_states = []
+        try:
+            http_log.trace_event(
+                "edit_profile.control_get", method="GET", path=path,
+                status=int(status or 0), auth_mode=auth_mode,
+                authorization_present=bool(authorization),
+                authorization_length=(len(authorization) if auth_valid else 0),
+                authorization_sha8=(
+                    http_log._authorization_sha8(authorization)
+                    if auth_valid else ""),
+                has_cookie=bool(cookie_names),
+                request_cookie_names=cookie_names,
+                sessionid_cookie_present=any(
+                    str(name).strip().lower() == "sessionid"
+                    for name in cookie_names),
+                response_header_names=header_summary.get(
+                    "response_header_names", []),
+                response_cookie_names=header_summary.get(
+                    "response_cookie_names", []),
+                response_set_header_states=set_header_states,
+                user_pk_present=bool(user_pk))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _control_edit_profile_session(self, edit_exc: Exception) -> EngineError:
+        """Check current_user after edit_profile 403 before expiring the session."""
         path = "/api/v1/accounts/current_user/"
         response = None
         control_status = 0
         control_body = ""
         control_error = ""
+        control_exception = None
+        payload = None
+        user = None
+        user_pk = ""
+        control_request_headers = getattr(self.cl, "headers", {}) or {}
+        control_request_auth = http_log._header_value(
+            control_request_headers, "Authorization")
+        try:
+            control_request_url = self.cl.build_url(path)
+        except Exception:  # noqa: BLE001
+            control_request_url = path
+        control_private = getattr(self.cl, "private", None)
+        try:
+            control_request_cookie_names = http_log._cookie_names_from_sources(
+                control_request_headers,
+                getattr(control_private, "cookies", None),
+                url=control_request_url)
+        except Exception:  # noqa: BLE001
+            control_request_cookie_names = []
+
+        invalidate_profile_cache = getattr(
+            self.cl, "_invalidate_current_edit_fields_cache", None)
+        if callable(invalidate_profile_cache):
+            try:
+                invalidate_profile_cache()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] edit_profile cache invalidation: %s",
+                          self.account_name, type(exc).__name__)
+
+        for name, value in (("_kraken_current_user_live", False),
+                            ("_kraken_current_user_id", ""),
+                            ("_kraken_current_user_checked_at", 0.0)):
+            try:
+                setattr(self.cl, name, value)
+            except Exception:  # noqa: BLE001
+                pass
+
+        try:
+            request = getattr(self.cl, "request", None)
+            if callable(request):
+                response = request("GET", path)
+                try:
+                    control_status = int(
+                        getattr(response, "status_code", 0) or 0)
+                except (TypeError, ValueError):
+                    control_status = 0
+                control_body = str(getattr(response, "text", "") or "")
+                try:
+                    payload = response.json()
+                except Exception:  # noqa: BLE001
+                    payload = None
+            else:
+                # Compatibility for wrappers exposing only the convenience GET.
+                payload = self.cl.get_current_user()
+                control_status = 200 if isinstance(payload, dict) else 0
+        except Exception as exc:  # noqa: BLE001
+            control_exception = exc
+            control_error = str(exc or "")
+            response = getattr(exc, "response", None)
+            if response is not None:
+                try:
+                    control_status = int(
+                        getattr(response, "status_code", 0) or 0)
+                except (TypeError, ValueError):
+                    control_status = 0
+                control_body = str(getattr(response, "text", "") or "")
+                try:
+                    payload = response.json()
+                except Exception:  # noqa: BLE001
+                    payload = None
+
+        if response is not None:
+            capture = getattr(self.cl, "_capture_state_headers", None)
+            if callable(capture):
+                try:
+                    capture(response)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("[%s] edit_profile control headers: %s",
+                              self.account_name, type(exc).__name__)
+        user = payload.get("user") if isinstance(payload, dict) else None
+        if isinstance(user, dict):
+            user_pk = str(user.get("pk") or "").strip()
+        confirmed_live = control_status == 200 and bool(user_pk)
+        if confirmed_live:
+            try:
+                self._set_current_user(self.cl, user)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] edit_profile control state: %s",
+                          self.account_name, type(exc).__name__)
+        self._trace_edit_profile_control_get(
+            path=path, status=control_status, response=response,
+            user_pk=user_pk,
+            request_authorization=control_request_auth,
+            request_cookie_names=control_request_cookie_names)
+
+        diagnostic = (
+            f"post-edit_profile control GET current_user HTTP "
+            f"{control_status or 'no-response'} · "
+            f"user.pk={'present' if user_pk else 'absent'}")
+        log.warning("[%s] %s", self.account_name, diagnostic)
+        self.step(diagnostic, "network",
+                  "info" if confirmed_live else "warn")
+
+        edit_response = getattr(edit_exc, "response", None)
+        try:
+            edit_payload = (edit_response.json()
+                            if edit_response is not None else None)
+        except Exception:  # noqa: BLE001
+            edit_payload = None
+        if isinstance(payload, dict) and _has_challenge_response(payload):
+            return classify_exception(RuntimeError(json.dumps(
+                payload, ensure_ascii=False, default=str)))
+        if is_logout_reason_2(edit_payload):
+            return classify_exception(RuntimeError(json.dumps(
+                edit_payload, ensure_ascii=False, default=str)))
+        if (is_logout_reason_2(payload)
+                or is_logout_reason_2(control_body)
+                or is_logout_reason_2(control_error)):
+            return classify_exception(RuntimeError(
+                control_body or control_error or json.dumps(
+                    payload, ensure_ascii=False, default=str)))
+
+        fallback_state = str(getattr(
+            edit_exc, "_kraken_auth_mode_fallback", "") or "")
+        fallback_session_expired = bool(getattr(
+            edit_exc, "_kraken_auth_mode_fallback_session_expired", False))
+        if (fallback_session_expired
+                or fallback_state in {
+                    "skipped_no_sessionid",
+                    "skipped_cookie_identity_unverified"}):
+            return EngineError(
+                "Native edit_profile was rejected after the single allowed "
+                "auth-mode attempt. The Cookie fallback was rejected or "
+                "skipped, so profile changes are stopped and the iOS session "
+                "must be refreshed; a successful control current_user GET "
+                "does not convert the edit into success.",
+                ErrorKind.SESSION, retryable=False, raw=edit_exc,
+                short="auth_mode_fallback_failed: session_expired")
+
+        # These are explicit Instagram HTTP responses, not evidence that the
+        # proxy failed. Keep platform throttles/server errors out of PROXY,
+        # whose worker handler rotates the account's egress route.
+        if control_status == 429:
+            return EngineError(
+                "Instagram returned HTTP 429 from the post-failure control "
+                "current_user GET; this is an Instagram throttle, not a proxy "
+                "failure.",
+                ErrorKind.THROTTLE, retryable=True, raw=edit_exc,
+                short="Instagram current_user ответил HTTP 429")
+        if 500 <= control_status <= 599:
+            return EngineError(
+                f"Instagram returned HTTP {control_status} from the "
+                "post-failure control current_user GET; this upstream server "
+                "error is not a proxy failure.",
+                ErrorKind.UNKNOWN, retryable=True, raw=edit_exc,
+                short=f"Instagram current_user HTTP {control_status}")
+
+        control_text = f"{control_error} {control_body}".lower()
+        login_required = any(marker in control_text for marker in (
+            "login_required", "login required", "user_has_logged_out"))
+        if control_status in (401, 403) or login_required:
+            return EngineError(
+                "Native edit_profile returned HTTP 403 and the post-failure "
+                "control current_user also rejected the session; a fresh "
+                "iOS session is required.",
+                ErrorKind.SESSION, retryable=False, raw=edit_exc,
+                short="edit_profile 403 и контрольный current_user отклонил сессию")
+
+        if confirmed_live:
+            return EngineError(
+                "Native edit_profile returned HTTP 403, but the post-failure "
+                "control current_user GET returned HTTP 200 with a user; this "
+                "does not confirm an expired session. Preserve account status "
+                "and inspect the response diagnostics and requested profile fields.",
+                ErrorKind.PROXY, retryable=True, raw=edit_exc,
+                short="edit_profile 403; контрольный current_user подтвердил живую сессию")
+
+        if control_status == 407:
+            if control_exception is not None:
+                classified_control = classify_exception(control_exception)
+                if classified_control.kind == ErrorKind.PROXY:
+                    return classified_control
+            return EngineError(
+                "The post-failure current_user GET received HTTP 407 from the "
+                "proxy; this is a proxy authentication failure, not an IG "
+                "session response.",
+                ErrorKind.PROXY, retryable=True, raw=control_exception or edit_exc,
+                short="control current_user: proxy HTTP 407")
+
+        if control_status and control_status != 200:
+            return EngineError(
+                f"Instagram returned HTTP {control_status} from the "
+                "post-failure control current_user GET; an explicit "
+                "Instagram response does not by itself indicate a proxy failure.",
+                ErrorKind.UNKNOWN, retryable=True, raw=edit_exc,
+                short=f"Instagram current_user HTTP {control_status}")
+
+        if control_status == 200:
+            return EngineError(
+                "Instagram returned HTTP 200 from the post-failure control "
+                "current_user GET, but its payload did not confirm a user.pk; "
+                "preserving account status without treating the response as "
+                "a proxy failure.",
+                ErrorKind.UNKNOWN, retryable=True, raw=edit_exc,
+                short="edit_profile 403; current_user 200 without user.pk")
+
+        if control_exception is not None:
+            # Only concrete transport classifications (not a missing/invalid
+            # current_user payload) may route this failure through PROXY.
+            return classify_exception(control_exception)
+
+        return EngineError(
+            "Native edit_profile returned HTTP 403, but the post-failure "
+            "control current_user check produced no HTTP response; the account "
+            "is preserved and the control failure is not assumed to be a proxy error.",
+            ErrorKind.UNKNOWN, retryable=True, raw=edit_exc,
+            short="edit_profile 403; current_user control GET had no response")
+
+    def _control_rupload_session(self, rupload_exc: Exception) -> EngineError:
+        """GET current_user after rupload's 403 before judging session health."""
+        path = "/api/v1/accounts/current_user/"
+        response = None
+        control_status = 0
+        control_body = ""
+        control_error = ""
+        control_exception = None
+        payload = None
+        user = None
+        user_pk = ""
+
+        # Invalidate the pre-upload proof first. A post-failure result must come
+        # from this control request, not the earlier current_user preflight.
+        for name, value in (("_kraken_current_user_live", False),
+                            ("_kraken_current_user_id", ""),
+                            ("_kraken_current_user_checked_at", 0.0)):
+            try:
+                setattr(self.cl, name, value)
+            except Exception:  # noqa: BLE001
+                pass
+
         try:
             response = self.cl.request("GET", path)
             try:
@@ -1669,86 +2192,224 @@ class ApiEngine(BaseEngine):
             except (TypeError, ValueError):
                 control_status = 0
             control_body = str(getattr(response, "text", "") or "")
-            if control_status == 200:
-                capture = getattr(self.cl, "_capture_state_headers", None)
-                if callable(capture):
-                    try:
-                        capture(response)
-                    except Exception as exc:  # noqa: BLE001
-                        log.debug("[%s] control current_user headers: %s",
-                                  self.account_name, exc)
-                try:
-                    payload = response.json()
-                    user = payload.get("user") if isinstance(payload, dict) else None
-                    if isinstance(user, dict) and (user.get("pk")
-                                                   or user.get("username")):
-                        self._set_current_user(self.cl, user)
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("[%s] control current_user JSON: %s",
-                              self.account_name, exc)
-
-                message = (
-                    "Native rupload returned HTTP 403 login_required, but the "
-                    "control GET /api/v1/accounts/current_user/ returned HTTP "
-                    "200; treating this as a rupload/proxy rejection, not an "
-                    "expired account session. A rotating-proxy IP change can "
-                    "cause this; if the egress IP is unchanged, rupload may "
-                    "be blocked by the proxy ASN or a datacenter-proxy policy.")
-                log.warning("[%s] %s", self.account_name, message)
-                self.step(
-                    "rupload HTTP 403 login_required, но контрольный "
-                    "current_user вернул HTTP 200 — аккаунт остаётся живым; "
-                    "возможна смена IP rotating proxy; при неизменном IP "
-                    "возможен блок rupload по ASN/датацентровому прокси",
-                    "proxy", "warn")
-                return EngineError(
-                    message, ErrorKind.PROXY, retryable=True,
-                    raw=rupload_exc,
-                    short="rupload отклонён, current_user жив")
         except Exception as exc:  # noqa: BLE001
+            control_exception = exc
             control_error = str(exc or "")
-            error_response = getattr(exc, "response", None)
-            if error_response is not None:
-                response = error_response
+            response = getattr(exc, "response", None)
+            if response is not None:
                 try:
                     control_status = int(
-                        getattr(error_response, "status_code", 0) or 0)
+                        getattr(response, "status_code", 0) or 0)
                 except (TypeError, ValueError):
                     control_status = 0
-                control_body = str(getattr(error_response, "text", "") or "")
+                control_body = str(getattr(response, "text", "") or "")
+
+        if response is not None:
+            capture = getattr(self.cl, "_capture_state_headers", None)
+            if callable(capture):
+                try:
+                    capture(response)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("[%s] control current_user headers: %s",
+                              self.account_name, type(exc).__name__)
+            try:
+                payload = response.json()
+            except Exception:
+                # Only this post-failure current_user response can prove the
+                # session is alive; never reuse the earlier rupload payload.
+                payload = None
+            user = payload.get("user") if isinstance(payload, dict) else None
+            if isinstance(user, dict):
+                user_pk = str(user.get("pk") or "").strip()
+
+        header_present, fresh_claim_raw, matched_claim_name = (
+            tls._response_header_entry(
+                response, "x-ig-set-www-claim", "ig-set-www-claim",
+                "x-ig-www-claim", "ig-www-claim"))
+        client_state = getattr(self.cl, "state", {}) or {}
+        client_headers = getattr(self.cl, "headers", {}) or {}
+        private_headers = getattr(getattr(self.cl, "private", None),
+                                  "headers", {}) or {}
+        try:
+            from .. import ios_session as _ios_session
+            saved_claim = _ios_session.www_claim_from_sources(
+                client_state, client_headers, private_headers)
+            fresh_claim = _ios_session.normalize_www_claim(fresh_claim_raw)
+        except Exception:  # noqa: BLE001
+            saved_claim = ""
+            fresh_claim = ""
+        claim_metadata = tls._www_claim_response_metadata(
+            response, saved_value=saved_claim, present=header_present,
+            raw_value=fresh_claim_raw, matched_name=matched_claim_name)
+
+        def claim_label(value: str) -> str:
+            try:
+                from .. import ios_session as _ios_session
+                value = _ios_session.normalize_www_claim(value)
+                kind = _ios_session.classify_www_claim(value)
+            except Exception:  # noqa: BLE001
+                value = str(value or "").strip()
+                kind = ("missing" if not value else "zero" if value == "0"
+                        else "hmac" if value.lower().startswith("hmac.")
+                        else "other")
+            if kind == "missing":
+                return "absent"
+            if kind == "zero":
+                return "0"
+            label = "real_hmac" if kind == "hmac" else "real"
+            return f"{label}(len={len(value)})"
+
+        # Rupture classification requires the exact account identity from the
+        # fresh control GET, not merely a username or a stale preflight bit.
+        confirmed_live = control_status == 200 and bool(user_pk)
+        if confirmed_live:
+            try:
+                self._set_current_user(self.cl, user)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] control current_user state: %s",
+                          self.account_name, type(exc).__name__)
+        endpoint_text = str(
+            getattr(rupload_exc, "_kraken_rupload_endpoint", "")
+            or getattr(getattr(rupload_exc, "response", None), "url", "")
+            or "").lower()
+        rupload_endpoint = next((name for name in (
+            "rupload_igphoto", "rupload_igvideo")
+            if name in endpoint_text), "rupload")
+        diagnostic_parts = [
+            f"post-{rupload_endpoint} control GET current_user HTTP "
+            f"{control_status or 'no-response'}",
+            f"user_state={'present' if user_pk else 'absent'}",
+            f"fresh_claim_summary={claim_label(fresh_claim)}",
+            f"saved_claim_summary={claim_label(saved_claim)}",
+            f"www_claim_kind={claim_metadata['www_claim_kind']}",
+            f"www_claim_action={claim_metadata['www_claim_action']}",
+            "fresh_www_claim_present="
+            f"{'yes' if claim_metadata['fresh_www_claim_present'] else 'no'}",
+        ]
+        if "www_claim_length" in claim_metadata:
+            diagnostic_parts.extend((
+                f"www_claim_length={claim_metadata['www_claim_length']}",
+                "www_claim_sha256_prefix="
+                f"{claim_metadata['www_claim_sha256_prefix']}"))
+        diagnostic = " · ".join(diagnostic_parts)
+        log.warning("[%s] %s", self.account_name, diagnostic)
+        # Worker keeps `network` stage lines even when verbose task logging is
+        # disabled; this post-403 evidence must remain visible in task_logs.
+        self.step(diagnostic, "network",
+                  "info" if confirmed_live else "warn")
 
         control_text = f"{control_error} {control_body}".lower()
+        if (isinstance(payload, dict)
+                and _has_challenge_response(payload)):
+            classified = classify_exception(RuntimeError(
+                json.dumps(payload, ensure_ascii=False, default=str)))
+            if classified.kind in (ErrorKind.BANNED, ErrorKind.CHALLENGE):
+                return classified
+        if (is_logout_reason_2(payload) or is_logout_reason_2(control_text)):
+            return classify_exception(RuntimeError(
+                control_body or control_error or "logout_reason: 2"))
+
+        if control_status == 429:
+            return EngineError(
+                "Instagram returned HTTP 429 from the post-rupload control "
+                "current_user GET; this is an Instagram throttle, not a proxy "
+                "failure.",
+                ErrorKind.THROTTLE, retryable=True, raw=rupload_exc,
+                short="Instagram current_user ответил HTTP 429")
+        if 500 <= control_status <= 599:
+            return EngineError(
+                f"Instagram returned HTTP {control_status} from the "
+                "post-rupload control current_user GET; this upstream server "
+                "error is not a proxy failure.",
+                ErrorKind.UNKNOWN, retryable=True, raw=rupload_exc,
+                short=f"Instagram current_user HTTP {control_status}")
+
         login_required = any(marker in control_text for marker in (
             "login_required", "login required", "user_has_logged_out"))
         if control_status in (401, 403) or login_required:
             detail = f"HTTP {control_status}" if control_status else "login_required"
             message = (
                 "Native rupload returned HTTP 403 login_required and the "
-                f"control current_user check also rejected the session ({detail}).")
+                f"post-failure control current_user also rejected the session ({detail}).")
+            try:
+                from .. import http_log
+                safe_body = http_log.mask_secrets(
+                    control_body or control_error, max_length=1000)
+            except Exception:  # noqa: BLE001
+                safe_body = "<control response redacted>"
             log.error("[%s] %s · control response=%s",
-                      self.account_name, message,
-                      control_body[:240] or control_error[:240] or "<empty>")
-            self.step("rupload и контрольный current_user отклонили сессию "
-                      f"({detail})", "session", "error")
+                      self.account_name, message, safe_body or "<empty>")
+            self.step("rupload 403 и post-failure current_user "
+                      f"отклонил сессию ({detail})", "session", "error")
             return EngineError(
                 message, ErrorKind.SESSION, retryable=False,
                 raw=rupload_exc,
                 short="контрольный current_user подтвердил login_required")
 
-        detail = (f"HTTP {control_status}" if control_status
-                  else (control_error[:160] or "без HTTP-ответа"))
+        if control_status == 407:
+            if control_exception is not None:
+                classified_control = classify_exception(control_exception)
+                if classified_control.kind == ErrorKind.PROXY:
+                    return classified_control
+            return EngineError(
+                "The post-rupload current_user GET received HTTP 407 from the "
+                "proxy; this is a proxy authentication failure, not an IG "
+                "session response.",
+                ErrorKind.PROXY, retryable=True,
+                raw=control_exception or rupload_exc,
+                short="rupload control current_user: proxy HTTP 407")
+
+        if confirmed_live:
+            message = (
+                "Native rupload returned HTTP 403 login_required, but the "
+                "post-failure current_user GET confirmed user_state=present "
+                "with HTTP 200; this rupload rejection is not proof that the "
+                "account session expired. Try a rotating-proxy IP change; if "
+                "the egress IP is unchanged, check the proxy ASN and "
+                "datacenter-proxy policy.")
+            log.warning("[%s] %s", self.account_name, message)
+            self.step(
+                "rupload HTTP 403 login_required, но контрольный GET "
+                "current_user HTTP 200 подтвердил user_state=present; "
+                "сессия жива, 180-минутная пауза по одному rupload 403 не ставится",
+                "proxy", "warn")
+            return EngineError(
+                message, ErrorKind.PROXY, retryable=True,
+                raw=rupload_exc,
+                short="rupload отклонён, current_user подтверждает живую сессию")
+
+        detail = (f"HTTP {control_status}" if control_status else
+                  "без подтверждённого HTTP-ответа")
+        if control_status == 200:
+            detail += " (user.pk отсутствует)"
         message = (
-            "Native rupload returned HTTP 403 login_required, but the control "
-            f"current_user check did not confirm login_required/401/403 ({detail}); "
-            "preserving the account status and classifying this as a proxy rejection.")
+            "Native rupload returned HTTP 403 login_required, but the "
+            f"post-failure current_user check was inconclusive ({detail}); "
+            "preserving account status without assuming this was a proxy failure.")
         log.warning("[%s] %s", self.account_name, message)
-        self.step("rupload 403: контрольный current_user не подтвердил "
-                  "истечение сессии — сохраняю статус аккаунта",
-                  "proxy", "warn")
+        self.step("rupload 403: post-failure current_user не подтвердил "
+                  "истечение сессии — статус аккаунта сохраняется",
+                  "network", "warn")
+
+        if control_status and control_status != 200:
+            return EngineError(
+                f"Instagram returned HTTP {control_status} from the "
+                "post-rupload control current_user GET; an explicit "
+                "Instagram response does not by itself indicate a proxy failure.",
+                ErrorKind.UNKNOWN, retryable=True,
+                raw=control_exception or rupload_exc,
+                short=f"Instagram current_user HTTP {control_status}")
+        if control_status == 200:
+            return EngineError(
+                message, ErrorKind.UNKNOWN, retryable=True,
+                raw=rupload_exc,
+                short="rupload 403; current_user 200 without user.pk")
+        if control_exception is not None:
+            return classify_exception(control_exception)
         return EngineError(
-            message, ErrorKind.PROXY, retryable=True,
+            message, ErrorKind.UNKNOWN, retryable=True,
             raw=rupload_exc,
-            short="rupload отклонён; сессия аккаунта не подтверждена как мёртвая")
+            short="rupload 403; current_user control GET had no response")
 
     def upload(self, video: Path, caption: str,
                thumb: Path | None = None) -> UploadResult:
@@ -1775,14 +2436,30 @@ class ApiEngine(BaseEngine):
         cover_enabled = self._cover_toggle_enabled(thumb)
         cover_raw = b""
         if cover_enabled:
-            thumb = self._ensure_thumb(video, thumb)
-            cover_path = Path(thumb) if thumb else None
-            if cover_path is not None and cover_path.exists():
-                cover_raw = cover_path.read_bytes()
-            if not cover_raw:
-                raise EngineError(
-                    "не смог прочитать включённую обложку — залив отменён",
-                    ErrorKind.MEDIA, False, short="нет обложки для залива")
+            supplied_thumb = Path(thumb) if thumb else None
+            try:
+                supplied_thumb_valid = bool(
+                    supplied_thumb is not None
+                    and supplied_thumb.is_file()
+                    and supplied_thumb.stat().st_size > 0)
+            except OSError:
+                supplied_thumb_valid = False
+            generated_thumb_path = None
+            try:
+                thumb = self._ensure_thumb(video, thumb)
+                cover_path = Path(thumb) if thumb else None
+                if not supplied_thumb_valid:
+                    generated_thumb_path = cover_path
+                if cover_path is not None and cover_path.is_file():
+                    cover_raw = cover_path.read_bytes()
+                if not cover_raw:
+                    raise EngineError(
+                        "не смог прочитать включённую обложку — залив отменён",
+                        ErrorKind.MEDIA, False, short="нет обложки для залива")
+            finally:
+                # Once materialized as bytes the generated frame is no longer
+                # needed. Worker-provided covers are left to its scope cleanup.
+                self._discard_generated_thumb(generated_thumb_path)
 
         from .. import ios_upload
         from .. import media as _media
@@ -1792,7 +2469,6 @@ class ApiEngine(BaseEngine):
             if callable(should_stop) and should_stop():
                 raise EngineError("залив остановлен пользователем", ErrorKind.UNKNOWN,
                                   retryable=False, short="остановлено пользователем")
-            current_user_confirmed = False
             try:
                 self.step(f"загружаю видео в Instagram · попытка "
                           f"{attempt}/{self.max_retries}", "upload")
@@ -1842,12 +2518,19 @@ class ApiEngine(BaseEngine):
                 # перекомпилированный mp4 — не один и тот же кадр.
                 from .. import ios_session as _ios_meta
                 _acc = dict(self.account or {})
-                tz_name = str(((_ios_meta.dump_from_account(_acc) or {})
-                               .get("ua_profile") or {}).get("tz_name") or "")
+                network_profile = (getattr(self, "_egress_locale_profile", {})
+                                   or {})
+                profile_tz = str(network_profile.get("iana_tz") or "").strip()
+                manual_fixed_offset = (
+                    network_profile.get("tz_offset_source") == "manual"
+                    and network_profile.get("timezone_source") != "manual")
+                tz_name = ("" if manual_fixed_offset else profile_tz or str(
+                    ((_ios_meta.dump_from_account(_acc) or {})
+                     .get("ua_profile") or {}).get("tz_name") or ""))
                 # Render/уникализация уже завершены. Проверяем живость
                 # current_user на том же sticky proxy прямо перед rupload,
                 # чтобы между auth check и первым байтом не было паузы FFmpeg.
-                current_user_confirmed = bool(self.check_session())
+                self.check_session()
                 result_body = ios_upload.publish_reels(
                     self.cl, video_bytes=raw, caption=caption,
                     video_meta=meta, cover_bytes=cover_raw,
@@ -1863,8 +2546,10 @@ class ApiEngine(BaseEngine):
                 has_challenge = _has_challenge_response(result_body)
                 if result_status in {"fail", "error"} or has_challenge:
                     raw_response = json.dumps(result_body, ensure_ascii=False)
-                    log.error("configure_to_clips returned status=%s raw Instagram response=%s",
-                              result_status, raw_response)
+                    safe_response = http_log.mask_secrets(
+                        raw_response, max_length=8192)
+                    log.error("configure_to_clips returned status=%s Instagram response=%s",
+                              result_status, safe_response)
                     classified = classify_exception(RuntimeError(raw_response))
                     if classified.kind in (
                             ErrorKind.BANNED, ErrorKind.CHALLENGE,
@@ -1874,23 +2559,36 @@ class ApiEngine(BaseEngine):
                     if result_status not in {"fail", "error"}:
                         raise EngineError(
                             f"configure_to_clips вернул challenge: "
-                            f"{raw_response[:500]}",
+                            f"{safe_response[:500]}",
                             ErrorKind.UNKNOWN, retryable=False, raw=result_body)
                     raise EngineError(
-                        f"configure_to_clips отказал: {raw_response[:500]}",
+                        f"configure_to_clips отказал: {safe_response[:500]}",
                         ErrorKind.MEDIA, retryable=False, raw=result_body)
-                pk = self._media_pk(result_body)
-                code = self._media_code(result_body)
-                if not pk and not code:
+                if result_status != "ok":
                     raw_response = json.dumps(result_body, ensure_ascii=False)
-                    log.error("configure_to_clips returned no media_id/media_code; "
-                              "raw Instagram response=%s", raw_response)
+                    safe_response = http_log.mask_secrets(
+                        raw_response, max_length=8192)
+                    log.error("configure_to_clips did not confirm status=ok; "
+                              "Instagram response=%s", safe_response)
+                    # A successful-looking but unrecognized/empty response may
+                    # still mean the Reel was committed. Never re-upload the
+                    # video or cover on this ambiguous outcome.
                     raise EngineError(
                         "configure_to_clips не подтвердил публикацию "
-                        "(нет media_id/media_code)", ErrorKind.PARSE,
-                        retryable=True, raw=result_body)
-                if not code:
-                    code = pk
+                        f"(status={result_status or 'missing'})",
+                        ErrorKind.PARSE, retryable=False, raw=result_body)
+                pk = self._media_pk(result_body)
+                code = self._media_code(result_body)
+                if not pk or not code:
+                    raw_response = json.dumps(result_body, ensure_ascii=False)
+                    safe_response = http_log.mask_secrets(
+                        raw_response, max_length=8192)
+                    log.error("configure_to_clips returned incomplete media identity; "
+                              "Instagram response=%s", safe_response)
+                    raise EngineError(
+                        "configure_to_clips не подтвердил публикацию "
+                        "(требуются media.pk и media.code)", ErrorKind.PARSE,
+                        retryable=False, raw=result_body)
 
                 self.step("видео принято, публикую", "publish")
                 self.save()
@@ -1921,8 +2619,10 @@ class ApiEngine(BaseEngine):
                         self.cl.delay_range = self._saved_delay_x
                 except Exception:  # noqa: BLE001
                     pass
-                if (current_user_confirmed
-                        and self._is_rupload_login_rejection(exc)):
+                if self._is_rupload_login_rejection(exc):
+                    # The upload may only be classified as SESSION after a
+                    # fresh post-403 current_user GET, even if an earlier
+                    # preflight did not set the local confirmation flag.
                     last_err = self._control_rupload_session(exc)
                 else:
                     last_err = classify_exception(exc)
@@ -2022,9 +2722,21 @@ class ApiEngine(BaseEngine):
             return HealthStatus(False, self.name, False, "", str(err))
 
     def close(self) -> None:
-        self.save()
-        self.cl = None
-        self._logged_in = False
+        """Persist this account's state and close its private HTTP transport."""
+        client = self.cl
+        try:
+            self.save()
+        finally:
+            self.cl = None
+            self._logged_in = False
+            transport = getattr(client, "private", None)
+            close = getattr(transport, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("[%s] закрытие HTTP-транспорта: %s",
+                              self.account_name, exc)
 
     # ---------------- статистика ----------------
 
@@ -2111,21 +2823,64 @@ class ApiEngine(BaseEngine):
             raise FileNotFoundError(f"файл аватарки не найден: {path}")
 
         from .. import ios_avatar
-        if isinstance(self.cl, tls.NativeIosClient):
-            # This helper normalizes the source to JPEG and delegates both
-            # rupload_igphoto and change_profile_picture to the same native
-            # client, sharing the generated upload_id between the requests.
-            result = ios_avatar.set_profile_picture(
-                self.cl, path, dump=False)
+        has_avatar_fallback = (
+            getattr(self.cl, "private", None) is not None
+            and callable(getattr(self.cl, "photo_rupload", None)))
+        if isinstance(self.cl, tls.NativeIosClient) or has_avatar_fallback:
+            # NativeIosClient handles both steps directly. A legacy wrapper
+            # with a private transport uses ios_avatar's photo_rupload fallback;
+            # either path preserves a rupload 403 for the post-failure control.
+            try:
+                result = ios_avatar.set_profile_picture(
+                    self.cl, path, dump=False,
+                    raise_native_http_errors=True)
+            except Exception as exc:  # noqa: BLE001
+                response = getattr(exc, "response", None)
+                try:
+                    status = int(getattr(response, "status_code", 0) or 0)
+                except (TypeError, ValueError):
+                    status = 0
+                endpoint = (getattr(exc, "_kraken_endpoint", "")
+                            or getattr(exc, "_kraken_request_path", "")
+                            or getattr(response, "url", ""))
+                if (status == 400
+                        and http_log.is_change_profile_picture_url(endpoint)):
+                    reason = str(getattr(exc, "avatar_update_reason", "") or
+                                 http_log.change_profile_picture_failure_reason(
+                                     getattr(response, "text", ""),
+                                     url=endpoint, http_status=status))
+                    try:
+                        exc.avatar_update_status = "failed"
+                        exc.avatar_update_reason = reason
+                        exc._kraken_endpoint = endpoint
+                        exc._kraken_request_path = endpoint
+                    except Exception:  # noqa: BLE001
+                        pass
+                if self._is_rupload_login_rejection(exc):
+                    raise self._control_rupload_session(exc) from exc
+                if self._fallback_requires_session_stop(exc):
+                    raise EngineError(
+                        "Native avatar profile change exhausted or skipped "
+                        "its single auth-mode fallback; profile changes are "
+                        "stopped until the iOS session is refreshed.",
+                        ErrorKind.SESSION, retryable=False, raw=exc,
+                        short="auth_mode_fallback_failed: session_expired") from exc
+                raise
             if not result.get("ok"):
                 raise RuntimeError(
                     result.get("error") or "Native iOS не подтвердил смену аватарки")
         else:
-            # Keep the non-iOS API engine path working while applying the same
-            # JPEG normalization to its input image.
+            # Keep simple legacy clients that expose only this convenience
+            # method compatible, while still checking a response-bearing
+            # rupload 403 before classifying it.
             image_bytes, _mime = ios_avatar._image_bytes(path)
             upload_id = str(int(time.time() * 1000))
-            result = self.cl.change_profile_picture(image_bytes, upload_id)
+            try:
+                result = self.cl.change_profile_picture(image_bytes, upload_id)
+            except Exception as exc:  # noqa: BLE001
+                if self._is_rupload_login_rejection(exc):
+                    raise self._control_rupload_session(exc) from exc
+                raise
             if (result is False
                     or (isinstance(result, dict)
                         and str(result.get("status") or "").lower()
@@ -2138,17 +2893,112 @@ class ApiEngine(BaseEngine):
         self.save()
         return True
 
-    def change_bio(self, bio: str) -> bool:
-        """Update biography with a signed Native iOS edit_profile form."""
+    @staticmethod
+    def _profile_edit_failure(result) -> str:
+        """Return a redacted diagnostic unless edit_profile explicitly says ok."""
+        if (isinstance(result, dict)
+                and str(result.get("status") or "").strip().lower() == "ok"):
+            return ""
+        if isinstance(result, dict):
+            detail = result.get("message") or result
+        else:
+            detail = "edit_profile response did not confirm status=ok"
+        try:
+            return http_log.mask_trace_text(detail)[:200]
+        except Exception:  # noqa: BLE001
+            return "edit_profile response was rejected"
+
+    @staticmethod
+    def _edit_profile_bio_response(result):
+        """Return (present, value) for the response's actual biography field."""
+        if not isinstance(result, dict):
+            return False, None
+        user = result.get("user")
+        if isinstance(user, dict) and "biography" in user:
+            return True, user.get("biography")
+        if "biography" in result:
+            return True, result.get("biography")
+        return False, None
+
+    @classmethod
+    def _bio_update_response_status(cls, result, requested_bio):
+        if (not isinstance(result, dict)
+                or str(result.get("status") or "").strip().lower() != "ok"):
+            return "failed", False, None
+        if result.get("skipped"):
+            # account_edit only skips after a live profile read matched the
+            # requested value; this is verified current state, not a new POST.
+            return "updated", False, None
+        present, returned = cls._edit_profile_bio_response(result)
+        if not present:
+            return "unconfirmed", False, None
+        if returned == requested_bio:
+            return "updated", True, returned
+        return "mismatch", True, returned
+
+    def _trace_edit_profile_bio_result(self, requested_bio, result, status,
+                                       *, changed: bool) -> None:
+        present, returned = self._edit_profile_bio_response(result)
+        returned_length = (len(str(returned)) if present and returned is not None
+                           else 0 if present else None)
+        metadata = getattr(
+            getattr(self, "cl", None), "_kraken_last_edit_profile_metadata", {})
+        metadata = metadata if isinstance(metadata, dict) else {}
+        try:
+            http_log.trace_edit_profile_fields(
+                stage="result",
+                requested_fields=metadata.get("requested_fields", ["biography"]),
+                sent_fields=metadata.get("sent_fields", ["biography"]),
+                skipped_missing_fields=metadata.get(
+                    "skipped_missing_fields", []),
+                name_source=metadata.get("name_source", "missing"),
+                bio_update_status=status,
+                bio_len_requested=len(requested_bio),
+                bio_len_returned=returned_length,
+                bio_returned_present=present,
+                changed=changed,
+                changed_fields=metadata.get("changed_fields", []))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("edit_profile bio result trace skipped: %s",
+                      type(exc).__name__)
+        self._kraken_bio_update_status = status
+        self._kraken_bio_update_changed = bool(changed)
+
+    def change_bio(self, bio: str, *, requested_fields=None) -> bool:
+        """Update biography and accept success only when the server confirms it."""
         if not self._logged_in:
             self.login()
-        bio = (bio or "")[:150]
-        result = self.cl.account_edit(biography=bio)
-        if (isinstance(result, dict)
-                and str(result.get("status") or "").lower() in {"fail", "error"}):
-            raise RuntimeError(
-                "Instagram rejected bio update: "
-                + str(result.get("message") or result)[:200])
+        bio = str(bio or "")[:150]
+        requested = ("biography",) if requested_fields is None else requested_fields
+        self._kraken_bio_update_status = ""
+        self._kraken_bio_update_changed = False
+        try:
+            result = self._account_edit_with_control_get(
+                requested_fields=requested, biography=bio)
+        except Exception:
+            self._trace_edit_profile_bio_result(
+                bio, {}, "failed", changed=False)
+            raise
+
+        status, returned_present, returned = self._bio_update_response_status(
+            result, bio)
+        changed = bool(status == "updated" and not (
+            isinstance(result, dict) and result.get("skipped")))
+        self._trace_edit_profile_bio_result(
+            bio, result, status, changed=changed)
+        if status == "failed":
+            failure = self._profile_edit_failure(result)
+            raise RuntimeError("Instagram rejected bio update: " + failure)
+        if status in {"unconfirmed", "mismatch"}:
+            invalidate = getattr(
+                self.cl, "_invalidate_current_edit_fields_cache", None)
+            if callable(invalidate):
+                invalidate()
+            message = ("bio_update_status=mismatch" if status == "mismatch"
+                       else "bio_update_status=unconfirmed")
+            self.step(message + " · био не подтверждено", "profile", "warn")
+            return False
+
         self.save()
         if isinstance(result, dict) and result.get("skipped"):
             self.step("био уже совпадает с текущим", "profile")
@@ -2156,13 +3006,21 @@ class ApiEngine(BaseEngine):
         self.step(f"био обновлено · {len(bio)} симв.", "profile")
         return True
 
-    def change_name(self, first_name: str) -> bool:
+    def change_name(self, first_name: str, *, requested_fields=None) -> bool:
         """Update the display name while preserving live account-edit fields."""
         if not self._logged_in:
             self.login()
         name = str(first_name or "").strip()[:30]
-        self.cl.account_edit(first_name=name)
+        requested = ("first_name",) if requested_fields is None else requested_fields
+        result = self._account_edit_with_control_get(
+            requested_fields=requested, first_name=name)
+        failure = self._profile_edit_failure(result)
+        if failure:
+            raise RuntimeError("Instagram rejected name update: " + failure)
         self.save()
+        if isinstance(result, dict) and result.get("skipped"):
+            self.step("имя профиля уже совпадает с текущим", "profile")
+            return True
         self.step(f"имя профиля обновлено · {len(name)} симв.", "profile")
         return True
 
@@ -2260,7 +3118,12 @@ class ApiEngine(BaseEngine):
             self.login()
         data = Path(path).read_bytes()
         upload_id = str(int(time.time() * 1000))
-        self.cl.upload_photo(Path(path).name, data, upload_id)
+        try:
+            self.cl.upload_photo(Path(path).name, data, upload_id)
+        except Exception as exc:  # noqa: BLE001
+            if self._is_rupload_login_rejection(exc):
+                raise self._control_rupload_session(exc) from exc
+            raise
         result = self.cl._form("/api/v1/media/configure/?photo=1", {
             "upload_id": upload_id, "caption": caption or "",
             "device_id": self.cl.uuids.get("device_id", "")})
@@ -2319,7 +3182,28 @@ class ApiEngine(BaseEngine):
         # Через нативный POST edit_profile — тот же заголовочный набор, что
         # у остальных POST. Раньше здесь был _unsupported_native, то есть
         # тихий отказ: ссылка в описании не ставилась, а лог обещал успех.
-        self.cl.account_edit(biography=bio)
+        try:
+            result = self._account_edit_with_control_get(
+                requested_fields=("biography",), biography=bio)
+        except Exception:
+            self._trace_edit_profile_bio_result(
+                bio, {}, "failed", changed=False)
+            raise
+        status, _returned_present, _returned = self._bio_update_response_status(
+            result, bio)
+        changed = bool(status == "updated" and not (
+            isinstance(result, dict) and result.get("skipped")))
+        self._trace_edit_profile_bio_result(
+            bio, result, status, changed=changed)
+        if status == "failed":
+            failure = self._profile_edit_failure(result)
+            raise RuntimeError("Instagram rejected bio link update: " + failure)
+        if status in {"unconfirmed", "mismatch"}:
+            invalidate = getattr(
+                self.cl, "_invalidate_current_edit_fields_cache", None)
+            if callable(invalidate):
+                invalidate()
+            return False
         # проверка после сохранения: Instagram мог обрезать или отклонить
         try:
             me = self.cl.get_current_user()

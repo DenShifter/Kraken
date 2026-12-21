@@ -582,6 +582,18 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         pass
 
+    # Print before any startup check so even an early failure leaves a copy
+    # identity in console/startup.log. Re-emit through the configured logger
+    # after uvicorn imports the API module below.
+    identity_line = ""
+    try:
+        from kraken.build_identity import copy_identity_line
+        identity_line = copy_identity_line()
+        print(identity_line)
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("kraken.startup").debug(
+            "copy identity unavailable: %s", type(exc).__name__)
+
     problem = _selfcheck()
     if problem:
         return _selfcheck_report(problem)
@@ -658,6 +670,8 @@ def main() -> int:
         logging.getLogger("kraken.startup").info(
             "access-лог готов: обработчиков=%d, фильтров=%d",
             len(lg.handlers), len(lg.filters))
+        if identity_line:
+            logging.getLogger("kraken.startup").info("%s", identity_line)
 
     if _orig_startup:
         server.startup = _startup_and_fix

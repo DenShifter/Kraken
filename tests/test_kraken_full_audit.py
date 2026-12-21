@@ -280,6 +280,32 @@ class FullAuditProxyFinallyTests(unittest.TestCase):
                 store.close()
 
 
+class FullAuditPublicAccountPrivacyTests(unittest.TestCase):
+    def test_stored_profile_fields_are_not_returned_to_the_ui(self):
+        public = api._public_account({
+            "id": 1, "name": "private-profile", "username": "private-profile",
+            "password": "", "cookies": "", "totp_secret": "",
+            "platform": "ios", "ios_token": "", "ios_meta_json": "{}",
+            "ios_device_json": "{}", "ios_ua_json": "{}",
+            "ios_app_json": "{}", "uuids": "{}",
+            "profile_fields_json": "private-email@example.test",
+        })
+        self.assertNotIn("profile_fields_json", public)
+        self.assertNotIn("private-email@example.test", repr(public))
+
+    def test_public_account_cookie_summary_omits_stable_user_id(self):
+        public = api._public_account({
+            "id": 2, "name": "cookie-account", "username": "cookie-account",
+            "password": "", "cookies": (
+                "sessionid=123456%3A" + "a" * 32 + "; ds_user_id=123456"),
+            "totp_secret": "", "platform": "android",
+        })
+
+        self.assertEqual(public["cookies_info"]["count"], 2)
+        self.assertNotIn("user_id", public["cookies_info"])
+        self.assertNotIn("123456", repr(public["cookies_info"]))
+
+
 class FullAuditUpdatedStateHeaderTests(unittest.TestCase):
     def test_ig_set_headers_update_session_state_and_are_persisted(self):
         client = tls.NativeIosClient.__new__(tls.NativeIosClient)
@@ -323,6 +349,7 @@ def load_tests(loader, standard_tests, pattern):
         suite.addTests(loader.loadTestsFromModule(module))
     suite.addTests(loader.loadTestsFromTestCase(FullAuditPresetToggleTests))
     suite.addTests(loader.loadTestsFromTestCase(FullAuditProxyFinallyTests))
+    suite.addTests(loader.loadTestsFromTestCase(FullAuditPublicAccountPrivacyTests))
     suite.addTests(loader.loadTestsFromTestCase(FullAuditUpdatedStateHeaderTests))
     return suite
 

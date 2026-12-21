@@ -12,7 +12,8 @@ import shutil
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/home/user/kraken")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 
@@ -20,29 +21,14 @@ import certifi  # noqa: E402
 
 REAL_CA = certifi.where()
 BAD_CA = "/tmp/проверка кириллицы/certs/cacert_бэкап.pem"
-# Папку надо создать: раньше тест падал FileNotFoundError на чистой машине,
-# и проверка кириллицы в пути просто не доходила до дела.
-Path(BAD_CA).parent.mkdir(parents=True, exist_ok=True)
-shutil.copyfile(REAL_CA, BAD_CA)
 
 # Кириллица в пути ровно там, откуда libcurl берёт корневые сертификаты.
 # На Windows libcurl получает путь как ANSI (char*) и fopen его не находит;
 # отсюда curl: (77) -> SSLError -> ClientConnectionError.
-certifi.where = lambda: BAD_CA
 import curl_cffi.curl as _cc  # noqa: E402
-
-_cc.DEFAULT_CACERT = BAD_CA
 
 from kraken.engines.api_engine import ApiEngine  # noqa: E402
 from kraken.engines.base import classify_exception  # noqa: E402
-
-# Стенд поднимается сам: раньше требовались файлы /tmp/tlsstand/{cert,key}.pem,
-# которых на чистой машине нет, и проверки падали «Could not connect».
-try:
-    import stand_tls as _st
-    _st.start_tls()
-except Exception as exc:  # noqa: BLE001
-    print(f"  TLS-стенд не поднялся: {type(exc).__name__}: {exc}")
 
 ACC = {"id": 99, "username": "probe", "engine": "api", "cookies": "",
        "password": "", "proxy": "", "enabled": 1}
@@ -211,27 +197,48 @@ def t_network_error_is_not_cookies():
         eng.close()
 
 
-print("=" * 70)
-print("КОНТРОЛЬНЫЙ ТЕСТ: Windows + кириллица + самоподписанный серт + прокси")
-print("=" * 70)
-print(f"CA-файл (с кириллицей): {BAD_CA}")
-print(f"прокси: {PROXY} (Basic-auth user:pass)")
-print(f"цель:   {URL} (самоподписанный сертификат)")
-print()
+def main():
+    # Keep the Windows/TLS integration fixture out of pytest import-time
+    # collection; the standalone script still owns and runs this setup.
+    Path(BAD_CA).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REAL_CA, BAD_CA)
+    certifi.where = lambda: BAD_CA
+    _cc.DEFAULT_CACERT = BAD_CA
 
-check("private transport через прокси с auth", t_proxy_ssl)
-check("нет зависимости от пути с кириллицей", t_no_cyrillic_ca_dependency)
-check("транспорт не подменяется instagrapi", t_transport_not_hijacked)
-check("откат на requests ЗАПРЕЩЁН (SSLError -> PROXY)", t_no_fallback_to_requests)
-check("сеть не выдаётся за «куки не подошли»", t_network_error_is_not_cookies)
+    # Стенд поднимается сам: раньше требовались файлы /tmp/tlsstand/{cert,key}.pem,
+    # которых на чистой машине нет, и проверки падали «Could not connect».
+    try:
+        import stand_tls as _st
+        _st.start_tls()
+    except Exception as exc:  # noqa: BLE001
+        print(f"  TLS-стенд не поднялся: {type(exc).__name__}: {exc}")
 
-ok = 0
-for name, passed, detail in results:
-    mark = "OK  " if passed else "ПРОВАЛ"
-    print(f"[{mark}] {name}")
-    print(f"        {detail}")
-    ok += passed
+    print("=" * 70)
+    print("КОНТРОЛЬНЫЙ ТЕСТ: Windows + кириллица + самоподписанный серт + прокси")
+    print("=" * 70)
+    print(f"CA-файл (с кириллицей): {BAD_CA}")
+    print(f"прокси: {PROXY} (Basic-auth user:pass)")
+    print(f"цель:   {URL} (самоподписанный сертификат)")
+    print()
 
-print()
-print(f"ИТОГ: {ok}/{len(results)} проверок пройдено")
-sys.exit(0 if ok == len(results) else 1)
+    check("private transport через прокси с auth", t_proxy_ssl)
+    check("нет зависимости от пути с кириллицей", t_no_cyrillic_ca_dependency)
+    check("транспорт не подменяется instagrapi", t_transport_not_hijacked)
+    check("откат на requests ЗАПРЕЩЁН (SSLError -> PROXY)",
+          t_no_fallback_to_requests)
+    check("сеть не выдаётся за «куки не подошли»", t_network_error_is_not_cookies)
+
+    ok = 0
+    for name, passed, detail in results:
+        mark = "OK  " if passed else "ПРОВАЛ"
+        print(f"[{mark}] {name}")
+        print(f"        {detail}")
+        ok += passed
+
+    print()
+    print(f"ИТОГ: {ok}/{len(results)} проверок пройдено")
+    sys.exit(0 if ok == len(results) else 1)
+
+
+if __name__ == "__main__":
+    main()

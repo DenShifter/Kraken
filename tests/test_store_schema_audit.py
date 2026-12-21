@@ -19,6 +19,8 @@ JOBS_TYPES = {
     "status": "TEXT",
     "scheduled_at": "REAL",
     "force_now": "INTEGER",
+    "intro_creative_id": "INTEGER",
+    "intro_key": "TEXT",
     "engine": "TEXT",
     "verified": "INTEGER",
     "upload_sec": "REAL",
@@ -36,6 +38,7 @@ ACCOUNT_TYPES = {
     "ios_ua_json": "TEXT",
     "ios_app_json": "TEXT",
     "ios_meta_json": "TEXT",
+    "profile_fields_json": "TEXT",
     "uuids": "TEXT",
     "status": "TEXT",
     "status_detail": "TEXT",
@@ -45,11 +48,12 @@ ACCOUNT_TYPES = {
 
 PRESET_INTEGER_FIELDS = {
     "id", "posts_per_acc", "files_per_acc", "pause_min", "pause_max",
-    "caption_on", "delete_used", "cover_on", "covers_per_acc",
+    "caption_on", "delete_used", "cover_on", "covers_per_acc", "intro_on",
     "delete_covers", "uniq_on", "slides_count", "deep_uniq", "bg_on",
     "bg_scale", "bg_blur", "bg_dark", "overlay_on", "delete_render_assets",
+    "delete_bg_used", "delete_overlay_used",
     "overlay_opacity", "overlay_scale", "overlay_x", "overlay_y",
-    "uniq_rotate", "uniq_speed", "uniq_audio", "cover_enabled",
+    "uniq_rotate", "uniq_speed", "uniq_audio", "uniq_rgbshift", "cover_enabled",
     "shuffle_files", "show_in_grid", "warmup_on", "warmup_posts",
     "warmup_like", "warmup_pause_min", "warmup_pause_max", "tags_on",
     "tags_phrase", "tags_norepeat", "uniq_meta", "uniq_noise", "uniq_color",
@@ -71,7 +75,7 @@ PRESET_INTEGER_FIELDS = {
 }
 
 PRESET_FOLDERS = {
-    "video_folder", "cover_folder", "story_folder", "photo_folder",
+    "video_folder", "intro_folder", "cover_folder", "story_folder", "photo_folder",
     "bg_folder", "overlay_folder", "story_cover_folder", "avatar_folder",
 }
 
@@ -117,8 +121,8 @@ class StoreSchemaAuditTests(unittest.TestCase):
                 required_tables = {
                     "accounts", "account_lists", "proxies", "proxy_lists",
                     "creatives", "presets", "configs", "tasks", "task_logs",
-                    "jobs", "published_history", "tagsets", "preset_profiles",
-                    "settings", "events", "steps",
+                    "jobs", "published_history", "preset_intro_history",
+                    "tagsets", "preset_profiles", "settings", "events", "steps",
                 }
                 self.assertTrue(required_tables.issubset(table_names),
                                 sorted(required_tables - table_names))
@@ -130,6 +134,7 @@ class StoreSchemaAuditTests(unittest.TestCase):
                     "idx_preset_files", "idx_task_logs", "idx_pub_login",
                     "idx_sniper_media", "idx_sniper_acc", "idx_follow_acc",
                     "idx_follow_target", "idx_profiles_free",
+                    "idx_intro_history_preset",
                 }.issubset(index_names))
 
                 jobs = self._columns(store, "jobs")
@@ -175,6 +180,18 @@ class StoreSchemaAuditTests(unittest.TestCase):
                     ("clip.mp4", "/tmp/clip.mp4", "audit-hash")).lastrowid
                 preset_id = store.add_preset("audit preset", video_folder="/tmp")
                 self.assertIsNotNone(preset_id)
+                preset_defaults = store.preset(preset_id)
+                for field in ("uniq_on", "uniq_meta", "uniq_noise",
+                              "uniq_color", "uniq_rgbshift", "uniq_rotate",
+                              "uniq_speed", "uniq_audio", "overlay_on"):
+                    with self.subTest(default=field):
+                        self.assertEqual(preset_defaults[field], 1)
+                self.assertEqual(preset_defaults["bg_on"], 0)
+                self.assertEqual(preset_defaults["overlay_opacity"], 25)
+                self.assertEqual(preset_defaults["overlay_scale"], 100)
+                self.assertEqual(preset_defaults["overlay_pos"], "center")
+                self.assertEqual(preset_defaults["delete_bg_used"], 0)
+                self.assertEqual(preset_defaults["delete_overlay_used"], 0)
                 config_id = store.add_config("audit config", preset_id=preset_id)
                 with self.assertRaisesRegex(ValueError, "unknown presets columns"):
                     store.add_preset(
@@ -268,7 +285,7 @@ class StoreSchemaAuditTests(unittest.TestCase):
                 store.update_creative(creative_id, caption="updated")
                 store.update_preset(preset_id, caption="updated")
                 store.update_config(config_id, concurrency=3)
-                store.update_task(task_id, status="done")
+                store.finalize_task(task_id)
                 store.update_tagset(tagset_id, phrase="updated")
                 with self.assertRaisesRegex(ValueError, "unknown presets columns"):
                     store.update_preset(
@@ -485,6 +502,35 @@ class StoreSchemaAuditTests(unittest.TestCase):
                 self.assertIn("idx_jobs_status", index_names)
             finally:
                 store.close()
+
+    def test_legacy_render_asset_delete_flag_migrates_once(self):
+        with tempfile.TemporaryDirectory(prefix="kraken-preset-cleanup-") as td:
+            db_path = Path(td) / "state.db"
+            store = Store(db_path)
+            try:
+                preset_id = store.add_preset(
+                    "legacy cleanup", delete_render_assets=1)
+            finally:
+                store.close()
+
+            migrated = Store(db_path)
+            try:
+                row = migrated.preset(preset_id)
+                self.assertEqual(row["delete_bg_used"], 1)
+                self.assertEqual(row["delete_overlay_used"], 1)
+                self.assertEqual(row["delete_render_assets"], 0)
+                migrated.update_preset(preset_id, delete_bg_used=0,
+                                       delete_overlay_used=0)
+            finally:
+                migrated.close()
+            reopened = Store(db_path)
+            try:
+                row = reopened.preset(preset_id)
+                # The consumed legacy value cannot re-enable them later.
+                self.assertEqual(row["delete_bg_used"], 0)
+                self.assertEqual(row["delete_overlay_used"], 0)
+            finally:
+                reopened.close()
 
 
 if __name__ == "__main__":

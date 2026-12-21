@@ -202,6 +202,8 @@ class Step6IosFingerprintTests(unittest.TestCase):
         self.assertEqual(client.user_agent, EXPECTED_UA)
         for key, expected in FINGERPRINT.items():
             self.assertEqual(client.state["device_settings"].get(key), expected, key)
+        self.assertEqual(client.state["device_settings"].get("w_logical"), "414")
+        self.assertEqual(client.state["device_settings"].get("h_logical"), "896")
         self.assertEqual(client.headers.get("X-IG-App-ID"), FINGERPRINT["app_id"])
         self.assertEqual(client.headers.get("X-Bloks-Version-Id"), "KODA-BLOKS")
         self.assertEqual(client.headers.get("Authorization"), TOKEN)
@@ -511,13 +513,51 @@ class Step6IosFingerprintTests(unittest.TestCase):
         client = self._client(session_dir / "session.json", account)
         self._assert_client_fingerprint(client, session_headers=False)
 
-    def test_ios_user_agent_uses_saved_scale_and_aliases(self):
-        self.assertEqual(ios_user_agent({
-            "model": "iPhone11,6", "ios_version": "16.4.1",
+    def test_ios_user_agent_preserves_physical_iphone_pixels(self):
+        ua = ios_user_agent({
+            "model": "iPhone11,8", "ios_version": "16.4.1",
             "app_version": "456.0.0.36.62", "locale": "en_US",
-            "scale": "2.00", "resolution": "1242x2688",
+            "scale": "2.00", "resolution": "828x1792",
             "build_number": "1114925422",
-        }), EXPECTED_UA.replace("scale=3.00", "scale=2.00"))
+        })
+        self.assertIn("scale=2.00; 828x1792;", ua)
+        self.assertNotIn("414x896", ua)
+
+    def test_resolution_and_stored_ua_keep_pixels_while_viewport_uses_points(self):
+        profile = {
+            "device_model": "iPhone11,8", "os_version": "16.4.1",
+            "resolution": "828x1792", "scale": "2.00",
+            "locale": "en_US", "ua_version": "456.0.0.36.62",
+            "build_number": "1114925422",
+        }
+        normalized = ios_session.normalize_device_profile(profile)
+        self.assertEqual(normalized["resolution"], "828x1792")
+        self.assertEqual(normalized["w_logical"], "414")
+        self.assertEqual(normalized["h_logical"], "896")
+
+        parsed = ios_session.ua_from_dump({"ua_profile": profile})
+        self.assertEqual(parsed["resolution"], "828x1792")
+        self.assertIn("scale=2.00; 828x1792;", parsed["ua"])
+        self.assertEqual(parsed["w_logical"], "414")
+        self.assertEqual(parsed["h_logical"], "896")
+
+        stored = ios_upload.ua_from_stored({
+            "ios_ua_json": json.dumps(profile),
+        }, strict=True)
+        self.assertIn("scale=2.00; 828x1792;", stored)
+
+        raw_full_ua = (
+            "Instagram 456.0.0.36.62 (iPhone11,8; iOS 16.4.1; en_US; en; "
+            "scale=2.00; 828x1792; 1114925422) AppleWebKit/420+")
+        kept_full = ios_session.ua_from_dump({
+            "ua_profile": {**profile, "ua": raw_full_ua},
+        })["ua"]
+        self.assertIn("scale=2.00; 828x1792;", kept_full)
+        self.assertEqual(ios_session.normalize_ios_user_agent_resolution(raw_full_ua),
+                         raw_full_ua)
+        self.assertIn("scale=2.00; 828x1792;", ios_upload.ua_from_stored({
+            "ios_ua_json": json.dumps({"ua": raw_full_ua}),
+        }))
 
     def test_ios_ua_language_tracks_saved_locale_and_ios_ver_alias(self):
         dump = {

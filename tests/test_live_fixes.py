@@ -276,9 +276,11 @@ chk("чекпоинт → CHALLENGE", cp.kind == ErrorKind.CHALLENGE,
     f"kind={cp.kind.value}")
 
 chk("цикл прерывается по AUTH/BANNED/CHALLENGE/SESSION",
-    "if classified.kind in (ErrorKind.AUTH, ErrorKind.BANNED," in w
-    and "ErrorKind.CHALLENGE, ErrorKind.SESSION):" in w
-    and "stopped = classified.kind.value" in w)
+    bool(re.search(
+        r"if\s+classified\.kind\s+in\s*\(\s*ErrorKind\.AUTH\s*,\s*"
+        r"ErrorKind\.BANNED\s*,\s*ErrorKind\.CHALLENGE\s*,\s*"
+        r"ErrorKind\.SESSION\s*\)\s*:", w))
+    and bool(re.search(r"stopped\s*=\s*classified\.kind\.value", w)))
 run_session_source = w.split("def _run_session(", 1)[1].split(
     "def _run_single(", 1)[0]
 stopped_branch, success_branch = run_session_source.split(
@@ -295,18 +297,24 @@ chk("AUTH и BANNED сохраняют отдельные статусы",
     and 'terminal_status = ("banned" if ekind == ErrorKind.BANNED' in w)
 terminal_account_branch = w.split(
     "if ekind in (ErrorKind.AUTH, ErrorKind.CHALLENGE, ErrorKind.BANNED):",
-    1)[1][:1800]
+    1)[1]
+challenge_status_branch = terminal_account_branch.split(
+    "if is_challenge:", 1)[1].split("\n            else:", 1)[0]
 chk("чекпоинт НЕ выключает аккаунт",
-    'self.store.set_status(acc["id"], "challenge", text[:300])' in terminal_account_branch
-    and "update_account(acc[\"id\"], enabled=0)" not in terminal_account_branch)
+    'self.store.set_status(acc["id"], "challenge", text[:300])' in challenge_status_branch
+    and "update_account(acc[\"id\"], enabled=0)" not in challenge_status_branch)
 chk("бейдж «Отработан» снимается при бане",
     'self.store.mark_exhausted(acc["id"], False)' in w)
 
 idx_html = src("web/index.html")
+readiness_src = src("kraken/account_readiness.py")
 chk("UI знает статус «Бан»", "ban:'Бан'" in idx_html)
 chk("UI относит terminal ban-статусы к проблемным",
-    "['error','challenge','checkpoint','ban','banned','suspended'].includes(a.status)"
-    in idx_html)
+    "banned:'Забанен', suspended:'Забанен'," in idx_html
+    and "banned:'b-err', suspended:'b-err'," in idx_html
+    and "else if (ACC_FILTER === 'bad') view = rows.filter(a => !accountLaunchReady(a));"
+    in idx_html
+    and 'if status in ("ban", "banned", "suspended"):' in readiness_src)
 
 # ═══════════════════════════════════════════════════════════════
 print()
@@ -333,8 +341,9 @@ chk("чужие задачи не перечисляются по номерам
 chk("причина простоя — одной строкой",
     "заданий ждут аккаунтов, " in w)
 chk("отложенный старт не сдвигается",
-    "if cur_at <= now:" in w,
-    "scheduled_at переписывается только если уже в прошлом")
+    "deferred_at = now + 600 if cur_at <= now else cur_at" in w
+    and "self.store.reschedule_job(int(job[\"id\"]), deferred_at)" in w,
+    "будущий scheduled_at сохраняется и retry атомарен со stop")
 
 # ═══════════════════════════════════════════════════════════════
 print()

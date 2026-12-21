@@ -48,7 +48,91 @@ def _decode_legacy_row(row: Any) -> dict:
     return data
 
 
+def _decode_task_row(row: Any) -> dict:
+    """Decode additive task-result JSON while keeping legacy task rows readable."""
+    data = _decode_legacy_row(row)
+    raw = data.get("result_json")
+    try:
+        parsed = json.loads(str(raw or "{}")) if raw else {}
+    except (TypeError, ValueError):
+        parsed = {}
+    if isinstance(parsed, dict) and parsed:
+        try:
+            from . import http_log
+            parsed = http_log.sanitize_task_result(parsed)
+        except Exception:  # noqa: BLE001
+            parsed = {}
+        data["result"] = parsed
+        data.update(parsed)
+    else:
+        data["result"] = {}
+    return data
+
+
 log = logging.getLogger("kraken.store")
+
+# Terminal tasks are immutable: a late runner/setup callback must not rewrite a
+# completed result after a concurrent stop or monitor has already finalized it.
+_TERMINAL_TASK_STATUSES = frozenset({
+    "done", "complete", "completed", "failed", "partial_failed",
+    "session_expired", "stopped", "cancelled", "error",
+})
+_TERMINAL_JOB_STATUSES = frozenset({
+    "published", "failed", "error", "banned", "limited", "skipped",
+    "stopped", "cancelled",
+})
+_TERMINAL_TASK_STATUS_LIST = tuple(sorted(_TERMINAL_TASK_STATUSES))
+
+
+def _saved_ios_authorization(value: Any) -> str:
+    """Normalize valid saved auth and reject empty/stub/malformed Bearer values."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        from . import ios_session
+        if ios_session.is_valid_ig_authorization(raw):
+            token = ios_session.extract_token(raw)
+            return (token if token and ios_session.is_valid_ig_authorization(token)
+                    else raw)
+        # Do not salvage a malformed Bearer header by truncating at whitespace.
+        if raw[:6].lower() == "bearer":
+            return ""
+        token = ios_session.extract_token(raw)
+        return token if ios_session.is_valid_ig_authorization(token) else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _sanitize_log_message(message: Any) -> str:
+    """Apply the same private-value redaction at persistent log boundaries."""
+    text = str(message or "")
+    try:
+        from . import http_log
+        return http_log.mask_trace_text(text)
+    except Exception as exc:  # noqa: BLE001
+        # Logging is best-effort, but a sanitizer failure must not persist the
+        # original untrusted message where it could contain credentials.
+        log.debug("log message redaction failed: %s", type(exc).__name__)
+        return "[сообщение скрыто: не удалось проверить чувствительные данные]"
+
+
+def _is_full_http_diagnostic(message: str) -> bool:
+    """Keep complete, redacted HTTP failures/redirects and rupload diagnostics."""
+    text = str(message or "")
+    if not text.startswith("ПОДРОБНЫЕ ЛОГИ ·"):
+        return False
+    low = text.lower()
+    status_match = re.search(r"·\s*http\s+([0-9]{3})(?:\D|$)", low)
+    http_status = int(status_match.group(1)) if status_match else 0
+    http_failure = (http_status >= 400
+                    or http_status in {301, 302, 303, 307, 308})
+    transport_failure = " · ошибка:" in low
+    rupload_diagnostic = (
+        ("/rupload_igphoto/" in low or "/rupload_igvideo/" in low)
+        and "x-instagram-rupload-params=" in low)
+    return http_failure or transport_failure or rupload_diagnostic
+
 
 from . import dbaudit
 
@@ -120,7 +204,10 @@ CREATE TABLE IF NOT EXISTS accounts (
     exhausted      INTEGER DEFAULT 0,
     exhausted_at   REAL DEFAULT 0,
     profile_row    INTEGER DEFAULT 0,
-    story_link     TEXT DEFAULT ''
+    story_link     TEXT DEFAULT '',
+    -- Явно изменённые edit_profile-поля после подтверждённого ответа API.
+    -- Сырые значения не выдаются через публичный API/UI.
+    profile_fields_json TEXT DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS creatives (
@@ -130,6 +217,7 @@ CREATE TABLE IF NOT EXISTS creatives (
     uniq_path    TEXT,
     file_hash    TEXT NOT NULL,
     caption      TEXT DEFAULT '',
+    source_kind  TEXT DEFAULT 'media',
     duration     REAL DEFAULT 0,
     width        INTEGER DEFAULT 0,
     height       INTEGER DEFAULT 0,
@@ -172,7 +260,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     -- ЗАДАНИИ, а не в настройках, ровно потому, что это разовое «сейчас»,
     -- а не новый режим работы: следующий запуск пресета пойдёт по
     -- расписанию, как обычно.
-    force_now     INTEGER DEFAULT 0
+    force_now     INTEGER DEFAULT 0,
+    intro_creative_id INTEGER DEFAULT 0,
+    intro_key     TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status, scheduled_at);
 
@@ -262,10 +352,12 @@ CREATE TABLE IF NOT EXISTS presets (
     covers_per_acc INTEGER DEFAULT 0,
     delete_covers  INTEGER DEFAULT 0,
     -- уникализация
-    uniq_on        INTEGER DEFAULT 0,
+    uniq_on        INTEGER DEFAULT 1,
     uniq_policy    TEXT DEFAULT 'always',
     -- папки на диске (главный способ работы: пресет указывает на папку)
     video_folder   TEXT DEFAULT '',
+    intro_on       INTEGER DEFAULT 0,
+    intro_folder   TEXT DEFAULT '',
     cover_folder   TEXT DEFAULT '',
     story_folder   TEXT DEFAULT '',
     -- фото-посты и карусели берут файлы из своей папки: держать их
@@ -285,9 +377,12 @@ CREATE TABLE IF NOT EXISTS presets (
     -- НЕ рандомизируются: иначе в ленте каждый ролик с оверлеем
     -- разного размера выглядит как брак
     overlay_folder  TEXT DEFAULT '',
-    overlay_on      INTEGER DEFAULT 0,
+    overlay_on      INTEGER DEFAULT 1,
+    -- legacy combined deletion flag; copied once into independent fields
     delete_render_assets INTEGER DEFAULT 0,
-    overlay_opacity INTEGER DEFAULT 100,
+    delete_bg_used  INTEGER DEFAULT 0,
+    delete_overlay_used INTEGER DEFAULT 0,
+    overlay_opacity INTEGER DEFAULT 25,
     overlay_scale   INTEGER DEFAULT 100,
     overlay_pos     TEXT DEFAULT 'center',
     overlay_x       INTEGER DEFAULT 0,
@@ -296,6 +391,7 @@ CREATE TABLE IF NOT EXISTS presets (
     uniq_rotate    INTEGER DEFAULT 1,
     uniq_speed     INTEGER DEFAULT 1,
     uniq_audio     INTEGER DEFAULT 1,
+    uniq_rgbshift  INTEGER DEFAULT 1,
     -- тумблер обложек: единственный выключатель кастомного превью
     cover_enabled  INTEGER DEFAULT 0,
     shuffle_files  INTEGER DEFAULT 0,
@@ -364,7 +460,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     config_id     INTEGER,
     config_name   TEXT DEFAULT '',
-    status        TEXT DEFAULT 'running',   -- running | stopping | done | error
+    status        TEXT DEFAULT 'running',   -- running | scheduled | done | failed | partial_failed | session_expired | stopped
+    result_json   TEXT DEFAULT '{}',        -- safe structured terminal outcome
     schedule_mode TEXT DEFAULT 'now',       -- now | at | daily
     scheduled_at  REAL DEFAULT 0,
     total_count   INTEGER DEFAULT 0,
@@ -406,6 +503,20 @@ CREATE TABLE IF NOT EXISTS published_history (
     is_post       INTEGER DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_pub_login ON published_history (account_login);
+
+-- Интро публикуется один раз на профиль/пресет/папку с интро.
+-- Запись создаётся атомарно вместе с успешным прогрессом account-job.
+CREATE TABLE IF NOT EXISTS preset_intro_history (
+    account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    preset_id    INTEGER NOT NULL REFERENCES presets(id) ON DELETE CASCADE,
+    intro_key    TEXT NOT NULL,
+    task_id      INTEGER DEFAULT 0,
+    creative_id  INTEGER DEFAULT 0,
+    published_at REAL NOT NULL,
+    PRIMARY KEY (account_id, preset_id, intro_key)
+);
+CREATE INDEX IF NOT EXISTS idx_intro_history_preset
+    ON preset_intro_history (preset_id, account_id);
 
 -- ============ Волна 6: кэш геометок ============
 -- Поиск локации в Instagram — дорогой запрос. Кэшируем по строке запроса.
@@ -562,6 +673,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # заголовки, тело ответа при ошибке. Только по тумблеру, по умолчанию
     # выключено — иначе лента событий тонет в шум.
     "log_http_detail": "0",
+    # Полная worker/HTTP trace: отдельный JSONL-файл на задачу и строки
+    # без UI-лимитов. Отдельно от подробного HTTP-лога, выключено по умолчанию.
+    "log_trace": "0",
     "totp_max_attempts": "2",
     "totp_clock_check": "1",
     "browser_login_headless": "0",
@@ -811,6 +925,7 @@ class Store:
     def _migrate(self) -> None:
         """Добавляет колонки, появившиеся в новых версиях KRAKEN."""
         wanted = {
+            "tasks": {"result_json": "TEXT DEFAULT '{}'"},
             # ВСЕ новые колонки jobs — в ОДНОМ словаре.
             # Раньше их было два с ключом "jobs": второй литерал молча
             # затирал первый, и на чистой установке колонки engine,
@@ -837,7 +952,10 @@ class Store:
                      "error": "TEXT",
                      "created_at": "REAL",
             # force_now: ручной запуск без ожидания (см. CREATE TABLE)
-                     "force_now": "INTEGER DEFAULT 0"},
+                     "force_now": "INTEGER DEFAULT 0",
+                     "intro_creative_id": "INTEGER DEFAULT 0",
+                     "intro_key": "TEXT DEFAULT ''"},
+            "creatives": {"source_kind": "TEXT DEFAULT 'media'"},
             "media_stats": {"engine": "TEXT DEFAULT ''"},
             "published_history": {"ready_sha256": "TEXT DEFAULT ''",
                                   # перцептивный хеш готового файла:
@@ -905,6 +1023,7 @@ class Store:
                          "exhausted_at": "REAL DEFAULT 0",
                          "profile_row": "INTEGER DEFAULT 0",
                          "story_link": "TEXT DEFAULT ''",
+                         "profile_fields_json": "TEXT DEFAULT '{}'",
                          # Отпечаток устройства и uuids инстаграма.
                          # Без них каждый вход выглядит как НОВОЕ устройство:
                          # Instagram на свежем прокси отвечает
@@ -968,12 +1087,14 @@ class Store:
                         "cover_on": "INTEGER DEFAULT 0",
                         "covers_per_acc": "INTEGER DEFAULT 0",
                         "delete_covers": "INTEGER DEFAULT 0",
-                        "uniq_on": "INTEGER DEFAULT 0",
+                        "uniq_on": "INTEGER DEFAULT 1",
                         "uniq_policy": "TEXT DEFAULT 'always'",
                         "warmup_on": "INTEGER DEFAULT 1",
                         "created_at": "REAL",
                         "updated_at": "REAL",
                         "video_folder": "TEXT DEFAULT ''",
+                        "intro_on": "INTEGER DEFAULT 0",
+                        "intro_folder": "TEXT DEFAULT ''",
                         "cover_folder": "TEXT DEFAULT ''",
                         "story_folder": "TEXT DEFAULT ''",
                         # фото-посты / карусели: своя папка и число слайдов
@@ -989,9 +1110,11 @@ class Store:
                         "bg_dark": "INTEGER DEFAULT 10",
                         # статический оверлей (позиция/размер фиксированы)
                         "overlay_folder": "TEXT DEFAULT ''",
-                        "overlay_on": "INTEGER DEFAULT 0",
+                        "overlay_on": "INTEGER DEFAULT 1",
                         "delete_render_assets": "INTEGER DEFAULT 0",
-                        "overlay_opacity": "INTEGER DEFAULT 100",
+                        "delete_bg_used": "INTEGER DEFAULT 0",
+                        "delete_overlay_used": "INTEGER DEFAULT 0",
+                        "overlay_opacity": "INTEGER DEFAULT 25",
                         "overlay_scale": "INTEGER DEFAULT 100",
                         "overlay_pos": "TEXT DEFAULT 'center'",
                         "overlay_x": "INTEGER DEFAULT 0",
@@ -1000,6 +1123,7 @@ class Store:
                         "uniq_rotate": "INTEGER DEFAULT 1",
                         "uniq_speed": "INTEGER DEFAULT 1",
                         "uniq_audio": "INTEGER DEFAULT 1",
+                        "uniq_rgbshift": "INTEGER DEFAULT 1",
                         "cover_enabled": "INTEGER DEFAULT 0",
                         "shuffle_files": "INTEGER DEFAULT 0",
                         "show_in_grid": "INTEGER DEFAULT 1",
@@ -1140,6 +1264,25 @@ class Store:
                 if col not in have:
                     self.conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        # Переносим старый общий opt-in удаления в оба независимых флага
+        # ровно один раз, сохраняя выбор существующих пресетов.
+        try:
+            self.conn.execute("""
+                UPDATE presets SET
+                    delete_bg_used = CASE
+                        WHEN COALESCE(delete_bg_used, 0) = 0
+                        THEN COALESCE(delete_render_assets, 0)
+                        ELSE delete_bg_used END,
+                    delete_overlay_used = CASE
+                        WHEN COALESCE(delete_overlay_used, 0) = 0
+                        THEN COALESCE(delete_render_assets, 0)
+                        ELSE delete_overlay_used END,
+                    delete_render_assets = 0
+                WHERE COALESCE(delete_render_assets, 0) != 0
+            """)
+        except sqlite3.Error as exc:  # noqa: BLE001
+            log.debug("миграция удаления ресурсов пресета: %s", exc)
+
         # Старые версии хранили ready-хеши слайдов в той же таблице,
         # что и факт публикации. Задаём им явную служебную метку, иначе
         # карусель из N кадров отображается как N+1 опубликованных постов.
@@ -1309,6 +1452,8 @@ class Store:
                 " preset_id    INTEGER DEFAULT 0,"
                 " task_id      INTEGER DEFAULT 0,"
                 " force_now    INTEGER DEFAULT 0,"
+                " intro_creative_id INTEGER DEFAULT 0,"
+                " intro_key   TEXT DEFAULT '',"
                 " error        TEXT,"
                 " created_at   REAL)")
 
@@ -1317,7 +1462,8 @@ class Store:
                          "attempts", "scheduled_at", "started_at",
                          "published_at", "media_pk", "media_code", "engine",
                          "upload_sec", "verified", "config_id", "preset_id", "task_id",
-                         "force_now", "error", "created_at"}
+                         "force_now", "intro_creative_id", "intro_key",
+                         "error", "created_at"}
             copy_cols = [c for c in cols if c in supported]
             collist = ", ".join(f'"{c}"' for c in copy_cols)
             self.conn.execute(
@@ -1443,6 +1589,16 @@ class Store:
             self._task_context_local = local
         return local
 
+    def current_task_id(self) -> int:
+        """Return this thread's active task ID, or 0 outside a task context."""
+        local = self._task_context()
+        if not getattr(local, "active", False):
+            return 0
+        try:
+            return max(0, int(getattr(local, "task_id", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
     @contextmanager
     def task_context(self, task_id: int | None):
         """Route implicit ``step`` log entries to this job's task only.
@@ -1468,6 +1624,33 @@ class Store:
                     if hasattr(local, name):
                         delattr(local, name)
 
+    def trace_step(self, account_id: int | None, message: str, *,
+                   stage: str = "", job_id: int | None = None,
+                   level: str = "info", task_id: int | None = None) -> None:
+        """Persist one full worker step to the opt-in per-task trace sinks."""
+        try:
+            from . import http_log
+            if not http_log.is_trace_enabled():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        if task_id is not None:
+            try:
+                tid = int(task_id or 0)
+            except (TypeError, ValueError):
+                tid = 0
+        else:
+            local = self._task_context()
+            tid = (int(getattr(local, "task_id", 0) or 0)
+                   if getattr(local, "active", False) else 0)
+        if not tid or not self._task_exists(tid):
+            return
+        http_log.trace_event(
+            "worker.step", task_id=tid, level=level,
+            stage=str(stage or ""), job_id=int(job_id or 0) or None,
+            account_id=int(account_id or 0) or None,
+            message=str(message or ""))
+
     def step(self, account_id: int | None, message: str, *,
              stage: str = "", job_id: int | None = None,
              level: str = "info", task_id: int | None = None) -> None:
@@ -1479,11 +1662,13 @@ class Store:
         не держит общий указатель «текущее задание»: параллельные jobs не
         должны направлять строки друг другу.
         """
-        message = str(message or "")
+        message = _sanitize_log_message(message)
+        stored_message = (message if _is_full_http_diagnostic(message)
+                          else message[:500])
         self._exec(
             "INSERT INTO steps (account_id, job_id, stage, message, level,"
             " created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (account_id, job_id, stage, message[:500], level, time.time()))
+            (account_id, job_id, stage, stored_message, level, time.time()))
         # держим последние 2000, чтобы база не пухла
         self._exec("DELETE FROM steps WHERE id < (SELECT MAX(id) - 2000 FROM steps)")
 
@@ -1496,6 +1681,8 @@ class Store:
         if tid and not self._task_exists(tid):
             log.warning("шаг не в лог задания: задания #%s больше нет", tid)
             tid = 0
+        self.trace_step(account_id, message, stage=stage, job_id=job_id,
+                        level=level, task_id=tid)
         if tid:
             login = ""
             if account_id:
@@ -2020,6 +2207,21 @@ class Store:
         sets = {k: v for k, v in fields.items() if k in allowed}
         if not sets:
             return
+        if "dsn" in sets:
+            current = self._one("SELECT dsn FROM proxies WHERE id = ?", (pid,))
+            if current:
+                from .proxies import proxy_identity_key
+                if (proxy_identity_key(current.get("dsn") or "")
+                        != proxy_identity_key(sets.get("dsn") or "")):
+                    # last_ip is a cache for this exact endpoint identity. A
+                    # changed username/password/scheme must not inherit the
+                    # old route's IP; explicit new check results in this same
+                    # update call still take precedence over the reset.
+                    sets = {
+                        "last_ip": "", "last_check": None,
+                        "status": "unknown", "latency_ms": None,
+                        **sets,
+                    }
         clause = ", ".join(f"{k} = ?" for k in sets)
         self._exec(f"UPDATE proxies SET {clause} WHERE id = ?",
                    (*sets.values(), pid))
@@ -2038,12 +2240,21 @@ class Store:
             " VALUES (?, ?, 'running', ?, ?, ?, ?)",
             (config_id, config_name, schedule_mode, scheduled_at, total,
              time.time()))
-        return int(cur.lastrowid)
+        task_id = int(cur.lastrowid)
+        try:
+            from . import http_log
+            http_log.trace_event(
+                "task.created", task_id=task_id, config_id=int(config_id or 0),
+                schedule_mode=str(schedule_mode or "now"),
+                scheduled=bool(scheduled_at), total=int(total or 0))
+        except Exception:  # noqa: BLE001
+            pass
+        return task_id
 
     def task(self, tid: int) -> dict | None:
         r = self.conn.execute("SELECT * FROM tasks WHERE id = ?",
                               (tid,)).fetchone()
-        return _decode_legacy_row(r) if r else None
+        return _decode_task_row(r) if r else None
 
     def tasks(self, limit: int = 50, recount: bool = True) -> list[dict]:
         """
@@ -2063,7 +2274,7 @@ class Store:
         Это единственный источник правды: задачи живут в jobs, а не в
         счётчиках.
         """
-        rows = [_decode_legacy_row(r) for r in self.conn.execute(
+        rows = [_decode_task_row(r) for r in self.conn.execute(
             "SELECT * FROM tasks ORDER BY id DESC LIMIT ?",
             (int(limit),)).fetchall()]
         if not recount:
@@ -2113,6 +2324,506 @@ class Store:
             row["skipped_count"] = skip
         return rows
 
+    @staticmethod
+    def _task_json_payload(raw) -> dict:
+        try:
+            value = json.loads(str(raw or "{}")) if raw else {}
+        except (TypeError, ValueError):
+            value = {}
+        return value if isinstance(value, dict) else {}
+
+    def task_result(self, tid: int) -> dict:
+        row = self._one("SELECT result_json FROM tasks WHERE id = ?", (int(tid),))
+        if not row:
+            return {}
+        raw = self._task_json_payload(row.get("result_json"))
+        try:
+            from . import http_log
+            safe = http_log.sanitize_task_result(raw)
+        except Exception:  # noqa: BLE001
+            safe = {}
+        return safe if raw else {}
+
+    def record_task_outcome(self, tid: int, account_id: int | None = None,
+                            *, account_status: str | None = None,
+                            completed_steps=(), skipped_steps=(),
+                            requested_steps=(), failed_step=None,
+                            http_status=None, error_code=None,
+                            logout_reason=None, logout_expectedness=None,
+                            avatar_update_status=None,
+                            bio_update_status=None,
+                            job_id: int | None = None) -> dict:
+        """Merge one account's safe step outcome into the task result JSON.
+
+        The update is atomic under Store's lock and keyed by numeric account ID;
+        parallel account workers therefore cannot leak state into one another.
+        If ``job_id`` is supplied, only an active matching job can contribute,
+        preventing a callback arriving after job closure from changing the
+        account aggregate. Raw exception text, profile values, credentials,
+        and account identifiers other than the internal integer ID are never
+        accepted here.
+        """
+        try:
+            from . import http_log
+            safe = http_log.sanitize_task_result({
+                "final_task_status": account_status or "running",
+                "failed_step": failed_step,
+                "http_status": http_status,
+                "error_code": error_code,
+                "logout_reason": logout_reason,
+                "logout_expectedness": logout_expectedness,
+                "completed_steps": list(completed_steps or ()),
+                "skipped_steps": list(skipped_steps or ()),
+                "requested_steps": list(requested_steps or ()),
+                "avatar_update_status": avatar_update_status,
+                "bio_update_status": bio_update_status,
+            })
+        except Exception:  # noqa: BLE001
+            safe = {}
+        aid = None
+        if account_id is not None:
+            try:
+                aid = int(account_id)
+            except (TypeError, ValueError, OverflowError):
+                aid = None
+            if aid is not None and aid <= 0:
+                aid = None
+        jid = None
+        if job_id is not None:
+            try:
+                jid = int(job_id)
+            except (TypeError, ValueError, OverflowError):
+                return {}
+            if jid <= 0:
+                return {}
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status, result_json FROM tasks WHERE id = ?", (int(tid),)
+            ).fetchone()
+            if not row:
+                return {}
+            if str(row["status"] or "").lower() in _TERMINAL_TASK_STATUSES:
+                return self._task_json_payload(row["result_json"])
+            if jid is not None:
+                job = self.conn.execute(
+                    "SELECT task_id, account_id, status FROM jobs WHERE id = ?",
+                    (jid,)).fetchone()
+                if (not job or aid is None
+                        or int(job["task_id"] or 0) != int(tid)
+                        or int(job["account_id"] or 0) != aid
+                        or str(job["status"] or "").lower() != "running"):
+                    return self._task_json_payload(row["result_json"])
+            result = self._task_json_payload(row["result_json"])
+            result.setdefault("final_task_status", "running")
+            if aid is None:
+                issue = {
+                    key: safe.get(key) for key in (
+                        "failed_step", "http_status", "error_code",
+                        "logout_reason", "logout_expectedness")
+                    if safe.get(key) is not None}
+                if issue:
+                    result["task_issue"] = issue
+                result["completed_steps"] = list(dict.fromkeys(
+                    (result.get("completed_steps") or [])
+                    + safe.get("completed_steps", [])))
+                result["skipped_steps"] = list(dict.fromkeys(
+                    (result.get("skipped_steps") or [])
+                    + safe.get("skipped_steps", [])))
+                result["requested_steps"] = list(dict.fromkeys(
+                    (result.get("requested_steps") or [])
+                    + safe.get("requested_steps", [])))
+            else:
+                accounts = result.get("account_results")
+                if not isinstance(accounts, list):
+                    accounts = []
+                current = next((item for item in accounts
+                                if isinstance(item, dict)
+                                and int(item.get("account_id") or 0) == aid), None)
+                if current is None:
+                    current = {"account_id": aid,
+                               "account_status": "running",
+                               "completed_steps": [], "skipped_steps": [],
+                               "requested_steps": []}
+                    accounts.append(current)
+                new_status = safe.get("final_task_status")
+                old_status = str(current.get("account_status") or "running")
+                if new_status == "session_expired" or old_status not in {
+                        "session_expired", "failed", "partial_failed"}:
+                    current["account_status"] = new_status or old_status
+                for key in ("completed_steps", "skipped_steps", "requested_steps"):
+                    current[key] = list(dict.fromkeys(
+                        (current.get(key) or []) + safe.get(key, [])))
+                if (safe.get("error_code") == "session_expired"
+                        or not current.get("error_code")):
+                    for key in ("failed_step", "http_status", "error_code",
+                                "logout_reason", "logout_expectedness"):
+                        if safe.get(key) is not None:
+                            current[key] = safe[key]
+                for key in ("avatar_update_status", "bio_update_status"):
+                    if safe.get(key) is not None:
+                        current[key] = safe[key]
+                accounts.sort(key=lambda item: int(item.get("account_id") or 0))
+                result["account_results"] = accounts
+                result["completed_steps"] = list(dict.fromkeys(
+                    (result.get("completed_steps") or [])
+                    + safe.get("completed_steps", [])))
+                result["skipped_steps"] = list(dict.fromkeys(
+                    (result.get("skipped_steps") or [])
+                    + safe.get("skipped_steps", [])))
+                result["requested_steps"] = list(dict.fromkeys(
+                    (result.get("requested_steps") or [])
+                    + safe.get("requested_steps", [])))
+            self.conn.execute(
+                "UPDATE tasks SET result_json = ? WHERE id = ?",
+                (json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                 int(tid)))
+            self.conn.commit()
+        try:
+            from . import http_log
+            http_log.trace_event(
+                "task.account_outcome", task_id=int(tid),
+                account_id=aid,
+                account_status=safe.get("final_task_status"),
+                failed_step=safe.get("failed_step"),
+                http_status=safe.get("http_status"),
+                error_code=safe.get("error_code"),
+                completed_steps=safe.get("completed_steps", []),
+                skipped_steps=safe.get("skipped_steps", []),
+                avatar_update_status=safe.get("avatar_update_status"),
+                bio_update_status=safe.get("bio_update_status"))
+        except Exception:  # noqa: BLE001
+            pass
+        return result
+
+    @staticmethod
+    def _task_union_steps(*values) -> list[str]:
+        combined = []
+        for value in values:
+            if not isinstance(value, (list, tuple, set)):
+                continue
+            for item in value:
+                if item not in combined:
+                    combined.append(item)
+        return combined
+
+    @staticmethod
+    def _task_profile_status_failed(value) -> bool:
+        return str(value or "").strip().lower() in {
+            "failed", "mismatch", "unconfirmed"}
+
+    def finalize_task(self, tid: int, *, forced_status: str = "",
+                      failed_step=None, http_status=None, error_code=None,
+                      logout_reason=None, logout_expectedness=None,
+                      completed_steps=(), skipped_steps=(),
+                      requested_steps=()) -> dict:
+        """Derive and persist a terminal task status plus a safe structured result."""
+        tid = int(tid)
+        if any(value is not None for value in (
+                failed_step, http_status, error_code, logout_reason,
+                logout_expectedness)) or completed_steps or skipped_steps \
+                or requested_steps:
+            self.record_task_outcome(
+                tid, None, failed_step=failed_step, http_status=http_status,
+                error_code=error_code, logout_reason=logout_reason,
+                logout_expectedness=logout_expectedness,
+                completed_steps=completed_steps, skipped_steps=skipped_steps,
+                requested_steps=requested_steps)
+
+        with self._lock:
+            task_row = self.conn.execute(
+                "SELECT status, result_json FROM tasks WHERE id = ?", (tid,)
+            ).fetchone()
+            if not task_row:
+                return {}
+            prior_status = str(task_row["status"] or "running").lower()
+            result = self._task_json_payload(task_row["result_json"])
+            if prior_status in _TERMINAL_TASK_STATUSES:
+                # Finalization is idempotent and terminal states cannot be
+                # overwritten by a delayed setup/worker callback.
+                result["final_task_status"] = prior_status
+                return result
+            job_rows = [dict(row) for row in self.conn.execute(
+                "SELECT account_id, status FROM jobs WHERE task_id = ? ORDER BY id",
+                (tid,)).fetchall()]
+            task_issue = result.get("task_issue")
+            task_issue = task_issue if isinstance(task_issue, dict) else {}
+            account_results = result.get("account_results")
+            account_results = (account_results if isinstance(account_results, list)
+                               else [])
+            account_map = {
+                int(item.get("account_id") or 0): dict(item)
+                for item in account_results if isinstance(item, dict)
+                and int(item.get("account_id") or 0) > 0}
+            jobs_by_account: dict[int, list[str]] = {}
+            for job_row in job_rows:
+                aid = int(job_row.get("account_id") or 0)
+                jobs_by_account.setdefault(aid, []).append(
+                    str(job_row.get("status") or "").lower())
+
+            requested_steps = self._task_union_steps(
+                result.get("requested_steps"), task_issue.get("requested_steps"))
+            completed_steps = self._task_union_steps(
+                result.get("completed_steps"),
+                ["publish"] if "publish" in requested_steps and any(
+                    str(row.get("status") or "").lower() == "published"
+                    for row in job_rows) else [])
+            skipped_steps = self._task_union_steps(
+                result.get("skipped_steps"), task_issue.get("skipped_steps"))
+            published_count = sum(
+                1 for row in job_rows if str(row.get("status") or "").lower()
+                == "published")
+            terminal_job_failures = sum(
+                1 for row in job_rows if str(row.get("status") or "").lower()
+                in {"failed", "error", "banned", "limited", "skipped"})
+            user_stops = sum(
+                1 for row in job_rows if str(row.get("status") or "").lower()
+                in {"stopped", "cancelled"})
+            active_jobs = sum(
+                1 for row in job_rows if str(row.get("status") or "").lower()
+                in {"pending", "queued", "running"})
+            if active_jobs:
+                # A forced failure/stop (notably a timeout) is not permission
+                # to finalize while a worker still owns a row. Keep the task
+                # in its current nonterminal state; the lifecycle monitor will
+                # aggregate again after the job closes.
+                return {**result, "final_task_status": prior_status}
+
+            # Per-account summaries are derived from that account's jobs and
+            # thread-local worker metadata. No shared Runner flag can make one
+            # account inherit another account's login/profile failure.
+            finalized_accounts = []
+            for aid in sorted(set(jobs_by_account) | set(account_map)):
+                item = account_map.get(aid, {
+                    "account_id": aid, "account_status": "running",
+                    "completed_steps": [], "skipped_steps": [],
+                    "requested_steps": []})
+                account_jobs = jobs_by_account.get(aid, [])
+                account_successes = sum(1 for status in account_jobs
+                                        if status == "published")
+                account_failures = sum(1 for status in account_jobs
+                                       if status in {"failed", "error", "banned",
+                                                     "limited", "skipped"})
+                account_user_stops = sum(1 for status in account_jobs
+                                         if status in {"stopped", "cancelled"})
+                requested_for_account = self._task_union_steps(
+                    item.get("requested_steps"))
+                item["completed_steps"] = self._task_union_steps(
+                    item.get("completed_steps"),
+                    ["publish"] if "publish" in requested_for_account
+                    and account_successes else [])
+                missing_steps = [step for step in requested_for_account
+                                 if step not in item["completed_steps"]]
+                if (missing_steps and not account_failures
+                        and not item.get("error_code")
+                        and (prior_status in {"stopping", "stopped"}
+                             or account_user_stops)):
+                    item["skipped_steps"] = self._task_union_steps(
+                        item.get("skipped_steps"), missing_steps)
+                    missing_steps = []
+                if missing_steps:
+                    item["failed_step"] = (item.get("failed_step")
+                                            or missing_steps[0])
+                    item["error_code"] = (item.get("error_code")
+                                           or ("profile_step_failed"
+                                               if missing_steps[0] in {
+                                                   "profile_clean",
+                                                   "change_profile_picture",
+                                                   "profile_name", "bio",
+                                                   "bio_link",
+                                                   "professional_account"}
+                                               else "step_exception"))
+                    item["skipped_steps"] = self._task_union_steps(
+                        item.get("skipped_steps"), missing_steps[1:])
+                has_missing_requested_step = bool(missing_steps)
+                has_session_failure = (
+                    item.get("account_status") == "session_expired"
+                    or item.get("error_code") == "session_expired")
+                has_profile_failure = (
+                    self._task_profile_status_failed(
+                        item.get("avatar_update_status"))
+                    or self._task_profile_status_failed(
+                        item.get("bio_update_status")))
+                has_account_failure = bool(
+                    has_session_failure or has_profile_failure or account_failures
+                    or has_missing_requested_step or item.get("error_code"))
+                account_work = bool(account_successes or set(
+                    item.get("completed_steps") or ()) & {
+                        "profile_clean", "avatar_upload", "change_profile_picture",
+                        "profile_name", "bio", "bio_link",
+                        "professional_account", "stories", "story_before",
+                        "story_after", "publish", "sniper", "farm", "follow"})
+                if has_session_failure:
+                    account_status = "session_expired"
+                elif has_account_failure:
+                    account_status = ("partial_failed" if account_work
+                                      else "failed")
+                elif account_jobs and all(status == "published"
+                                          for status in account_jobs):
+                    # A task-level stop/timeout can race a job that has just
+                    # completed. Preserve that account's success; only rows
+                    # actually stopped (or not yet queued) inherit task stop.
+                    account_status = "done"
+                elif (prior_status in {"stopped", "stopping"}
+                      or account_user_stops):
+                    account_status = "stopped"
+                elif account_jobs:
+                    account_status = "failed"
+                else:
+                    account_status = str(item.get("account_status") or "failed")
+                item["account_status"] = account_status
+                finalized_accounts.append(item)
+            completed_steps = self._task_union_steps(
+                completed_steps, *(item.get("completed_steps")
+                                   for item in finalized_accounts))
+            skipped_steps = self._task_union_steps(
+                skipped_steps, *(item.get("skipped_steps")
+                                 for item in finalized_accounts))
+            requested_steps = self._task_union_steps(
+                requested_steps, *(item.get("requested_steps")
+                                   for item in finalized_accounts))
+            session_expired = any(
+                item.get("account_status") == "session_expired"
+                or item.get("error_code") == "session_expired"
+                for item in finalized_accounts)
+            profile_failure = any(
+                self._task_profile_status_failed(item.get("avatar_update_status"))
+                or self._task_profile_status_failed(item.get("bio_update_status"))
+                for item in finalized_accounts)
+            account_failure = any(
+                item.get("account_status") in {
+                    "failed", "partial_failed", "session_expired"}
+                or item.get("error_code")
+                for item in finalized_accounts)
+            completed_work = bool(published_count or set(completed_steps) & {
+                "profile_clean", "avatar_upload", "change_profile_picture",
+                "profile_name", "bio", "bio_link", "professional_account",
+                "stories", "story_before", "story_after", "publish",
+                "sniper", "farm", "follow"})
+            has_issue = bool(
+                error_code or task_issue.get("error_code") or profile_failure
+                or terminal_job_failures or account_failure
+                or forced_status in {"failed", "error", "partial_failed",
+                                     "session_expired"})
+            stop_requested = bool(
+                forced_status == "stopped"
+                or prior_status in {"stopping", "stopped"} or user_stops)
+            if session_expired or forced_status == "session_expired":
+                final_status = "session_expired"
+            elif active_jobs and not forced_status:
+                final_status = "running"
+            elif stop_requested and not has_issue:
+                final_status = "stopped"
+            elif not job_rows and not forced_status:
+                final_status = "failed"
+                task_issue.setdefault("error_code", "no_work")
+                task_issue.setdefault("failed_step", "queue")
+            elif has_issue:
+                final_status = "partial_failed" if completed_work else "failed"
+            elif job_rows and all(str(row.get("status") or "").lower()
+                                  == "published" for row in job_rows):
+                final_status = "done"
+            elif forced_status in {"failed", "error", "partial_failed"}:
+                final_status = "partial_failed" if completed_work else "failed"
+            elif stop_requested:
+                final_status = "stopped"
+            else:
+                final_status = "failed"
+                task_issue.setdefault("error_code", "no_work")
+                task_issue.setdefault("failed_step", "queue")
+
+            # Final status for an account with successful posts plus a profile
+            # failure is partial_failed even when the account job itself ended
+            # published. Session expiry always wins and remains explicit.
+            safe_account_rows = []
+            for item in finalized_accounts:
+                safe_account_rows.append({
+                    "account_id": int(item.get("account_id") or 0),
+                    "account_status": item.get("account_status", "failed"),
+                    "failed_step": item.get("failed_step"),
+                    "http_status": item.get("http_status"),
+                    "error_code": item.get("error_code"),
+                    "logout_reason": item.get("logout_reason"),
+                    "logout_expectedness": item.get("logout_expectedness"),
+                    "completed_steps": item.get("completed_steps", []),
+                    "skipped_steps": item.get("skipped_steps", []),
+                    "requested_steps": item.get("requested_steps", []),
+                    "avatar_update_status": item.get("avatar_update_status"),
+                    "bio_update_status": item.get("bio_update_status"),
+                })
+            failed_account = next((item for item in finalized_accounts
+                                   if item.get("account_status") == "session_expired"), None)
+            if failed_account is None:
+                failed_account = next((item for item in finalized_accounts
+                                       if item.get("error_code")
+                                       or item.get("account_status") in {
+                                           "failed", "partial_failed"}), None)
+            primary = failed_account or task_issue or {}
+            # A task-level timeout/setup error may be recorded alongside an
+            # account-level session rejection. Preserve the more actionable
+            # session HTTP/logout facts when session_expired won aggregation.
+            if task_issue.get("failed_step") and not session_expired:
+                primary = task_issue
+            if terminal_job_failures and not primary.get("failed_step"):
+                primary = {**primary, "failed_step": "publish"}
+            if terminal_job_failures and not primary.get("error_code"):
+                primary = {**primary, "error_code": "step_exception"}
+            resolved_steps = completed_steps
+            safe_result = {
+                "final_task_status": final_status,
+                "failed_step": primary.get("failed_step"),
+                "http_status": primary.get("http_status"),
+                "error_code": ("session_expired" if final_status == "session_expired"
+                               else primary.get("error_code")),
+                "logout_reason": primary.get("logout_reason"),
+                "logout_expectedness": primary.get("logout_expectedness"),
+                "completed_steps": resolved_steps,
+                "skipped_steps": skipped_steps,
+                "requested_steps": requested_steps,
+                "avatar_update_status": None,
+                "bio_update_status": None,
+                "account_results": safe_account_rows,
+            }
+            for field in ("avatar_update_status", "bio_update_status"):
+                values = list(dict.fromkeys(
+                    item.get(field) for item in finalized_accounts
+                    if item.get(field) is not None))
+                if len(values) == 1:
+                    safe_result[field] = values[0]
+                elif len(values) > 1:
+                    safe_result[field] = "mixed"
+            if final_status == "failed" and safe_result["error_code"] is None:
+                safe_result["error_code"] = task_issue.get("error_code") or (
+                    "step_exception" if terminal_job_failures else "no_work")
+            if final_status == "partial_failed" and safe_result["error_code"] is None:
+                safe_result["error_code"] = "profile_step_failed" if profile_failure \
+                    else "task_error"
+            if final_status == "stopped" and safe_result["error_code"] is None:
+                safe_result["error_code"] = "user_stopped"
+            try:
+                from . import http_log
+                safe_result = http_log.sanitize_task_result(safe_result)
+            except Exception:  # noqa: BLE001
+                safe_result["final_task_status"] = final_status
+            self.conn.execute(
+                "UPDATE tasks SET status = ?, finished_at = ?, result_json = ?"
+                " WHERE id = ?",
+                (final_status, time.time(),
+                 json.dumps(safe_result, ensure_ascii=False, separators=(",", ":")),
+                 tid))
+            self.conn.commit()
+
+        try:
+            from . import http_log
+            http_log.trace_task_final_result(tid, safe_result)
+            message = http_log.format_task_final_line(safe_result)
+            level = "success" if final_status == "done" else (
+                "warn" if final_status in {"partial_failed", "stopped"}
+                else "error")
+            self.task_log(tid, level, message)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("итог задания #%s не записан: %s", tid, type(exc).__name__)
+        return safe_result
+
     def update_task(self, tid: int, **fields) -> None:
         allowed = {"status", "total_count", "success_count", "error_count",
                    "ban_count", "limit_count", "skipped_count",
@@ -2120,18 +2831,60 @@ class Store:
         sets = {k: v for k, v in fields.items() if k in allowed}
         if not sets:
             return
+        tid = int(tid)
         clause = ", ".join(f"{k} = ?" for k in sets)
-        self._exec(f"UPDATE tasks SET {clause} WHERE id = ?",
-                   (*sets.values(), tid))
+        transitions = {
+            "scheduled": {"running", "scheduled"},
+            "running": {"scheduled", "running"},
+            "stopping": {"scheduled", "running", "stopping"},
+        }
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()
+            if not row:
+                return
+            current = str(row["status"] or "").lower()
+            if current in _TERMINAL_TASK_STATUSES:
+                return
+            if "status" in sets:
+                target = str(sets["status"] or "").lower()
+                # Only lifecycle entry/transitional states may be written
+                # here. Terminal results must go through finalize_task(),
+                # which checks active jobs and persists the aggregate JSON.
+                allowed_prior = transitions.get(target)
+                if not allowed_prior or current not in allowed_prior:
+                    return
+                cur = self.conn.execute(
+                    f"UPDATE tasks SET {clause} WHERE id = ?"
+                    " AND LOWER(status) = ?",
+                    (*sets.values(), tid, current))
+            else:
+                cur = self.conn.execute(
+                    f"UPDATE tasks SET {clause} WHERE id = ?"
+                    " AND LOWER(status) NOT IN (" + ",".join("?" for _ in
+                        _TERMINAL_TASK_STATUS_LIST) + ")",
+                    (*sets.values(), tid, *_TERMINAL_TASK_STATUS_LIST))
+            if cur.rowcount:
+                self.conn.commit()
 
     def bump_task(self, tid: int, field: str, delta: int = 1) -> None:
-        """Увеличивает счётчик задания. field — из белого списка."""
+        """Increment a task counter only while its lifecycle is nonterminal."""
         allowed = {"total_count", "success_count", "error_count",
                    "ban_count", "limit_count", "skipped_count"}
         if field not in allowed:
             return
-        self._exec(f"UPDATE tasks SET {field} = COALESCE({field},0) + ?"
-                   f" WHERE id = ?", (int(delta), tid))
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status FROM tasks WHERE id = ?", (int(tid),)
+            ).fetchone()
+            if not row or str(row["status"] or "").lower() in _TERMINAL_TASK_STATUSES:
+                return
+            self.conn.execute(
+                f"UPDATE tasks SET {field} = COALESCE({field},0) + ?"
+                " WHERE id = ? AND LOWER(status) NOT IN (" +
+                ",".join("?" for _ in _TERMINAL_TASK_STATUS_LIST) + ")",
+                (int(delta), int(tid), *_TERMINAL_TASK_STATUS_LIST))
+            self.conn.commit()
 
     def delete_task(self, tid: int) -> None:
         """Удаляет задачу и безопасно убирает её jobs из очереди."""
@@ -2169,8 +2922,79 @@ class Store:
             self.conn.commit()
             return cur.rowcount
 
+    def claim_scheduled_task(self, tid: int) -> bool:
+        """Atomically move one scheduled task to running exactly once."""
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE tasks SET status = 'running', finished_at = 0"
+                " WHERE id = ? AND status = 'scheduled'", (int(tid),))
+            self.conn.commit()
+            return cur.rowcount == 1
+
+    def request_task_stop(self, tid: int, *, failed_step=None,
+                          error_code=None, skipped_steps=()) -> dict:
+        """Atomically request a cooperative stop and close unclaimed jobs.
+
+        Supplying failure metadata is used by a timeout/error monitor. Such a
+        failure is recorded only if this call wins while the task is running
+        and at least one job is still active; an already-requested user stop
+        or a just-completed queue must not be relabelled as a timeout.
+        """
+        tid = int(tid)
+        with self._lock:
+            task = self.conn.execute(
+                "SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()
+            if not task:
+                return {"exists": False, "requested": False,
+                        "status": "", "running": 0,
+                        "failure_recorded": False}
+            prior_status = str(task["status"] or "running").lower()
+            running = int(self.conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE task_id = ?"
+                " AND status = 'running'", (tid,)).fetchone()[0] or 0)
+            active_jobs = int(self.conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE task_id = ?"
+                " AND status IN ('pending', 'queued', 'running')", (tid,)
+            ).fetchone()[0] or 0)
+            active = prior_status in {"running", "scheduled", "stopping"}
+            has_failure = bool(failed_step or error_code)
+            if not active:
+                return {"exists": True, "requested": False,
+                        "status": prior_status, "running": running,
+                        "active_jobs": active_jobs,
+                        "failure_recorded": False}
+            if has_failure and (prior_status != "running" or active_jobs == 0):
+                return {"exists": True, "requested": False,
+                        "status": prior_status, "running": running,
+                        "active_jobs": active_jobs,
+                        "failure_recorded": False}
+
+            if has_failure:
+                self.record_task_outcome(
+                    tid, None, failed_step=failed_step,
+                    error_code=error_code, skipped_steps=skipped_steps)
+            self.conn.execute(
+                "UPDATE jobs SET status = 'stopped' WHERE task_id = ?"
+                " AND status IN ('pending', 'queued')", (tid,))
+            self.conn.execute(
+                "UPDATE tasks SET status = 'stopping', finished_at = 0"
+                " WHERE id = ? AND status IN ('running', 'scheduled', 'stopping')",
+                (tid,))
+            running = int(self.conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE task_id = ?"
+                " AND status = 'running'", (tid,)).fetchone()[0] or 0)
+            self.conn.commit()
+            return {"exists": True, "requested": True,
+                    "status": "stopping", "running": running,
+                    "active_jobs": int(self.conn.execute(
+                        "SELECT COUNT(*) FROM jobs WHERE task_id = ?"
+                        " AND status IN ('pending', 'queued', 'running')",
+                        (tid,)).fetchone()[0] or 0),
+                    "prior_status": prior_status,
+                    "failure_recorded": has_failure}
+
     def stop_task_jobs(self, tid: int) -> dict:
-        """Останавливает неначатые jobs и сообщает, остались ли running."""
+        """Backward-compatible queue cancellation; prefer request_task_stop."""
         with self._lock:
             self.conn.execute(
                 "UPDATE jobs SET status = 'stopped' WHERE task_id = ?"
@@ -2178,30 +3002,34 @@ class Store:
             running = self.conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE task_id = ?"
                 " AND status = 'running'", (int(tid),)).fetchone()[0]
-            if not running:
-                self.conn.execute(
-                    "UPDATE tasks SET status = 'stopped', finished_at = ?"
-                    " WHERE id = ?", (time.time(), int(tid)))
             self.conn.commit()
             return {"running": int(running)}
 
     # ================= логи задания =================
 
     def task_log(self, tid: int, level: str, message: str,
-                 account_login: str = "", is_detail: int = 0) -> None:
+                 account_login: str = "", is_detail: int = 0,
+                 is_trace: bool = False) -> None:
         """Строка лога строго для конкретного запуска (task_id)."""
         # task_logs.task_id — FK на tasks(id). Если задание уже удалили,
         # строка не пишется вовсе: падать на FOREIGN KEY нельзя, лог —
         # второстепенная часть, а проверка/залив должны продолжаться.
         if not self._task_exists(tid):
             return
-        message = str(message or "")
+        # Structured trace records have already passed through trace_event's
+        # field-aware sanitizer; keep the exact JSON line so the task row and
+        # append-only trace file remain byte-for-byte consistent.
+        message = (str(message or "") if is_trace
+                   else _sanitize_log_message(message))
+        stored_message = (message if is_trace or
+                          _is_full_http_diagnostic(message)
+                          else message[:2000])
         self._exec(
             "INSERT INTO task_logs (task_id, level, account_login, message,"
             " is_detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (tid, level if level in ("info", "success", "warn", "error")
-             else "info", account_login, str(message)[:2000],
-             int(bool(is_detail)), time.time()))
+             else "info", account_login, stored_message,
+             int(bool(is_detail or is_trace)), time.time()))
 
     def task_logs(self, tid: int, after_id: int = 0,
                   limit: int = 2000) -> list[dict]:
@@ -2294,23 +3122,25 @@ class Store:
     # ================= списки аккаунтов =================
 
     def account_lists(self) -> list[dict]:
-        """Все списки аккаунтов + счётчики (сколько всего и сколько живых)."""
+        """All account lists with counts from the canonical readiness check."""
+        from .account_readiness import evaluate_account_readiness
+
         rows = [dict(r) for r in self.conn.execute(
             "SELECT * FROM account_lists ORDER BY id").fetchall()]
-        for r in rows:
-            stats = self.conn.execute(
-                "SELECT COUNT(*) AS total,"
-                " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS live,"
-                " SUM(CASE WHEN status IN ('error','challenge','checkpoint',"
-                "                           'ban','banned','suspended',"
-                "                           'login_required')"
-                "          THEN 1 ELSE 0 END) AS bad,"
-                " SUM(CASE WHEN status='new' THEN 1 ELSE 0 END) AS fresh "
-                "FROM accounts WHERE list_id = ?", (r["id"],)).fetchone()
-            r["total"] = int(stats["total"] or 0)
-            r["live"] = int(stats["live"] or 0)
-            r["bad"] = int(stats["bad"] or 0)
-            r["unchecked"] = int(stats["fresh"] or 0)
+        for row in rows:
+            accounts = self._all(
+                "SELECT * FROM accounts WHERE list_id = ?", (row["id"],))
+            readiness = [evaluate_account_readiness(account)
+                         for account in accounts]
+            row["total"] = len(accounts)
+            # The configuration picker uses `live` as its preflight count;
+            # include structurally valid, not-yet-checked sessions too.
+            row["live"] = sum(1 for result in readiness if result["ok"])
+            row["bad"] = sum(1 for result in readiness if not result["ok"])
+            row["unchecked"] = sum(
+                1 for result in readiness
+                if result["ok"]
+                and result["status"] in ("", "new", "unchecked"))
         return rows
 
     def add_account_list(self, name: str, note: str = "") -> int:
@@ -2425,6 +3255,8 @@ class Store:
         # proxy_id — необязательный FK. 0/пусто → NULL (иначе вставка
         # падала с FOREIGN KEY constraint failed: прокси с id=0 не существует).
         proxy_id = self._fk_or_none("proxies", proxy_id, "accounts.proxy_id")
+        ios_token = _saved_ios_authorization(ios_token)
+        status_detail = _sanitize_log_message(status_detail)
         cur = self._exec(
             "INSERT INTO accounts (name, username, password, proxy_id, engine,"
             " anti_profile, hashtags, rotate_proxy, cookies,"
@@ -2453,6 +3285,7 @@ class Store:
             "list_id", "note",
             # Волна 5: бейдж «Отработан» и ссылка из CSV профиля
             "exhausted", "exhausted_at", "profile_row", "story_link",
+            "profile_fields_json",
             # Стабильный отпечаток устройства. Раньше этих полей здесь
             # не было: update_account(uuids=...) молча отбрасывал значение
             # (фильтр по allowed), и при следующем входе генерировался
@@ -2469,12 +3302,21 @@ class Store:
         # следующем импорте. Такое значение просто не применяем.
         if "list_id" in sets and sets["list_id"] is None:
             sets.pop("list_id")
+        if "ios_token" in sets:
+            valid_token = _saved_ios_authorization(sets["ios_token"])
+            if valid_token:
+                sets["ios_token"] = valid_token
+            else:
+                # Empty or malformed response auth must not clear a known token.
+                sets.pop("ios_token")
         # proxy_id — необязательный FK: 0 → NULL, неизвестный id → NULL.
         # Без этого `proxy_id=0` («прокси не выбран» из UI) валил UPDATE
         # целиком, и статус проверки аккаунта не сохранялся.
         if "proxy_id" in sets:
             sets["proxy_id"] = self._fk_or_none(
                 "proxies", sets["proxy_id"], "accounts.proxy_id")
+        if "status_detail" in sets:
+            sets["status_detail"] = _sanitize_log_message(sets["status_detail"])
         if not sets:
             log.warning("update_account(%s): ни одно поле не разрешено: %s",
                         aid, sorted(fields))
@@ -2482,6 +3324,52 @@ class Store:
         clause = ", ".join(f"{k} = ?" for k in sets)
         self._exec(f"UPDATE accounts SET {clause} WHERE id = ?",
                    (*sets.values(), aid))
+
+    def save_profile_fields(self, aid: int, fields: dict) -> bool:
+        """Merge explicitly changed native profile values into the account row."""
+        allowed = {"first_name", "full_name", "biography", "username",
+                   "email", "gender"}
+        incoming = {}
+        if isinstance(fields, dict):
+            for raw_name, value in fields.items():
+                name = str(raw_name or "").strip().lower()
+                if name in allowed and value is not None:
+                    incoming[name] = str(value)
+        if not incoming:
+            return False
+        try:
+            account_id = int(aid or 0)
+        except (TypeError, ValueError):
+            return False
+        if account_id <= 0:
+            return False
+
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT profile_fields_json FROM accounts WHERE id = ?",
+                (account_id,)).fetchone()
+            if row is None:
+                return False
+            try:
+                saved = json.loads(row[0] or "{}")
+            except (TypeError, ValueError):
+                saved = {}
+            if not isinstance(saved, dict):
+                saved = {}
+            saved.update(incoming)
+            profile_json = json.dumps(
+                saved, ensure_ascii=False, separators=(",", ":"))
+            if incoming.get("username"):
+                self.conn.execute(
+                    "UPDATE accounts SET username = ?, profile_fields_json = ?"
+                    " WHERE id = ?",
+                    (incoming["username"], profile_json, account_id))
+            else:
+                self.conn.execute(
+                    "UPDATE accounts SET profile_fields_json = ? WHERE id = ?",
+                    (profile_json, account_id))
+            self.conn.commit()
+        return True
 
     def account_in_list(self, list_id: int, username: str) -> dict | None:
         """
@@ -2621,10 +3509,22 @@ class Store:
         self.log(aid, "info" if status == "ok" else "warning",
                  f"{status}: {detail}" if detail else status)
 
-    def cooldown(self, aid: int, minutes: int) -> None:
+    def cooldown(self, aid: int, minutes: int, reason: str = "") -> None:
+        # Preserve the reason written immediately before the pause. Callers
+        # that know the classified cause can pass it explicitly so an old
+        # network detail can never turn a new Instagram throttle releasable.
+        current = self.account(aid) or {}
+        reason = str(reason or current.get("status_detail") or "").strip()
+        low = reason.lower()
+        if low.startswith("пауза "):
+            reason = reason.partition(" · ")[2].strip()
+        elif low.startswith("пауза снята"):
+            reason = ""
+        detail = f"пауза {minutes} мин"
+        if reason:
+            detail += f" · {reason}"
         self.update_account(aid, cooldown_until=time.time() + minutes * 60,
-                            status="cooldown",
-                            status_detail=f"пауза {minutes} мин")
+                            status="cooldown", status_detail=detail[:500])
 
     # ═══════════════════════════════════════════════════════════════
     #  Ручной запуск: снятие сетевых пауз
@@ -2652,7 +3552,7 @@ class Store:
         "сеть", "прокси", "proxy", "network", "таймаут", "timeout",
         "curl:", "connect", "туннел", "tunnel", "dns", "resolve",
         "обрыв", "соединен", "ssl", "tls", "html-заглушк", "заглушка",
-        "429", "parse", "разбор", "unknown", "неизвестн",
+        "parse", "разбор",
     )
 
     # Признаки антиспама Instagram — такие паузы НЕ снимаем.
@@ -2774,14 +3674,17 @@ class Store:
 
     def add_creative(self, filename: str, path: str, file_hash: str,
                      caption: str = "", duration: float = 0, width: int = 0,
-                     height: int = 0, size_mb: float = 0) -> int | None:
+                     height: int = 0, size_mb: float = 0, *,
+                     enabled: int = 1,
+                     source_kind: str = "media") -> int | None:
         try:
             cur = self._exec(
                 "INSERT INTO creatives (filename, path, file_hash, caption,"
-                " duration, width, height, size_mb, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " duration, width, height, size_mb, enabled, source_kind,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (filename, path, file_hash, caption, duration, width, height,
-                 size_mb, time.time()),
+                 size_mb, int(bool(enabled)), str(source_kind or "media"),
+                 time.time()),
             )
             return int(cur.lastrowid)
         except sqlite3.IntegrityError as exc:
@@ -2797,9 +3700,19 @@ class Store:
     def creative(self, cid: int) -> dict | None:
         return self._one("SELECT * FROM creatives WHERE id = ?", (cid,))
 
+    def preset_intro_published(self, account_id: int, preset_id: int,
+                               intro_key: str) -> bool:
+        if not intro_key:
+            return False
+        return bool(self._one(
+            "SELECT 1 AS found FROM preset_intro_history"
+            " WHERE account_id=? AND preset_id=? AND intro_key=? LIMIT 1",
+            (int(account_id), int(preset_id), str(intro_key))))
+
     def update_creative(self, cid: int, **fields) -> None:
         allowed = {"caption", "uniq_path", "uniq_status", "uniq_error",
-                   "enabled", "duration", "width", "height", "size_mb"}
+                   "enabled", "source_kind", "duration", "width", "height",
+                   "size_mb"}
         sets = {k: v for k, v in fields.items() if k in allowed}
         if not sets:
             return
@@ -2819,7 +3732,9 @@ class Store:
                 force_now: bool = False,
                 creative_ids: list[int] | None = None,
                 total_count: int | None = None,
-                config_id: int = 0) -> int | None:
+                config_id: int = 0,
+                intro_creative_id: int = 0,
+                intro_key: str = "") -> int | None:
         """Create one queue row for an account, optionally containing a batch.
 
         ``creative_ids`` preserves the ordered N-post plan in one job row;
@@ -2856,36 +3771,53 @@ class Store:
         if creative_id is None:
             return None
 
-        # Exactly one active job per account in a task/run. This also blocks
-        # accidental duplicate scheduling if the launch callback fires twice.
-        if task_id:
-            dup = self._one(
-                "SELECT id, task_id FROM jobs WHERE account_id = ?"
-                " AND status IN ('running', 'pending') LIMIT 1",
-                (account_id,))
-            if dup:
-                log.debug("job не создан: у аккаунта %s уже есть активное "
-                          "задание #%s (task #%s)",
-                          account_id, dup["id"], dup["task_id"])
-                return None
-
+        try:
+            task_id = int(task_id or 0)
+        except (TypeError, ValueError, OverflowError):
+            return None
         ids_json = (json.dumps(batch_ids, separators=(",", ":"))
                     if batch_ids is not None else "[]")
         count = max(1, int(total_count or len(batch_ids or []) or 1))
+        params = (
+            account_id, creative_id, ids_json, count,
+            scheduled_at if scheduled_at is not None else time.time(),
+            int(config_id or 0), int(preset_id or 0), task_id,
+            1 if force_now else 0, int(intro_creative_id or 0),
+            str(intro_key or ""), time.time())
         try:
-            cur = self._exec(
-                "INSERT INTO jobs (account_id, creative_id, creative_ids,"
-                " total_count, completed_count, scheduled_at, config_id,"
-                " preset_id, task_id, force_now, created_at)"
-                " VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
-                (account_id, creative_id, ids_json, count,
-                 scheduled_at if scheduled_at is not None else time.time(),
-                 int(config_id or 0), int(preset_id or 0), int(task_id or 0),
-                 1 if force_now else 0, time.time()),
-            )
-            return int(cur.lastrowid)
+            with self._lock:
+                if task_id:
+                    task = self.conn.execute(
+                        "SELECT status FROM tasks WHERE id = ?", (task_id,)
+                    ).fetchone()
+                    if (not task or str(task["status"] or "").lower()
+                            not in {"running", "scheduled"}):
+                        log.debug("job не создан: задание #%s уже не принимает очередь",
+                                  task_id)
+                        return None
+                    # Exactly one active job per account in a task/run. The
+                    # lookup and insert share the task-state lock so a stop
+                    # cannot slip between validation and enqueue.
+                    dup = self.conn.execute(
+                        "SELECT id, task_id FROM jobs WHERE account_id = ?"
+                        " AND status IN ('running', 'pending') LIMIT 1",
+                        (account_id,)).fetchone()
+                    if dup:
+                        log.debug("job не создан: у аккаунта %s уже есть активное "
+                                  "задание #%s (task #%s)",
+                                  account_id, dup["id"], dup["task_id"])
+                        return None
+                cur = self.conn.execute(
+                    "INSERT INTO jobs (account_id, creative_id, creative_ids,"
+                    " total_count, completed_count, scheduled_at, config_id,"
+                    " preset_id, task_id, force_now, intro_creative_id, intro_key,"
+                    " created_at)"
+                    " VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)", params)
+                self.conn.commit()
+                return int(cur.lastrowid)
         except sqlite3.IntegrityError as exc:
-            self.conn.rollback()
+            with self._lock:
+                self.conn.rollback()
             log.debug("job для аккаунта #%s не создана из-за конфликта FK: %s",
                       account_id, exc)
             return None
@@ -3117,9 +4049,10 @@ class Store:
                " AND (COALESCE(j.task_id, 0) = 0"
                "      OR t.status IN ('running', 'scheduled'))"
                " AND (j.scheduled_at <= ? OR COALESCE(j.force_now, 0) = 1)"
-               " AND a.enabled = 1 AND a.cooldown_until <= ?"
+               " AND a.enabled = 1 AND COALESCE(a.exhausted,0) = 0"
+               " AND a.cooldown_until <= ?"
                " AND LOWER(COALESCE(a.status,'')) NOT IN"
-               " ('challenge','checkpoint','ban','banned','suspended',"
+               " ('error','challenge','checkpoint','ban','banned','suspended',"
                "  'login_required')")
         params: list = [time.time(), time.time()]
         if exclude_accounts:
@@ -3142,59 +4075,207 @@ class Store:
 
     def record_job_post(self, jid: int, *, media_pk: str = "",
                          media_code: str = "", engine: str = "",
-                         upload_sec: float = 0, verified: int = 0) -> int:
-        """Persist one successful publication inside an account-level job."""
+                         upload_sec: float = 0, verified: int = 0,
+                         creative_id: int | None = None) -> int:
+        """Persist a successful post and, for intro, its profile marker atomically."""
         now = time.time()
-        self._exec(
-            "UPDATE jobs SET completed_count=COALESCE(completed_count,0)+1,"
-            " media_pk=COALESCE(NULLIF(?,''),media_pk),"
-            " media_code=COALESCE(NULLIF(?,''),media_code),"
-            " engine=COALESCE(NULLIF(?,''),engine),"
-            " upload_sec=COALESCE(upload_sec,0)+?,"
-            " verified=MAX(COALESCE(verified,0),?), published_at=?"
-            " WHERE id=? AND status='running'",
-            (media_pk, media_code, engine, float(upload_sec or 0),
-             int(bool(verified)), now, int(jid)))
-        row = self.job(jid)
-        if row:
-            self.update_account(row["account_id"], last_post=now)
-            return int(row.get("completed_count") or 0)
-        return 0
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT account_id,preset_id,task_id,completed_count,"
+                " intro_creative_id,intro_key FROM jobs"
+                " WHERE id=? AND status='running'", (int(jid),)
+            ).fetchone()
+            if not row:
+                return 0
+            cur = self.conn.execute(
+                "UPDATE jobs SET completed_count=COALESCE(completed_count,0)+1,"
+                " media_pk=COALESCE(NULLIF(?,''),media_pk),"
+                " media_code=COALESCE(NULLIF(?,''),media_code),"
+                " engine=COALESCE(NULLIF(?,''),engine),"
+                " upload_sec=COALESCE(upload_sec,0)+?,"
+                " verified=MAX(COALESCE(verified,0),?), published_at=?"
+                " WHERE id=? AND status='running'",
+                (media_pk, media_code, engine, float(upload_sec or 0),
+                 int(bool(verified)), now, int(jid)))
+            if cur.rowcount != 1:
+                self.conn.commit()
+                return 0
+            completed = int(row["completed_count"] or 0) + 1
+            intro_id = int(row["intro_creative_id"] or 0)
+            intro_key = str(row["intro_key"] or "")
+            if (completed == 1 and creative_id is not None
+                    and int(creative_id) == intro_id and intro_id > 0
+                    and intro_key and int(row["preset_id"] or 0) > 0):
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO preset_intro_history"
+                    " (account_id,preset_id,intro_key,task_id,creative_id,published_at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (int(row["account_id"]), int(row["preset_id"]), intro_key,
+                     int(row["task_id"] or 0), intro_id, now))
+            self.conn.execute("UPDATE accounts SET last_post=? WHERE id=?",
+                              (now, int(row["account_id"])))
+            self.conn.commit()
+            return completed
 
     def finish_job(self, jid: int, status: str, *, media_pk: str = "",
                    media_code: str = "", error: str = "", engine: str = "",
                    upload_sec: float = 0, verified: int = 0) -> None:
         now = time.time()
-        self._exec(
-            "UPDATE jobs SET status = ?,"
-            " media_pk = COALESCE(NULLIF(?,''), media_pk),"
-            " media_code = COALESCE(NULLIF(?,''), media_code),"
-            " error = ?, engine = COALESCE(NULLIF(?,''), engine),"
-            " upload_sec = CASE WHEN ? > 0 THEN ? ELSE upload_sec END,"
-            " verified = MAX(COALESCE(verified,0), ?),"
-            " completed_count = CASE WHEN ?='published'"
-            "   AND COALESCE(completed_count,0)=0 THEN 1 ELSE completed_count END,"
-            " total_count = CASE WHEN ?='published' AND COALESCE(total_count,0)<1"
-            "   THEN 1 ELSE total_count END,"
-            " published_at = CASE WHEN ?='published'"
-            "   THEN COALESCE(published_at, ?) ELSE published_at END"
-            " WHERE id = ?",
-            (status, media_pk, media_code, error[:1000], engine,
-             float(upload_sec or 0), float(upload_sec or 0),
-             int(bool(verified)), status, status, status, now, int(jid)),
-        )
-        if status == "published":
+        error = _sanitize_log_message(error)[:1000]
+        target_status = str(status or "failed").lower()
+        jid = int(jid)
+        published = False
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status, task_id FROM jobs WHERE id = ?", (jid,)
+            ).fetchone()
+            if not row:
+                return
+            current = str(row["status"] or "").lower()
+            # Job outcomes are write-once. In particular, a late publish or
+            # retry callback cannot turn a row already cancelled by stop into
+            # success (or replace a previously confirmed success/failure).
+            if current in _TERMINAL_JOB_STATUSES:
+                return
+
+            task_id = int(row["task_id"] or 0)
+            task_status = ""
+            if task_id:
+                task = self.conn.execute(
+                    "SELECT status FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()
+                task_status = (str(task["status"] or "").lower()
+                               if task else "missing")
+                # A terminal task's result is immutable against late worker
+                # callbacks. A stopping task is different: its running worker
+                # may still finish successfully before the monitor aggregates.
+                if task_status in _TERMINAL_TASK_STATUSES:
+                    return
+
+            if (target_status == "pending" and task_id
+                    and task_status not in {"running", "scheduled"}):
+                # Never recreate queued work after a task-level stop/timeout.
+                target_status = "stopped"
+            if (task_id and task_status == "stopping" and current != "running"
+                    and target_status not in {"stopped", "cancelled"}):
+                return
+            if (task_id and task_status == "stopping" and current == "running"
+                    and target_status not in {
+                        "published", "failed", "stopped", "cancelled"}):
+                return
+
+            cur = self.conn.execute(
+                "UPDATE jobs SET status = ?,"
+                " media_pk = COALESCE(NULLIF(?,''), media_pk),"
+                " media_code = COALESCE(NULLIF(?,''), media_code),"
+                " error = ?, engine = COALESCE(NULLIF(?,''), engine),"
+                " upload_sec = CASE WHEN ? > 0 THEN ? ELSE upload_sec END,"
+                " verified = MAX(COALESCE(verified,0), ?),"
+                " completed_count = CASE WHEN ?='published'"
+                "   AND COALESCE(completed_count,0)=0 THEN 1 ELSE completed_count END,"
+                " total_count = CASE WHEN ?='published' AND COALESCE(total_count,0)<1"
+                "   THEN 1 ELSE total_count END,"
+                " published_at = CASE WHEN ?='published'"
+                "   THEN COALESCE(published_at, ?) ELSE published_at END"
+                " WHERE id = ? AND status = ?",
+                (target_status, media_pk, media_code, error[:1000], engine,
+                 float(upload_sec or 0), float(upload_sec or 0),
+                 int(bool(verified)), target_status, target_status,
+                 target_status, now, jid, current),
+            )
+            if cur.rowcount != 1:
+                return
+            self.conn.commit()
+            published = target_status == "published"
+        if published:
             row = self.job(jid)
             if row:
                 self.update_account(row["account_id"], last_post=now)
 
-    def bump_job(self, jid: int, max_attempts: int) -> str:
-        job = self.job(jid) or {}
-        attempts = int(job.get("attempts", 0)) + 1
-        status = "failed" if attempts >= max_attempts else "pending"
-        self._exec("UPDATE jobs SET attempts = ?, status = ? WHERE id = ?",
-                   (attempts, status, jid))
-        return status
+    def reschedule_job(self, jid: int, scheduled_at: float, *,
+                       force_now: int | None = None) -> bool:
+        """Return an active job to the queue unless its task is stopping.
+
+        The check and transition share Store's lock with request_task_stop,
+        so a retry/deferred-start callback cannot recreate pending work after
+        the task monitor has cancelled the queue.
+        """
+        jid = int(jid)
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status, task_id FROM jobs WHERE id = ?", (jid,)
+            ).fetchone()
+            if not row:
+                return False
+            current = str(row["status"] or "").lower()
+            if current not in {"pending", "queued", "running"}:
+                return False
+            task_id = int(row["task_id"] or 0)
+            if task_id:
+                task = self.conn.execute(
+                    "SELECT status FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()
+                task_status = str(task["status"] or "").lower() if task else "missing"
+                if task_status not in {"running", "scheduled"}:
+                    self.conn.execute(
+                        "UPDATE jobs SET status = 'stopped' WHERE id = ?"
+                        " AND status IN ('pending','queued','running')", (jid,))
+                    self.conn.commit()
+                    return False
+            if force_now is None:
+                cur = self.conn.execute(
+                    "UPDATE jobs SET status = 'pending', scheduled_at = ?"
+                    " WHERE id = ? AND status IN ('pending','queued','running')",
+                    (float(scheduled_at), jid))
+            else:
+                cur = self.conn.execute(
+                    "UPDATE jobs SET status = 'pending', scheduled_at = ?,"
+                    " force_now = ?"
+                    " WHERE id = ? AND status IN ('pending','queued','running')",
+                    (float(scheduled_at), int(bool(force_now)), jid))
+            self.conn.commit()
+            return cur.rowcount == 1
+
+    def bump_job(self, jid: int, max_attempts: int, *,
+                 defer_terminal: bool = False) -> str:
+        """Advance retries without reopening jobs under a stopping task.
+
+        Error handlers use ``defer_terminal`` so safe task metadata is stored
+        before the row becomes inactive and can be observed by the aggregator.
+        Returns ``terminal`` when another callback already closed the job.
+        """
+        jid = int(jid)
+        with self._lock:
+            job = self.conn.execute(
+                "SELECT attempts, status, task_id FROM jobs WHERE id = ?",
+                (jid,)).fetchone()
+            if not job:
+                return "stopped"
+            current = str(job["status"] or "").lower()
+            if current in _TERMINAL_JOB_STATUSES:
+                return (current if current in {"stopped", "cancelled"}
+                        else "terminal")
+            task_id = int(job["task_id"] or 0)
+            if task_id:
+                task = self.conn.execute(
+                    "SELECT status FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()
+                task_status = str(task["status"] or "").lower() if task else "missing"
+                if task_status not in {"running", "scheduled"}:
+                    self.conn.execute(
+                        "UPDATE jobs SET status = 'stopped' WHERE id = ?"
+                        " AND status IN ('pending','queued','running')", (jid,))
+                    self.conn.commit()
+                    return "stopped"
+            attempts = int(job["attempts"] or 0) + 1
+            status = "failed" if attempts >= int(max_attempts) else "pending"
+            row_status = ("running" if defer_terminal and status == "failed"
+                          else status)
+            cur = self.conn.execute(
+                "UPDATE jobs SET attempts = ?, status = ? WHERE id = ?"
+                " AND status = ?", (attempts, row_status, jid, current))
+            self.conn.commit()
+            return status if cur.rowcount == 1 else "terminal"
 
     def ready_hash_used(self, account_login: str, sha256: str) -> bool:
         """Заливался ли уже на этот аккаунт файл с таким SHA-256."""
@@ -3388,11 +4469,24 @@ class Store:
         return float(row["t"] or 0) if row else 0.0
 
     def reset_stuck_jobs(self) -> int:
+        """Recover jobs after process restart without reopening stopped tasks."""
         with self._lock:
-            cur = self.conn.execute(
-                "UPDATE jobs SET status = 'pending' WHERE status = 'running'")
+            # Rows from a normal running/scheduled task (or a manual queue)
+            # have no surviving worker and can be retried by startup recovery.
+            requeued = self.conn.execute(
+                "UPDATE jobs SET status = 'pending' WHERE status = 'running'"
+                " AND (COALESCE(task_id,0) = 0 OR EXISTS ("
+                "   SELECT 1 FROM tasks t WHERE t.id = jobs.task_id"
+                "   AND t.status IN ('running','scheduled')))"
+            )
+            # A stop in progress is completed as stopped after restart; rows
+            # attached to terminal/missing tasks must never become pending.
+            closed = self.conn.execute(
+                "UPDATE jobs SET status = 'stopped' WHERE status = 'running'"
+                " AND COALESCE(task_id,0) != 0"
+            )
             self.conn.commit()
-            return cur.rowcount
+            return int(requeued.rowcount) + int(closed.rowcount)
 
     def counts(self) -> dict:
         row = self._one(
@@ -3495,11 +4589,13 @@ class Store:
     # ---------------- events ----------------
 
     def log(self, account_id: int | None, level: str, message: str) -> None:
-        message = str(message or "")
+        message = _sanitize_log_message(message)
+        stored_message = (message if _is_full_http_diagnostic(message)
+                          else message[:1000])
         self._exec(
             "INSERT INTO events (account_id, level, message, created_at)"
             " VALUES (?, ?, ?, ?)",
-            (account_id, level, message[:1000], time.time()))
+            (account_id, level, stored_message, time.time()))
 
     def events(self, limit: int = 100, account_id: int | None = None) -> list[dict]:
         if account_id:

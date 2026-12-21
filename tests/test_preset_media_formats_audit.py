@@ -292,6 +292,50 @@ class PresetMediaFormatsAuditTests(unittest.TestCase):
         self.assertEqual(probed_video["duration"], 8.25)
         self.assertGreater(probed_video["size_mb"], 0)
 
+    def test_intro_folder_registers_only_videos_and_keeps_them_out_of_global_queue(self):
+        folder = self.root / "intro"
+        video = self._file(folder, "intro.mp4", b"intro-video" * 100)
+        self._file(folder, "not-a-video.jpg", b"cover")
+        preset_id, task_id = self._preset(
+            "intro-source", post_format="reels", intro_on=1,
+            intro_folder=str(folder))
+
+        with patch.object(api.media, "probe", return_value=self.probe_result):
+            ids, source_key = api._register_preset_intro(preset_id, task_id)
+
+        self.assertEqual(len(ids), 1)
+        self.assertTrue(source_key)
+        creative = self.store.creative(ids[0])
+        self.assertEqual(creative["filename"], video.name)
+        self.assertEqual(creative["source_kind"], "intro")
+        self.assertEqual(creative["enabled"], 0)
+
+    def test_intro_folder_counter_counts_video_files_only(self):
+        folder = self.root / "intro-counter"
+        self._file(folder, "intro.mp4", b"video")
+        self._file(folder, "cover.jpg", b"photo")
+
+        result = api.folders_check(
+            api.FolderCheckIn(folder=str(folder), field="intro_folder"))
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["videos"], 1)
+        self.assertEqual(result["photos"], 1)
+        self.assertEqual(result["total"], 1)
+
+    def test_empty_intro_folder_returns_no_intro_and_no_marker_key(self):
+        folder = self.root / "empty-intro"
+        folder.mkdir()
+        self._file(folder, "notes.txt", b"not a video")
+        preset_id, task_id = self._preset(
+            "empty-intro", post_format="reels", intro_on=1,
+            intro_folder=str(folder))
+
+        ids, source_key = api._register_preset_intro(preset_id, task_id)
+
+        self.assertEqual(ids, [])
+        self.assertEqual(source_key, "")
+
     def test_missing_and_empty_folders_write_task_log_diagnostics(self):
         missing = self.root / "not-created"
         preset_id = self.store.add_preset(
@@ -302,7 +346,7 @@ class PresetMediaFormatsAuditTests(unittest.TestCase):
         self.assertEqual(result["created"], 0)
         task_id = result["task_id"]
         self.assertIsNotNone(task_id)
-        self.assertEqual(self.store.task(task_id)["status"], "error")
+        self.assertEqual(self.store.task(task_id)["status"], "failed")
         missing_logs = self.store.task_logs(task_id)
         self.assertTrue(any(row["level"] == "error"
                             and "формат photo" in row["message"]

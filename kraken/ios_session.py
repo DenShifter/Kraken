@@ -22,6 +22,8 @@ import base64
 import json
 import logging
 import re
+import unicodedata
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import unquote
 
@@ -30,6 +32,27 @@ log = logging.getLogger("kraken.ios")
 # Префикс токена. В заголовке Authorization он выглядит так:
 #   Authorization: Bearer IGT:2:eyJkc191c2VyX2lkIjoi...
 TOKEN_PREFIX = "Bearer IGT:2:"
+
+
+def is_valid_ig_authorization(value: str | None) -> bool:
+    """Return whether an Authorization value has a non-empty, whitespace-free payload.
+
+    Header values may have harmless whitespace around them, and the Bearer
+    scheme is case-insensitive. Newlines inside the value are rejected even
+    when they appear between the scheme and payload. The native IGT stub
+    ``Bearer IGT:2:`` is not a credential: it has no IGT payload.
+    """
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or "\r" in text or "\n" in text:
+        return False
+    match = re.fullmatch(r"(?i)Bearer[ \t]+(\S+)", text)
+    if not match:
+        return False
+    payload = match.group(1)
+    return payload.lower() not in {"igt:2", "igt:2:"}
+
 
 # X-IG-App-ID мобильного клиента Instagram.
 #
@@ -141,7 +164,7 @@ def extract_token(text: str) -> str:
                         "token", "authorization_header"):
                 val = sess.get(key)
                 if isinstance(val, str) and val.strip():
-                    tok = extract_token(val)
+                    tok = _validated_authorization_source(val)
                     if tok:
                         return tok
         tok = _find_token_in_obj(dec)
@@ -150,13 +173,36 @@ def extract_token(text: str) -> str:
     return ""
 
 
+def _validated_authorization_source(value: object) -> str:
+    """Normalize one stored authorization source, failing closed on bad Bearer values."""
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip()
+    if not raw:
+        return ""
+
+    # Import strings can append a recognized cookie tail after a complete
+    # Authorization value. Remove only that known tail before validating;
+    # arbitrary whitespace or extra payload text remains invalid.
+    if raw[:6].lower() == "bearer":
+        tail = _RE_COOKIE_TAIL.search(raw)
+        candidate = raw[:tail.start()].strip() if tail else raw
+        if not is_valid_ig_authorization(candidate):
+            return ""
+        token = extract_token(candidate)
+        return token if token and is_valid_ig_authorization(token) else candidate
+
+    token = extract_token(raw)
+    return token if token and is_valid_ig_authorization(token) else ""
+
+
 def _find_token_in_obj(node: Any, depth: int = 0) -> str:
     """Ищет строку «Bearer IGT:2:...» на любой глубине JSON."""
     if depth > 6:
         return ""
     if isinstance(node, str):
         if "IGT:2:" in node:
-            return extract_token(node)
+            return _validated_authorization_source(node)
         return ""
     if isinstance(node, dict):
         for key in ("authorization", "authorization_data", "auth",
@@ -186,7 +232,7 @@ def strip_web_cookies(text: str) -> str:
     Если токена в строке нет — возвращает пустую строку: хранить голые
     куки для iOS-аккаунта нельзя, это прямой путь к веб-входу.
     """
-    token = extract_token(text)
+    token = _validated_authorization_source(text)
     return token            # только токен, никаких кук
 
 
@@ -203,6 +249,10 @@ def decode_token(token: str) -> dict:
     raw = (token or "").strip()
     if not raw:
         return {}
+    if raw[:6].lower() == "bearer":
+        raw = _validated_authorization_source(raw)
+        if not raw:
+            return {}
     m = _RE_TOKEN.search(raw)
     blob = m.group(1) if m else raw
     for cand in (blob, blob.replace("-", "+").replace("_", "/")):
@@ -228,41 +278,135 @@ def encode_token(payload: dict) -> str:
 
 def has_igt2_sessionid(token: object) -> bool:
     """Whether the decoded IGT:2 payload itself contains a non-empty SID."""
-    normalized = extract_token(str(token or ""))
+    normalized = _validated_authorization_source(token)
     payload = decode_token(normalized) if normalized else {}
     return bool(_scalar_text(payload.get("sessionid")))
 
 
-def www_claim_from_sources(*sources) -> str:
-    """Find a real WWW-Claim in account metadata, dumps, headers, or IGT:2.
+def _www_claim_raw_text(value) -> str:
+    """Return a claim scalar without stripping bytes that signal invalid input."""
+    if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("latin-1", errors="replace")
+    return str(value)
+
+
+def normalize_www_claim(value) -> str:
+    """Return a valid, trimmed WWW-Claim or ``""`` for missing/invalid input.
+
+    Instagram-issued ``hmac.`` values and other opaque nonzero claim values
+    are accepted only when they contain no whitespace or control characters.
+    Leading/trailing ordinary whitespace is trimmed, but CR/LF and other
+    controls are rejected even at the edges so a response cannot smuggle a
+    second header or turn a malformed value into a valid one by stripping it.
+    """
+    raw = _www_claim_raw_text(value)
+    if not raw or any(unicodedata.category(char) == "Cc" for char in raw):
+        return ""
+    text = raw.strip()
+    if not text or any(char.isspace() for char in text):
+        return ""
+    if text.lower().startswith("hmac.") and len(text) == len("hmac."):
+        return ""
+    return text
+
+
+def classify_www_claim(value) -> str:
+    """Classify valid WWW-Claim values as missing, zero, hmac, or other."""
+    claim = normalize_www_claim(value)
+    if not claim:
+        return "missing"
+    if claim == "0":
+        return "zero"
+    if claim.lower().startswith("hmac."):
+        return "hmac"
+    return "other"
+
+
+def is_invalid_www_claim(value) -> bool:
+    """Whether a present non-blank value is malformed rather than empty."""
+    raw = _www_claim_raw_text(value)
+    if not raw:
+        return False
+    if any(unicodedata.category(char) == "Cc" for char in raw):
+        return True
+    if not raw.strip():
+        return False
+    return not bool(normalize_www_claim(raw))
+
+
+def www_claim_response_update(fresh_value, saved_value, *,
+                              header_present: bool) -> tuple[str, str]:
+    """Resolve one response claim without allowing empty/zero to erase a real one.
+
+    Returns ``(effective_value, action)``. ``saved_value`` may be the wire
+    fallback ``0``; invalid saved values are treated as missing and are never
+    propagated by this helper.
+    """
+    saved = normalize_www_claim(saved_value)
+    if classify_www_claim(saved) == "zero":
+        saved = ""
+    if not header_present:
+        return saved, "unchanged"
+    raw = _www_claim_raw_text(fresh_value)
+    if not raw or (not raw.strip() and not is_invalid_www_claim(raw)):
+        return saved, "empty_ignored_state_retained"
+    fresh = normalize_www_claim(raw)
+    if not fresh:
+        return saved, "invalid_ignored_state_retained"
+    if classify_www_claim(fresh) == "zero":
+        return saved, "zero_ignored_state_retained"
+    return fresh, "updated"
+
+
+def www_claim_from_sources(*sources, include_zero: bool = False) -> str:
+    """Find a valid WWW-Claim in account metadata, dumps, headers, or IGT:2.
 
     ``0`` is a wire fallback, not a claim issued by Instagram, so it never
-    wins over another source. Search is case/underscore insensitive and
-    supports both response-header spellings as well as nested JSON strings.
+    wins over a nonzero source. Set ``include_zero`` only when resolving the
+    effective pre-response wire state; ordinary callers should keep the
+    default so stale zero placeholders cannot hide a real claim.
     """
-    claim_keys = frozenset({
-        "www-claim", "ig-www-claim", "x-ig-www-claim",
-        "ig-set-www-claim", "x-ig-set-www-claim",
-        "response-ig-set-www-claim", "response-x-ig-set-www-claim",
-    })
+    claim_keys = (
+        "www-claim", "x-ig-www-claim", "ig-www-claim",
+        "x-ig-set-www-claim", "ig-set-www-claim",
+        "response-x-ig-set-www-claim", "response-ig-set-www-claim",
+    )
+    saw_zero = False
 
     def normalized(value) -> str:
-        text = _scalar_text(value).strip().strip('"').strip("'")
-        return "" if not text or text == "0" else text
+        nonlocal saw_zero
+        raw = _www_claim_raw_text(value)
+        # Legacy JSON fields sometimes wrap values in one matching quote pair.
+        # Reject controls before trimming so CR/LF cannot be normalized away.
+        if any(unicodedata.category(char) == "Cc" for char in raw):
+            return ""
+        text = raw.strip()
+        if (len(text) >= 2 and text[0] in ('"', "'")
+                and text[-1] == text[0]):
+            text = text[1:-1]
+        claim = normalize_www_claim(text)
+        if claim == "0":
+            saw_zero = True
+            return ""
+        return claim
 
     def find(node, depth=0):
+        nonlocal saw_zero
         if depth > 10 or node is None:
             return ""
         if isinstance(node, dict):
             # Prefer direct fields at this level before traversing nested
-            # session/meta containers. A zero placeholder is deliberately
-            # skipped so a real claim in the token or another block can win.
-            for key, value in node.items():
-                name = str(key).strip().lower().replace("_", "-")
-                if name in claim_keys:
-                    claim = normalized(value)
-                    if claim:
-                        return claim
+            # session/meta containers. A zero placeholder is remembered but
+            # never hides a real claim in another source or nested block.
+            for wanted in claim_keys:
+                for key, value in node.items():
+                    name = str(key).strip().lower().replace("_", "-")
+                    if name == wanted:
+                        claim = normalized(value)
+                        if claim:
+                            return claim
             for value in node.values():
                 claim = find(value, depth + 1)
                 if claim:
@@ -285,7 +429,7 @@ def www_claim_from_sources(*sources) -> str:
                         return claim
                 except (TypeError, ValueError):
                     pass
-            token = extract_token(text)
+            token = _validated_authorization_source(text)
             if token:
                 payload = decode_token(token)
                 return find(payload, depth + 1) if payload else ""
@@ -295,7 +439,7 @@ def www_claim_from_sources(*sources) -> str:
         claim = find(source)
         if claim:
             return claim
-    return ""
+    return "0" if include_zero and saw_zero else ""
 
 
 def account_auth_from_record(account: dict) -> tuple[str, str]:
@@ -311,9 +455,10 @@ def account_auth_from_record(account: dict) -> tuple[str, str]:
 
     def token_from(value) -> str:
         if isinstance(value, str):
-            return extract_token(value)
+            return _validated_authorization_source(value)
         if isinstance(value, (dict, list, tuple)):
-            return _find_token_in_obj(value)
+            token = _find_token_in_obj(value)
+            return token if is_valid_ig_authorization(token) else ""
         return ""
 
     token = (token_from(row.get("ios_token"))
@@ -412,7 +557,7 @@ def enrich_token_sessionid(token: str, *sources) -> str:
     obtained from cookies/metadata are URL-decoded once, as Instagram's
     session cookie is often persisted with ``%3A`` escapes.
     """
-    normalized = extract_token(str(token or ""))
+    normalized = _validated_authorization_source(token)
     if not normalized:
         return ""
     payload = decode_token(normalized)
@@ -425,6 +570,15 @@ def enrich_token_sessionid(token: str, *sources) -> str:
         return normalized
     sessionid = unquote(str(sessionid).strip().strip('"').strip("'"))
     if not sessionid:
+        return normalized
+    token_user_id = _scalar_text(
+        payload.get("ds_user_id") or payload.get("user_id")).strip()
+    session_user = re.match(r"^(\d+):", sessionid)
+    if token_user_id and (
+            not session_user or session_user.group(1) != token_user_id):
+        log.warning(
+            "IGT:2 sessionid source ignored because its account identity "
+            "does not match the token")
         return normalized
     payload["sessionid"] = sessionid
     payload["should_use_header_over_cookies"] = True
@@ -739,6 +893,7 @@ DEVICE_KEYS = (
     "reg_flow_id", "aac_jid", "machine_id", "cloud_trust", "idfa", "adid",
     "advertising_id", "ds_user_id", "model", "device_model", "ios_version",
     "android_release", "os_version", "os_build", "resolution", "scale",
+    "w_logical", "h_logical",
     "manufacturer", "platform", "locale", "tz_name", "app_version",
     "build_number", "version_code", "app_id", "bloks_version",
     "bloks_versioning_id",
@@ -765,6 +920,10 @@ DEVICE_PROFILE_ALIASES = {
     "ios_version": ("ios_ver", "ios_version", "os_version", "android_release"),
     "os_build": ("os_build", "build_id", "system_build"),
     "resolution": ("resolution", "screen_resolution"),
+    "w_logical": ("w_logical", "wlogical", "logical_width",
+                  "width_points", "viewport_width", "bounds_width"),
+    "h_logical": ("h_logical", "hlogical", "logical_height",
+                  "height_points", "viewport_height", "bounds_height"),
     "scale": ("scale", "display_scale"),
     "manufacturer": ("manufacturer", "manufacture", "brand"),
     "platform": ("platform", "os_type"),
@@ -840,6 +999,55 @@ def _first_field(blocks, aliases) -> str:
             if value:
                 return value
     return ""
+
+
+def ios_logical_viewport_dimensions(resolution, scale, model):
+    """Return logical iPhone viewport dimensions derived from pixel resolution.
+
+    ``resolution`` is the physical panel size and must remain unchanged for
+    the native HTTP User-Agent.  This helper is only for explicit logical-size
+    fields such as ``w_logical``/``h_logical`` (or viewport/bounds aliases).
+    Values that already look like points are retained; incomplete or
+    non-integral conversions return ``None`` instead of guessing.
+    """
+    raw = _scalar_text(resolution)
+    if not raw or not str(model or "").strip().lower().startswith("iphone"):
+        return None
+    match = re.fullmatch(r"\s*(\d{2,5})\s*[x×]\s*(\d{2,5})\s*", raw,
+                         re.IGNORECASE)
+    if not match:
+        return None
+    width, height = int(match.group(1)), int(match.group(2))
+    # Short edges below 500 px are already logical iPhone point dimensions.
+    if min(width, height) < 500:
+        return width, height
+    try:
+        factor = Decimal(_scalar_text(scale).replace(",", "."))
+        if not factor.is_finite() or factor <= 1:
+            return None
+        width_points = Decimal(width) / factor
+        height_points = Decimal(height) / factor
+        if (width_points != width_points.to_integral_value()
+                or height_points != height_points.to_integral_value()):
+            return None
+        return int(width_points), int(height_points)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def ios_resolution_for_user_agent(resolution, scale=None, model=None) -> str:
+    """Compatibility helper: preserve native physical pixels in the iOS UA.
+
+    Screen ``resolution`` is expressed in physical pixels in imported KODA
+    and device profiles.  Point conversion belongs only in logical viewport
+    or bounds fields, never in this HTTP header value.
+    """
+    return _scalar_text(resolution)
+
+
+def normalize_ios_user_agent_resolution(user_agent) -> str:
+    """Compatibility helper: do not rewrite physical dimensions in a UA."""
+    return str(user_agent or "")
 
 
 def _normalized_cookie_value(name: object, value: object) -> str:
@@ -949,6 +1157,15 @@ def normalize_device_profile(raw: dict | str | None) -> dict[str, str]:
         out.setdefault("manufacturer", "Apple")
     if platform:
         out["platform"] = platform
+
+    # Keep the panel's physical ``resolution`` untouched.  If a profile needs
+    # a logical viewport/bounds size, expose it in the explicitly logical
+    # fields instead of overloading the UA's physical resolution field.
+    logical_size = ios_logical_viewport_dimensions(
+        out.get("resolution"), out.get("scale"), model)
+    if logical_size:
+        out.setdefault("w_logical", str(logical_size[0]))
+        out.setdefault("h_logical", str(logical_size[1]))
     return out
 
 
@@ -1024,7 +1241,7 @@ def decode_dump(text: str) -> dict:
     if not isinstance(obj, dict):
         # Возможно, это «плоский» токен вида …::Bearer IGT:2:…; хвост с
         # cookie/sessionid остаётся отдельным источником для payload.
-        tok = extract_token(raw)
+        tok = _validated_authorization_source(raw)
         if tok:
             tok = enrich_token_sessionid(tok, raw)
             out["token"] = tok
@@ -1080,11 +1297,12 @@ def decode_dump(text: str) -> dict:
                 "authorization_header"):
         val = sess.get(key)
         if isinstance(val, str) and val.strip():
-            token = extract_token(val)
+            token = _validated_authorization_source(val)
             if token:
                 break
     if not token:
-        token = _find_token_in_obj(obj) or extract_token(raw)
+        token = (_find_token_in_obj(obj)
+                 or _validated_authorization_source(raw))
     out["token"] = token
 
     # если session пуст, а токен есть — добираем поля из его JSON
@@ -1204,7 +1422,8 @@ def ua_from_dump(dump: dict) -> dict[str, str]:
     # canonical aliases used by device.json and the native client.
     normalized = normalize_device_profile(out)
     for key in ("model", "ios_version", "os_build", "resolution", "scale",
-                "manufacturer", "platform", "locale", "tz_name", "app_version",
+                "w_logical", "h_logical", "manufacturer", "platform", "locale",
+                "tz_name", "app_version",
                 "build_number", "app_id", "bloks_version", "android_release",
                 "version_code", "bloks_versioning_id", "ua", "user_agent",
                 "timezone_offset", "accept_language"):
@@ -1216,7 +1435,6 @@ def ua_from_dump(dump: dict) -> dict[str, str]:
         out.setdefault("os_version", out["ios_version"])
     if out.get("app_version"):
         out.setdefault("ua_version", out["app_version"])
-
     # App exporters disagree about where the version/build live. Keep the
     # canonical values beside the profile and use them to construct a native
     # User-Agent when the dump does not already contain one.
@@ -1264,6 +1482,9 @@ def ua_from_dump(dump: dict) -> dict[str, str]:
             if ready_ua:
                 out["ua"] = ready_ua
                 out["user_agent"] = ready_ua
+    if ready_ua:
+        out["ua"] = ready_ua
+        out["user_agent"] = ready_ua
     return out
 
 
@@ -1373,10 +1594,17 @@ SESSION_ALIASES = {
     "ig_direct_region_hint": "direct_region_hint",
     "x-mid": "mid",
     "x_mid": "mid",
+    "www-claim": "www_claim",
+    "ig-www-claim": "www_claim",
     "ig_www_claim": "www_claim",
+    "x_ig_www_claim": "www_claim",
     "x-ig-www-claim": "www_claim",
     "ig-set-www-claim": "www_claim",
+    "ig_set_www_claim": "www_claim",
     "x-ig-set-www-claim": "www_claim",
+    "x_ig_set_www_claim": "www_claim",
+    "response-ig-set-www-claim": "www_claim",
+    "response-x-ig-set-www-claim": "www_claim",
     "csrftoken": "csrf",
     "auth": "authorization",
     "authorization_data": "authorization",
@@ -1413,19 +1641,23 @@ def session_from_dump(dump: dict) -> dict[str, str]:
             name = SESSION_ALIASES.get(raw_name, raw_name)
             if name not in SESSION_KEYS or out.get(name):
                 continue
+            if name == "www_claim":
+                claim = normalize_www_claim(value)
+                if (claim and classify_www_claim(claim)
+                        in {"hmac", "other"}):
+                    out[name] = claim
+                continue
             text = _scalar_text(value)
             if not text:
                 continue
             if name == "authorization":
-                token = extract_token(text)
+                token = _validated_authorization_source(text)
                 if token:
                     out[name] = token
-                elif text.lower().startswith(("bearer ", "igt:2:")):
-                    out[name] = text
                 continue
             out[name] = clean_rur_value(text) if name == "rur" else text
 
-    token = extract_token(str(dump.get("token") or ""))
+    token = _validated_authorization_source(dump.get("token"))
     if token and not out.get("authorization"):
         out["authorization"] = token
     if token:
@@ -1434,6 +1666,12 @@ def session_from_dump(dump: dict) -> dict[str, str]:
             raw_name = str(raw_key).strip().lower()
             name = SESSION_ALIASES.get(raw_name, raw_name)
             if name not in SESSION_KEYS or out.get(name):
+                continue
+            if name == "www_claim":
+                claim = normalize_www_claim(value)
+                if (claim and classify_www_claim(claim)
+                        in {"hmac", "other"}):
+                    out[name] = claim
                 continue
             text = _scalar_text(value)
             if text:
@@ -1646,7 +1884,7 @@ def native_cookies(dump: dict | None, account: dict | None = None) -> dict[str, 
 
     auth = (dump.get("token") or session.get("authorization")
             or session.get("authorization_data") or "")
-    token = extract_token(str(auth or ""))
+    token = _validated_authorization_source(auth)
     if token:
         add(decode_token(token))
     return out
@@ -1656,7 +1894,7 @@ def native_cookies(dump: dict | None, account: dict | None = None) -> dict[str, 
 
 def is_ios_session(raw: str) -> bool:
     """Есть ли в строке пригодный токен IGT:2."""
-    return bool(extract_token(raw))
+    return bool(_validated_authorization_source(raw))
 
 
 def status_for_ios(raw: str) -> tuple[bool, str]:
@@ -1673,7 +1911,7 @@ def status_for_ios(raw: str) -> tuple[bool, str]:
     получала статус «Нужна iOS-сессия». Теперь достаточно
     session.authorization или ds_user_id внутри токена.
     """
-    token = extract_token(raw)
+    token = _validated_authorization_source(raw)
     if not token:
         return False, "Нужна iOS-сессия (Base64 / Bearer IGT:2)"
     data = session_from_dump({"session": decode_token(token)})
@@ -1768,12 +2006,12 @@ def dump_from_account(account: dict) -> dict:
     # Generic cookies are web state and must not be mixed into native IGT
     # authentication; only token/session fields from the dedicated columns
     # are retained here.
-    token = extract_token(account.get("ios_token") or "")
+    token = _validated_authorization_source(account.get("ios_token"))
     if not token:
         sess = dump.get("session") or {}
-        token = extract_token(str(sess.get("authorization")
-                                 or sess.get("authorization_data")
-                                 or sess.get("token") or ""))
+        token = _validated_authorization_source(
+            sess.get("authorization") or sess.get("authorization_data")
+            or sess.get("token") or "")
     if token:
         token = enrich_token_sessionid(
             token, dump.get("session"), dump.get("cookies"),
@@ -1789,7 +2027,8 @@ def dump_from_account(account: dict) -> dict:
                 sess["sessionid"] = token_sessionid
             if token_claim and not www_claim_from_sources(sess):
                 sess["www_claim"] = token_claim
-            if token != extract_token(account.get("ios_token") or ""):
+            if token != _validated_authorization_source(
+                    account.get("ios_token")):
                 if token_sessionid:
                     sess["should_use_header_over_cookies"] = True
             sess["authorization"] = token
@@ -1821,8 +2060,9 @@ def state_headers_from_dump(account: dict) -> dict:
     `ios_device_json`) и токен. Возвращает только заполненные поля.
     """
     dump = dump_from_account(account or {})
-    token_value = extract_token(dump.get("token") or "")
-    token_value = token_value or extract_token((account or {}).get("ios_token") or "")
+    token_value = _validated_authorization_source(dump.get("token"))
+    token_value = (token_value or _validated_authorization_source(
+        (account or {}).get("ios_token")))
     token_data = decode_token(token_value)
     # нормализованные ключи: `ig-u-rur` → `rur`, `csrftoken` → `csrf`,
     # `X-MID` → `mid`. Без этого заголовки маршрутизации из дампа
@@ -1877,7 +2117,10 @@ def state_headers_from_dump(account: dict) -> dict:
     # сам Bearer IGT:2 из дампа — в state.authorization: без него
     # клиент собирал бы заголовок из ios_token, но терял свежий токен,
     # присланный дампером.
-    put("authorization", sess.get("authorization"))
+    authorization = _validated_authorization_source(
+        sess.get("authorization"))
+    if authorization:
+        out["authorization"] = authorization
     return out
 
 
@@ -1891,8 +2134,8 @@ def describe_account(account: dict) -> dict:
     """
     account = dict(account or {})
     dump = dump_from_account(account)
-    token = extract_token(account.get("ios_token")
-                          or account.get("cookies") or "")
+    token = _validated_authorization_source(
+        account.get("ios_token") or account.get("cookies") or "")
     out: dict = {
         "ok": bool(token or dump),
         "token_len": len(token),
@@ -1956,7 +2199,7 @@ def ensure_account_uuids(account: dict, store=None) -> tuple[dict[str, str], boo
 
     account = dict(account or {})
     dump = dump_from_account(account)
-    token = extract_token(account.get("ios_token") or "")
+    token = _validated_authorization_source(account.get("ios_token"))
     merged = normalize_uuids(account.get("uuids") or {})
     for source in (device_from_dump(dump) if dump else {},
                    uuids_from_token(token) if token else {}):
@@ -2011,7 +2254,7 @@ def describe(raw: str) -> dict:
     Не содержит сам токен целиком: только его длину и начало, чтобы
     в логе не оказалось живой сессии.
     """
-    token = extract_token(raw)
+    token = _validated_authorization_source(raw)
     if not token:
         return {"ok": False, "reason": status_for_ios(raw)[1]}
     uuids = uuids_from_token(token)

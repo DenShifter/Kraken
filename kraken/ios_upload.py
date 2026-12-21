@@ -37,9 +37,11 @@ from typing import Any
 
 from . import ios_session as ios
 from .engines.api_engine import ios_user_agent
-from .tls import FORBIDDEN_HEADERS as _FORBIDDEN_IOS_HEADERS
+from .tls import (FORBIDDEN_HEADERS as _FORBIDDEN_IOS_HEADERS,
+                 normalize_request_payload as _normalize_request_payload)
 from .geo_locale import (apply_to_user_agent, locale_headers, norm_locale,
                          resolve_locale)
+from .egress_locale import validate_timezone_offset_seconds
 
 log = logging.getLogger("kraken.ios_upload")
 
@@ -108,7 +110,7 @@ def scrub_payload(payload: dict) -> dict:
         if isinstance(node, list):
             return [clean(v, depth + 1) for v in node]
         return node
-    return clean(payload)
+    return _normalize_request_payload(clean(payload), encoding="json")
 
 
 def device_from_stored(account: dict) -> dict:
@@ -721,26 +723,48 @@ def prepare_ios_client(cl, token: str, account: dict | None = None,
     if ((saved_timezone is None or not str(saved_timezone).strip())
             and isinstance(client_state, dict)):
         saved_timezone = client_state.get("timezone_offset")
-    has_saved_timezone = (saved_timezone is not None
-                          and bool(str(saved_timezone).strip()))
+    profile = getattr(cl, "_kraken_egress_locale_profile", {}) or {}
+    profile_offset = None
+    profile_timezone = ""
+    if isinstance(profile, dict):
+        profile_offset = validate_timezone_offset_seconds(
+            profile.get("resolved_timezone_offset"))
+        if profile_offset is None:
+            profile_offset = validate_timezone_offset_seconds(
+                profile.get("tz_offset_sec"))
+        profile_timezone = str(
+            profile.get("resolved_timezone") or profile.get("iana_tz")
+            or "").strip()
     tz_name = str(stored.get("tz_name")
                    or ios.ua_from_dump(dump).get("tz_name") or "").strip()
-    if has_saved_timezone:
-        try:
-            loc_headers["X-IG-Timezone-Offset"] = str(
-                int(float(saved_timezone)))
-        except (TypeError, ValueError) as exc:
-            if strict_profile:
+    if profile_timezone:
+        tz_name = profile_timezone
+    if profile_offset is not None:
+        # Do not let ios_meta_json/session-file values overwrite the resolved
+        # task profile after the client has been constructed.
+        loc_headers["X-IG-Timezone-Offset"] = str(profile_offset)
+    else:
+        saved_offset = validate_timezone_offset_seconds(saved_timezone)
+        if saved_timezone is not None and saved_offset is None:
+            if strict_profile and not tz_name:
                 raise ValueError(
-                    "невалидный timezone_offset в iOS fingerprint") from exc
-            log.debug("iOS: timezone_offset из KODA не применился: %s", exc)
-    elif tz_name:
-        loc_headers["X-IG-Timezone-Offset"] = str(
-            _tls.NativeIosClient._timezone_offset(
-                tz_name, loc_headers.get("X-IG-Timezone-Offset")))
-    elif strict_profile:
-        raise ValueError(
-            "неполный fingerprint iOS-сессии: отсутствует timezone")
+                    "невалидный timezone_offset в iOS fingerprint")
+            log.warning(
+                "iOS: невалидный timezone_offset в fingerprint; значение игнорируется")
+        if saved_offset is not None:
+            loc_headers["X-IG-Timezone-Offset"] = str(saved_offset)
+        elif tz_name:
+            offset_resolver = getattr(cl, "_resolved_timezone_offset", None)
+            if callable(offset_resolver):
+                offset = offset_resolver(
+                    tz_name, loc_headers.get("X-IG-Timezone-Offset"))
+            else:
+                offset = _tls.NativeIosClient._timezone_offset(
+                    tz_name, loc_headers.get("X-IG-Timezone-Offset"))
+            loc_headers["X-IG-Timezone-Offset"] = str(offset)
+        elif strict_profile:
+            raise ValueError(
+                "неполный fingerprint iOS-сессии: отсутствует timezone")
 
     candidate_app_id = str(app_id or "").strip()
     if not ios.is_ios_app_id(candidate_app_id):
@@ -1029,7 +1053,8 @@ def _clean_encoded_body(body: str, cl, token: str):
         if not isinstance(obj, dict):
             continue
         before = json.dumps(obj, ensure_ascii=False)
-        obj = _clean_json_node(obj)
+        obj = _normalize_request_payload(
+            _clean_json_node(obj), encoding="signed_body")
         try:
             obj["device"] = ios_configure_device(cl, token)
         except Exception:  # noqa: BLE001
@@ -1332,9 +1357,13 @@ def _apply_live_www_claim(cl) -> None:
             getattr(getattr(cl, "private", None), "headers", None))
     except Exception:  # noqa: BLE001
         claim = ""
-    claim = claim or "0"
-    if claim != "0":
+    if claim:
         state["www_claim"] = claim
+        state.pop("x-ig-www-claim", None)
+    else:
+        state.pop("www_claim", None)
+        state.pop("x-ig-www-claim", None)
+    claim = claim or "0"
     for owner in (cl, getattr(cl, "private", None)):
         headers = getattr(owner, "headers", None)
         if headers is None:
@@ -1355,6 +1384,24 @@ def _rupload_bytes(payload, label: str) -> bytes:
     if isinstance(payload, (bytearray, memoryview)):
         return bytes(payload)
     raise TypeError(f"{label} rupload payload must be bytes-like")
+
+
+def _require_rupload_ack(result, label: str, upload_id: str) -> dict:
+    """Require an explicit same-upload rupload acknowledgement before next step."""
+    from .engines.base import EngineError, ErrorKind
+    status = (str(result.get("status") or "").strip().lower()
+              if isinstance(result, dict) else "")
+    if status != "ok":
+        raise EngineError(
+            f"{label} rupload не подтвердил загрузку "
+            f"(status={status or 'missing'})",
+            ErrorKind.MEDIA, retryable=False, raw=result)
+    acknowledged = str(result.get("upload_id") or "").strip()
+    if acknowledged and acknowledged != str(upload_id):
+        raise EngineError(
+            f"{label} rupload подтвердил другой upload_id",
+            ErrorKind.PARSE, retryable=False, raw=result)
+    return result
 
 
 def upload_cover(cl, upload_id: str, image_bytes: bytes,
@@ -1490,7 +1537,7 @@ def _is_configure_publish_500(exc: Exception) -> bool:
 
 
 def _is_configure_retryable(exc: Exception) -> bool:
-    """Retry transcode/publish-pending, never terminal account responses."""
+    """Retry configure transcode/rate-limit responses, not terminal accounts."""
     try:
         from .engines.base import ErrorKind, classify_exception
         if classify_exception(exc).kind in (
@@ -1499,7 +1546,9 @@ def _is_configure_retryable(exc: Exception) -> bool:
             return False
     except Exception:  # noqa: BLE001
         pass
-    return (_is_transcode_pending(exc)
+    status, _body = _exception_response(exc)
+    return (status == 429
+            or _is_transcode_pending(exc)
             or _is_configure_publish_500(exc))
 
 
@@ -1516,17 +1565,22 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
     Порядок:
       1. `upload_id` = строка миллисекунд, `waterfall_id` = uuid4;
       2. полный бинарный POST видео с Offset=0;
-      3. при живом current_user NativeIosClient может один раз переключить
-         первый HTTP 403 login_required с чистого IGT:2 на полный cookie-auth;
-      4. обложка и configure продолжают ту же цепочку в выбранном NativeIosClient
-         режиме; cover rupload отправляется только если cover toggle on;
-      5. GET возможен только как resume fallback после сетевого обрыва;
+      3. централизованный auth routing отправляет rupload с account
+         Cookie/sessionid первым только после проверки live current_user и
+         совпадения cookie identity; иначе используется IGT:2 без cookie jar.
+         Смена режима допустима только после HTTP 401/403;
+      4. обложка проходит через тот же проверяемый rupload-маршрут, а
+         configure_to_clips начинает с Bearer IGT:2 и использует Cookie
+         только как fallback на 401/403; cover rupload отправляется только
+         если cover toggle on;
+      5. GET к rupload возможен только как resume fallback после сетевого обрыва;
       6. пауза транскодинга 4–6 с, затем configure и до трёх ретраев
          с интервалами 6, 10 и 15 с; загрузки видео/обложки не повторяются.
 
-    JSON-ручка `/upload_settings/` не вызывается; новая загрузка не делает
-    preflight GET и сразу отправляет бинарные данные. Если `cover_enabled`
-    не задан, наличие `cover_bytes` трактуется как включённый cover toggle.
+    JSON-ручка `/upload_settings/` не вызывается; NativeIosClient обновляет
+    account-bound routing state лёгким current_user GET перед самым первым
+    POST. Если `cover_enabled` не задан, наличие `cover_bytes` трактуется как
+    включённый cover toggle.
     """
     uid = str(upload_id or "").strip() or make_upload_id()
     wf = str(waterfall_id or "").strip() or str(uuid.uuid4())
@@ -1540,10 +1594,14 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
         raise ValueError("cover toggle is on, but no cover image is available")
 
     # Сначала отправляем само видео, затем — только включённую обложку,
-    # связанную тем же upload_id. Ни один шаг не использует веб-ручку.
-    upload_video_native(cl, uid, video_bytes, meta, wf)
+    # связанную тем же upload_id. Не отправляем следующий шаг, пока rupload
+    # явно не подтвердил предыдущий; HTTP 200 с пустым/ошибочным JSON не
+    # считается успешной загрузкой. Ни один шаг не использует веб-ручку.
+    video_ack = upload_video_native(cl, uid, video_bytes, meta, wf)
+    _require_rupload_ack(video_ack, "видео", uid)
     if cover_wanted:
-        upload_cover(cl, uid, cover, meta)
+        cover_ack = upload_cover(cl, uid, cover, meta)
+        _require_rupload_ack(cover_ack, "обложка", uid)
 
     try:
         low = float(transcode_wait[0])
@@ -1596,25 +1654,39 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
             if not _is_configure_retryable(exc) or attempt >= attempts:
                 break
             delay = CONFIGURE_RETRY_DELAYS[attempt - 1]
-            log.info("configure_to_clips ожидает обработки/повторной публикации "
+            log.info("configure_to_clips требует локального повтора "
                      "— жду %.1fс (retry %d/%d, upload_id=%s)",
                      delay, attempt, attempts - 1, uid)
             time.sleep(delay)
 
     if last is not None:
-        # Cookie-only uploads have already completed both rupload stages. If
-        # configure still returns the known publish HTTP 500, make exactly one
-        # cookie-free IGT:2 control POST with the same upload_id and no reupload.
-        if (getattr(cl, "_ios_cookie_upload_mode", False)
-                and _is_configure_publish_500(last)):
-            log.warning("cookie-mode configure still returned HTTP 500; "
-                        "trying one IGT:2 cookie-free configure (upload_id=%s)",
-                        uid)
-            return publish_reel(
-                cl, uid, caption, meta, session_uuids,
-                show_in_grid=show_in_grid, tz_name=tz_name,
-                num_step_manual_retry=attempts, force_igt2=True)
-        raise last
+        # NativeIosClient already applies the centralized IGT:2-first,
+        # cookie-fallback route within each configure call. Keep transcode and
+        # publish retries here, but do not let ApiEngine restart the whole
+        # video/cover chain after the configure outcome becomes ambiguous.
+        from .engines.base import EngineError, ErrorKind, classify_exception
+        classified = classify_exception(last)
+        if (classified.kind == ErrorKind.THROTTLE
+                and _exception_response(last)[0] == 429):
+            # This was already retried on the configure-only path. Propagate
+            # the throttle classification for account/UI policy, but prevent
+            # ApiEngine.upload from restarting video and cover ruploads.
+            classified.retryable = False
+        if classified.kind in (
+                ErrorKind.BANNED, ErrorKind.CHALLENGE, ErrorKind.SESSION,
+                ErrorKind.AUTH, ErrorKind.THROTTLE, ErrorKind.LOGIN_DELAY):
+            # Keep the classifier's canonical account/limit error intact for
+            # worker policy and UI; wrapping it obscures the actionable status
+            # and duplicates its kind prefix.
+            if classified is last:
+                raise classified
+            raise classified from last
+        raise EngineError(
+            "configure_to_clips завершился без подтверждённой публикации: "
+            + str(classified),
+            classified.kind, retryable=False, raw=last,
+            short=(getattr(classified, "short", "")
+                   or "configure_to_clips не подтвердил публикацию")) from last
     raise RuntimeError("configure_to_clips не выполнен")
 
 

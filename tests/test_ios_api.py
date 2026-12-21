@@ -332,10 +332,11 @@ def main() -> int:
             "POST", "https://i.instagram.com/rupload_igvideo/COOKIE-UPLOAD.mp4",
             {"X-IG-WWW-Claim": "hmac.DIAG-SECRET", "ig-u-rur": "RUR-DUMP"},
             cookie_jar=jar)
-        check("rupload diagnostic confirms no session cookie and real rur",
+        check("rupload diagnostic confirms no session cookie and RUR presence",
               "has_cookie_sessionid=False" in route_diag
               and "has_www_claim=True" in route_diag
-              and "ig-u-rur=RUR-DUMP" in route_diag
+              and "ig-u-rur=present" in route_diag
+              and "RUR-DUMP" not in route_diag
               and "hmac.DIAG-SECRET" not in route_diag, route_diag)
     finally:
         native.private.close()

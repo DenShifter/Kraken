@@ -847,6 +847,38 @@ hr.sep{border:none;border-top:1px solid var(--border);margin:16px 0}
 .pill.ios{background:rgba(120,170,255,.16);color:#9ecbff;border:1px solid rgba(120,170,255,.35);font-weight:600}
 .pill.ios-model{background:rgba(120,170,255,.08);color:#8fb8e8;border:1px solid rgba(120,170,255,.22);font-size:11px}
 .pill.andr{background:rgba(140,220,150,.14);color:#9ee0a8;border:1px solid rgba(140,220,150,.3);font-weight:600}
+
+/* Inline FFmpeg diagnostic results and in-app video preview */
+.pr-uniq-check{display:grid;gap:4px;min-width:220px;font-size:11.5px}
+.pr-uniq-check .check-row{display:flex;align-items:flex-start;gap:7px;line-height:1.45}
+.pr-uniq-check .check-row.ok{color:#6EE7B7}
+.pr-uniq-check .check-row.failed{color:#FCA5A5}
+.pr-uniq-check .check-row.skipped{color:#FCD34D}
+.pr-uniq-check .check-detail{color:var(--faint);font-size:10.5px;overflow-wrap:anywhere}
+.pr-preview-panel{margin-top:12px;padding:14px;border:1px solid var(--border-strong);
+  border-radius:10px;background:#101116;box-shadow:0 10px 28px rgba(0,0,0,.22)}
+.pr-preview-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px}
+.pr-preview-title{font-size:13px;font-weight:600}
+.pr-preview-close{flex:0 0 auto;width:28px;height:28px;padding:0;font-size:15px;line-height:1}
+.pr-preview-video{display:block;width:100%;max-height:72vh;min-height:180px;background:#050506;
+  border:1px solid var(--border);border-radius:8px;object-fit:contain}
+.pr-preview-report{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:12px}
+.pr-preview-card{min-width:0;padding:11px 12px;background:var(--card);border:1px solid var(--border);border-radius:8px}
+.pr-preview-card h4{font-size:11.5px;color:#DDD6FE;margin-bottom:7px}
+.pr-preview-card .prr-row{display:grid;grid-template-columns:minmax(90px,.7fr) minmax(0,1.3fr);gap:8px;
+  padding:3px 0;border-bottom:1px solid rgba(255,255,255,.035);font-size:10.8px;line-height:1.45}
+.pr-preview-card .prr-row:last-child{border-bottom:0}
+.pr-preview-card .prr-key{color:var(--faint)}
+.pr-preview-card .prr-val{color:var(--muted);font-family:var(--mono);font-size:10.4px;overflow-wrap:anywhere}
+.pr-preview-extra{margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;
+  background:rgba(255,255,255,.02);font-size:11px;line-height:1.55}
+.pr-preview-extra summary{cursor:pointer;color:var(--text);font-weight:550}
+.pr-preview-extra pre{max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word;
+  margin-top:9px;padding:9px;background:#08080A;border-radius:6px;color:#A7F3D0;
+  font:10.5px/1.5 var(--mono)}
+.pr-preview-tags{max-height:160px;overflow:auto;white-space:pre-wrap;word-break:break-word;
+  font:10px/1.5 var(--mono);color:var(--muted);margin-top:5px}
+@media(max-width:720px){.pr-preview-report{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -881,6 +913,7 @@ hr.sep{border:none;border-top:1px solid var(--border);margin:16px 0}
   <div class="tab" data-p="accounts">Аккаунты</div>
   <div class="tab" data-p="checker">Чекер</div>
   <div class="tab" data-p="proxies">Прокси</div>
+  <div class="tab" data-p="proxycheck">Проверка прокси</div>
   <div class="tab" data-p="presets">Пресеты</div>
   <div class="tab" data-p="configs">Конфигурации</div>
   <div class="tab active" data-p="queue">Залив</div>
@@ -1231,6 +1264,66 @@ user:pass@9.9.9.9:3128
         </tr></thead>
         <tbody id="proxy-body"></tbody>
       </table></div>
+    </div>
+  </div>
+</div>
+
+<!-- НЕЗАВИСИМАЯ ПРОВЕРКА ПРОКСИ -->
+<div class="page" id="p-proxycheck">
+  <div class="card">
+    <div class="sect-title">Проверка прокси</div>
+    <div class="sub">
+      Вставь по одному адресу на строку или загрузи TXT/CSV. Поддерживаются
+      <code>host:port:user:pass</code>, <code>http://user:pass@host:port</code> и
+      <code>socks5://user:pass@host:port</code>. Проверка не добавляет адреса в списки прокси.
+      Результаты и учётные данные хранятся только в памяти приложения; экспортированные файлы содержат исходные строки.
+    </div>
+    <textarea id="pxc-input" style="min-height:140px"
+      placeholder="host:port:user:pass или http://user:pass@host:port или socks5://user:pass@host:port"></textarea>
+    <div class="row" style="margin-top:10px;align-items:flex-end;gap:12px;flex-wrap:wrap">
+      <div>
+        <label>Файл со списком</label>
+        <input type="file" id="pxc-file" accept=".txt,.csv,text/plain,text/csv"
+               onchange="pxcPickFile(this)" style="display:none">
+        <button class="sm" onclick="document.getElementById('pxc-file').click()">Загрузить TXT / CSV</button>
+      </div>
+      <div style="width:145px">
+        <label>Таймаут (сек.)</label>
+        <input type="number" id="pxc-timeout" value="10" min="1" max="60">
+      </div>
+      <div style="width:135px">
+        <label>Потоков <span class="hint">1–20</span></label>
+        <input type="number" id="pxc-concurrency" value="8" min="1" max="20">
+      </div>
+      <button class="primary" id="pxc-start" onclick="pxcStart()">Проверить список</button>
+      <span class="hint" id="pxc-file-info"></span>
+    </div>
+  </div>
+
+  <div class="card" id="pxc-progress-card" style="display:none">
+    <h3>Прогресс <span class="hint" id="pxc-progress-label"></span></h3>
+    <div class="bar" style="margin:10px 0 4px"><div id="pxc-progress-bar" style="width:0%"></div></div>
+  </div>
+
+  <div class="card" id="pxc-results-card" style="display:none">
+    <div class="row" style="justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+      <div class="sect-title" style="margin:0">Результаты <span class="hint" id="pxc-results-count"></span></div>
+      <div class="row" style="gap:7px;flex-wrap:wrap">
+        <button class="xs danger" id="pxc-remove-errors" onclick="pxcRemoveErrors()">Удалить нерабочие</button>
+        <button class="xs ghost" onclick="pxcCopyOnline()">Скопировать рабочие</button>
+        <button class="xs ghost" onclick="pxcExport('txt')">Экспорт TXT</button>
+        <button class="xs ghost" onclick="pxcExport('csv')">Экспорт CSV</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto;max-height:600px">
+      <table>
+        <thead><tr>
+          <th style="width:40px">#</th><th>Исходная строка прокси</th>
+          <th>Статус</th><th class="num">Задержка</th><th>Exit IP</th>
+          <th>Страна / город</th><th>ISP / Organization / AS</th>
+        </tr></thead>
+        <tbody id="pxc-results-body"></tbody>
+      </table>
     </div>
   </div>
 </div>
@@ -1776,7 +1869,8 @@ user:pass@9.9.9.9:3128
     <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-autostart"><span>Запускать залив сразу при старте программы <b style="color:#ffb454">(не рекомендуется)</b></span></label>
     <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-auto_stats"><span>Собирать статистику по таймеру <span class="muted">(может совпасть с заливом и войти в аккаунт второй раз)</span></span></label>
     <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-log_http"><span>Писать в консоль каждый HTTP-запрос <span class="muted">(для отладки, сильно шумит)</span></span></label>
-    <label class="check"><input type="checkbox" id="set-log_http_detail"><span>Подробные логи (HTTP/TLS) <span class="muted">(метод, адрес, прокси, статус, заголовки без секретов, тело ответа при ошибке)</span></span></label>
+    <label class="check" style="margin-bottom:8px"><input type="checkbox" id="set-log_http_detail"><span>Подробные логи (HTTP/TLS) <span class="muted">(метод, адрес, прокси, статус, заголовки без секретов, тело ответа при ошибке)</span></span></label>
+    <label class="check"><input type="checkbox" id="set-log_trace"><span>Полная трассировка запросов (trace) <span class="muted">(каждый worker-шаг и HTTP-запрос/ответ; отдельный полный файл на задание)</span></span></label>
   </div>
 
   <div class="card">
@@ -2084,6 +2178,256 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
   if(t.dataset.p==='queue'){tkLoad();}
   if(t.dataset.p==='checker')chPoll(true);
 });
+
+/* ══════════════════════════════════════════════════════════════
+   НЕЗАВИСИМАЯ ПРОВЕРКА ПРОКСИ
+   Результаты остаются в памяти браузера и в краткоживущей памяти API.
+   Исходная строка по умолчанию маскирует логин/пароль.
+   ══════════════════════════════════════════════════════════════ */
+let PXC_JOB_ID = '';
+let PXC_ROWS = [];
+let PXC_REVEALED = new Set();
+let PXC_TIMER = 0;
+
+function pxcCsvFirstColumn(text){
+  const source = String(text || '').replace(/^\uFEFF/, '');
+  const rows = [];
+  let row = [], cell = '', quoted = false;
+  for (let i = 0; i < source.length; i++){
+    const ch = source[i];
+    if (quoted){
+      if (ch === '"' && source[i + 1] === '"'){ cell += '"'; i++; }
+      else if (ch === '"') quoted = false;
+      else cell += ch;
+    }else if (ch === '"' && cell === '') quoted = true;
+    else if (ch === ','){ row.push(cell); cell = ''; }
+    else if (ch === '\n'){
+      row.push(cell.replace(/\r$/, ''));
+      rows.push(row);
+      row = []; cell = '';
+    }else cell += ch;
+  }
+  if (cell || row.length){
+    row.push(cell.replace(/\r$/, ''));
+    rows.push(row);
+  }
+  const firstColumn = rows.map(values => String(values[0] || '').trim());
+  if (/^(?:прокси|proxy)$/i.test(firstColumn[0] || '')) firstColumn.shift();
+  return firstColumn.filter(Boolean).join('\n');
+}
+
+async function pxcPickFile(input){
+  const file = input?.files?.[0];
+  if (!file) return;
+  try{
+    let text = await file.text();
+    if (/\.csv$/i.test(file.name)) text = pxcCsvFirstColumn(text);
+    $('pxc-input').value = text;
+    const count = text.split(/\r?\n/).filter(line => line.trim() && !line.trim().startsWith('#')).length;
+    $('pxc-file-info').textContent = `${file.name} · ${count} строк`;
+  }catch(err){
+    showToast('Не удалось прочитать файл: ' + (err.message || err), 'error');
+  }finally{
+    input.value = '';
+  }
+}
+
+async function pxcStart(){
+  const text = $('pxc-input').value || '';
+  if (!text.trim()) return showToast('Вставь список прокси или загрузи файл', 'warn');
+  const timeout = Math.max(1, Math.min(60, parseInt($('pxc-timeout').value, 10) || 10));
+  const concurrency = Math.max(1, Math.min(20, parseInt($('pxc-concurrency').value, 10) || 8));
+  $('pxc-timeout').value = timeout;
+  $('pxc-concurrency').value = concurrency;
+  PXC_JOB_ID = '';
+  PXC_ROWS = [];
+  PXC_REVEALED = new Set();
+  pxcRenderRows();
+  clearTimeout(PXC_TIMER);
+  pxcSetBusy(true);
+  $('pxc-progress-card').style.display = '';
+  $('pxc-results-card').style.display = '';
+  $('pxc-progress-bar').style.width = '0%';
+  $('pxc-progress-label').textContent = 'Запускаю проверку…';
+  try{
+    const job = await api('/api/proxy-check/start', 'POST', {
+      text, timeout_seconds: timeout, concurrency
+    });
+    PXC_JOB_ID = job.job_id;
+    pxcApplyJob(job);
+    if (job.state === 'running') pxcPoll();
+    else pxcSetBusy(false);
+  }catch(err){
+    pxcSetBusy(false);
+    $('pxc-progress-label').textContent = 'Не запущено';
+    showToast(err.message || 'Не удалось запустить проверку прокси', 'error');
+  }
+}
+
+function pxcSetBusy(busy){
+  const button = $('pxc-start');
+  if (button){
+    button.disabled = !!busy;
+    button.textContent = busy ? 'Проверяется…' : 'Проверить список';
+  }
+  const remove = $('pxc-remove-errors');
+  if (remove) remove.disabled = !!busy;
+}
+
+async function pxcPoll(){
+  const jobId = PXC_JOB_ID;
+  if (!jobId) return;
+  try{
+    const job = await api('/api/proxy-check/' + encodeURIComponent(jobId));
+    if (jobId !== PXC_JOB_ID) return;
+    pxcApplyJob(job);
+    if (job.state === 'running') PXC_TIMER = setTimeout(pxcPoll, 700);
+    else{
+      pxcSetBusy(false);
+      showToast(`Проверка завершена: ${job.results.filter(row => row.status === 'online').length} Online из ${job.total}`, 'success');
+    }
+  }catch(err){
+    pxcSetBusy(false);
+    $('pxc-progress-label').textContent = 'Ошибка получения статуса';
+    showToast(err.message || 'Не удалось получить результаты проверки', 'error');
+  }
+}
+
+function pxcApplyJob(job){
+  PXC_ROWS = Array.isArray(job.results) ? job.results : [];
+  const total = Number(job.total || 0);
+  const completed = Number(job.completed || 0);
+  const progress = Math.max(0, Math.min(100, Number(job.progress || 0)));
+  $('pxc-progress-bar').style.width = `${progress}%`;
+  const online = PXC_ROWS.filter(row => row.status === 'online').length;
+  const errors = PXC_ROWS.filter(row => row.status === 'error').length;
+  $('pxc-progress-label').textContent = `${completed}/${total} · ${progress}% · Online ${online} · Ошибки ${errors}`;
+  $('pxc-results-card').style.display = PXC_ROWS.length ? '' : 'none';
+  pxcRenderRows();
+}
+
+function pxcMaskProxy(raw){
+  const value = String(raw || '');
+  const at = value.lastIndexOf('@');
+  if (at >= 0){
+    const schemeEnd = value.indexOf('://');
+    const authStart = schemeEnd >= 0 ? schemeEnd + 3 : 0;
+    if (at > authStart) return value.slice(0, authStart) + '••••:••••@' + value.slice(at + 1);
+  }
+  const match = value.match(/^((?:\[[^\]]+\]|[^:]+):\d+):(.+)$/);
+  if (match) return `${match[1]}:••••:••••`;
+  return value;
+}
+
+function pxcFlag(code){
+  const cc = String(code || '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(cc)) return '';
+  return String.fromCodePoint(...[...cc].map(ch => 127397 + ch.charCodeAt(0)));
+}
+
+function pxcRenderRows(){
+  const body = $('pxc-results-body');
+  if (!body) return;
+  const online = PXC_ROWS.filter(row => row.status === 'online').length;
+  const errors = PXC_ROWS.filter(row => row.status === 'error').length;
+  const pending = PXC_ROWS.filter(row => row.status === 'pending').length;
+  $('pxc-results-count').textContent = `· ${PXC_ROWS.length} строк · ${online} Online · ${errors} ошибок${pending ? ` · ${pending} в очереди` : ''}`;
+  body.innerHTML = PXC_ROWS.map((row, index) => {
+    const revealed = PXC_REVEALED.has(row.id);
+    const source = revealed ? row.proxy : pxcMaskProxy(row.proxy);
+    const status = row.status === 'online'
+      ? `<span class="badge b-ok" title="Ответ GeoIP API получен">Online</span>`
+      : row.status === 'pending'
+        ? `<span class="badge b-mute">Проверяется…</span>`
+        : `<span class="badge b-err" title="${esc(row.error || 'Ошибка проверки')}">Ошибка / Таймаут</span>`;
+    const latency = Number.isFinite(Number(row.latency_ms)) && row.latency_ms !== null
+      ? `${fmt(row.latency_ms)} мс` : '—';
+    const ip = row.exit_ip
+      ? `<span class="mono">${esc(row.exit_ip)}</span> <button class="xs ghost" onclick="pxcCopyIp(${index})" title="Скопировать Exit IP">Копировать</button>`
+      : '—';
+    const geoParts = [row.country, row.city].filter(Boolean).map(esc);
+    const geo = geoParts.length
+      ? `${pxcFlag(row.country_code)} ${row.country_code ? `<span class="muted">${esc(row.country_code)}</span> ` : ''}${geoParts.join(', ')}`
+      : '—';
+    const providerHtml = [
+      row.isp ? `<div><span class="faint">ISP:</span> ${esc(row.isp)}</div>` : '',
+      row.org ? `<div><span class="faint">Organization:</span> ${esc(row.org)}</div>` : '',
+    ].filter(Boolean).join('');
+    const asnHtml = row.asn ? `<div><span class="faint">AS:</span> ${esc(row.asn)}</div>` : '';
+    return `<tr>
+      <td class="mono">${index + 1}</td>
+      <td><div class="row" style="gap:6px;flex-wrap:nowrap;min-width:220px">
+        <span class="mono" title="${revealed ? 'Учётные данные показаны' : 'Логин и пароль скрыты'}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:360px">${esc(source)}</span>
+        <button class="xs ghost" onclick="pxcToggleSource(${row.id})">${revealed ? 'Скрыть' : 'Показать'}</button>
+      </div></td>
+      <td>${status}</td>
+      <td class="mono">${latency}</td>
+      <td>${ip}</td>
+      <td>${geo}</td>
+      <td>${providerHtml}${asnHtml || (!providerHtml ? '—' : '')}</td>
+    </tr>`;
+  }).join('') || `<tr><td colspan="7"><div class="empty">Результатов пока нет</div></td></tr>`;
+}
+
+function pxcToggleSource(id){
+  if (PXC_REVEALED.has(id)) PXC_REVEALED.delete(id);
+  else PXC_REVEALED.add(id);
+  pxcRenderRows();
+}
+
+async function pxcCopyIp(index){
+  const ip = PXC_ROWS[index]?.exit_ip || '';
+  if (!ip) return;
+  if (await copyText(ip)) showToast('Exit IP скопирован', 'success');
+  else showToast('Не удалось скопировать IP', 'error');
+}
+
+async function pxcCopyOnline(){
+  const text = PXC_ROWS.filter(row => row.status === 'online')
+    .map(row => row.proxy).join('\n');
+  if (!text) return showToast('Нет проверенных прокси со статусом Online', 'warn');
+  if (await copyText(text)) showToast('Рабочие строки прокси скопированы', 'success');
+  else showToast('Не удалось скопировать строки', 'error');
+}
+
+function pxcRemoveErrors(){
+  if (PXC_ROWS.some(row => row.status === 'pending')) return;
+  const before = PXC_ROWS.length;
+  PXC_ROWS = PXC_ROWS.filter(row => row.status !== 'error');
+  pxcRenderRows();
+  showToast(`Удалено нерабочих строк: ${before - PXC_ROWS.length}`, 'success');
+}
+
+function pxcExport(format){
+  if (!PXC_ROWS.length) return showToast('Нет результатов для экспорта', 'warn');
+  const headers = ['Прокси', 'Статус', 'Ошибка', 'Задержка (мс)', 'Exit IP', 'Страна', 'Код страны', 'Город', 'ISP', 'Organization', 'AS'];
+  const values = PXC_ROWS.map(row => [row.proxy,
+    row.status === 'online' ? 'Online' : row.status === 'pending' ? 'Pending' : 'Ошибка',
+    row.error || '', row.latency_ms ?? '', row.exit_ip || '', row.country || '',
+    row.country_code || '', row.city || '', row.isp || '', row.org || '', row.asn || '']);
+  let content;
+  let mime;
+  if (format === 'csv'){
+    const quote = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+    content = '\ufeff' + [headers, ...values].map(row => row.map(quote).join(',')).join('\r\n');
+    mime = 'text/csv;charset=utf-8';
+  }else{
+    const clean = value => String(value ?? '').replace(/[\t\r\n]+/g, ' ');
+    content = [headers, ...values].map(row => row.map(clean).join('\t')).join('\n');
+    mime = 'text/plain;charset=utf-8';
+  }
+  const blob = new Blob([content], {type:mime});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `proxy-check-${new Date().toISOString().replace(/[:.]/g,'-')}.${format === 'csv' ? 'csv' : 'txt'}`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+  showToast(`Экспорт ${format.toUpperCase()} сохранён`, 'success');
+}
+
 /* ══════════════════════════════════════════════════════════════
    ЗАЩИТА ФОРМ ОТ ФОНОВОГО ОБНОВЛЕНИЯ
 
@@ -2329,6 +2673,7 @@ async function prCreateNew(){
 
 /* назад к списку пресетов: экран редактирования полностью убирается */
 function prBack(){
+  if (PR_PREVIEW_ID) void prClosePreview(true);
   PR_CUR = null;
   const det = $('pr-detail');
   const home = $('pr-home');
@@ -2414,6 +2759,7 @@ async function prSelect(id){
   prTagsLoad(p.id);
   prTagsSyncToggles(p);
   if (p.video_folder) prScanFolder(p.video_folder);
+  if (p.intro_folder) prCountFolder('intro_folder', p.intro_folder);
   // сторис, аватарки и обложки — сразу показываем, сколько файлов на диске
   if (p.story_folder) prFolderScan('story_folder', p.story_folder);
   if (p.avatar_folder) prFolderScan('avatar_folder', p.avatar_folder);
@@ -2433,16 +2779,24 @@ function prUniqToggle(on){
 
 async function prUniqTest(pid){
   const info = document.getElementById('pr-uniq-info');
-  if (info) info.textContent = 'проверяю…';
+  if (info) info.innerHTML = '<div class="check-row skipped">Проверяю FFmpeg, FFprobe и фильтры…</div>';
   try{
     const r = await api('/api/uniq/check');
-    if (r.ok){
-      if (info) info.textContent = `ffmpeg ${r.version} · готов`;
-    } else {
-      if (info) info.innerHTML = '<span style="color:var(--danger)">' +
-        (r.error || 'ffmpeg не найден') + '</span>';
+    const checks = Array.isArray(r.checks) ? r.checks : [];
+    if (info){
+      info.innerHTML = checks.map(item => {
+        const status = item.status || (item.ok ? 'ok' : 'failed');
+        const icon = status === 'ok' ? '✓' : status === 'skipped' ? '!' : '✕';
+        return `<div class="check-row ${esc(status)}"><b>${icon} ${esc(item.label||item.id||'Проверка')}</b>`
+          + `<span>${esc(status==='ok'?'ОК':status==='skipped'?'НЕ ПРОВЕРЕНО':'ОШИБКА')}</span>`
+          + (item.detail ? `<span class="check-detail">${esc(item.detail)}</span>` : '')
+          + `</div>`;
+      }).join('') || '<div class="check-row failed">Отчёт проверки пуст</div>';
     }
-  }catch(e){ if (info) info.textContent = 'ошибка: ' + e.message; }
+    if (r.ok) toast('FFmpeg и FFprobe готовы; фильтры проверены', 3500);
+  }catch(e){
+    if (info) info.innerHTML = `<div class="check-row failed">Ошибка проверки: ${esc(e.message)}</div>`;
+  }
 }
 
 function prTagsSyncToggles(p){
@@ -2477,7 +2831,7 @@ async function prSetType(id, type){
    пустая вкладка, поэтому поля приводятся к типу ЗАРАНЕЕ. */
 const PR_DEFAULTS = {
   // строки
-  name: '', video_folder: '', photo_folder: '', story_folder: '',
+  name: '', video_folder: '', intro_folder: '', photo_folder: '', story_folder: '',
   story_cover_folder: '', avatar_folder: '', bg_folder: '', overlay_folder: '',
   cover_folder: '', photo_folder_unused: '',
   caption: '', bio_template: '', profile_name_template: '', bio_link_title: '', bio_link_urls: '',
@@ -2489,15 +2843,15 @@ const PR_DEFAULTS = {
   preset_type: 'content', post_format: 'reels', warmup_mode: 'reels', warmup_source: 'reels',
   bio_mode: '', bio_link_source: '', sn_mode: '', fl_mode: '',
   fl_unfollow_mode: '', fl_source: '', tags_mode: '', tags_position: '',
-  story_order: '', carousel_order: 'random', pro_type: '', overlay_pos: '',
+  story_order: '', carousel_order: 'random', pro_type: '', overlay_pos: 'center',
   // числа
   posts_per_acc: 0, files_per_acc: 0, pause_min: 0, pause_max: 0,
   slides_count: 0, carousel_min: 2, carousel_max: 5,
   covers_per_acc: 0, stories_count: 0, story_link_count: 0,
   bg_scale: 90, bg_blur: 26, bg_dark: 10,
-  overlay_scale: 30, overlay_opacity: 80, overlay_x: 50, overlay_y: 50,
-  uniq_rotate: 100, uniq_speed: 100, uniq_color: 0, uniq_noise: 0,
-  uniq_meta: 0, uniq_audio: 0,
+  overlay_scale: 100, overlay_opacity: 25, overlay_x: 0, overlay_y: 0,
+  uniq_rotate: 1, uniq_speed: 1, uniq_color: 1, uniq_noise: 1,
+  uniq_meta: 1, uniq_audio: 1, uniq_rgbshift: 1,
   warmup_posts: 0, warmup_posts_min: 3, warmup_posts_max: 7,
   warmup_pause_min: 0, warmup_pause_max: 0,
   warmup_view_min: 4, warmup_view_max: 10,
@@ -2509,11 +2863,11 @@ const PR_DEFAULTS = {
   fl_pause_min: 0, fl_pause_max: 0, fl_prewarm_chance: 0,
   clean_posts_limit: 0,
   // флаги (0/1)
-  caption_on: 0, cover_on: 0, cover_enabled: 0, delete_used: 0, avatar_on: 0,
+  caption_on: 0, cover_on: 0, cover_enabled: 0, delete_used: 0, intro_on: 0, avatar_on: 0,
   delete_covers: 0, story_delete_used: 0, photo_delete_used: 0,
-  delete_render_assets: 0,
   avatar_delete_used: 0,
-  bg_on: 0, overlay_on: 0, deep_uniq: 0, uniq_on: 0, photo_uniq: 0,
+  delete_bg_used: 0, delete_overlay_used: 0,
+  bg_on: 0, overlay_on: 1, uniq_on: 1, photo_uniq: 0,
   story_uniq: 0, shuffle_files: 0, show_in_grid: 1, post_save: 0,
   post_share: 0, cta_on: 0, clean_on: 0, clean_posts: 0, clean_stories: 0,
   profile_name_on: 0, bio_on: 0,
@@ -2556,6 +2910,7 @@ function prNorm(p){
    getElementById возвращал первый (невидимый), и статус готового
    образца — включая имя файла оверлея — не показывался вообще. */
 function renderPresetPanel(p){
+  if (PR_PREVIEW_ID) void prClosePreview(true);
   // страховка: панель никогда не рисуется по невалидному объекту
   if (!p || typeof p !== 'object' || !p.id){
     const main = $('pr-main');
@@ -2665,7 +3020,7 @@ function renderPresetPanel(p){
     <div class="field-block" style="margin-top:14px">
       <label>Папка с видео</label>
       <div class="path-box">
-        <input type="text" class="path-in" id="pr-vpath" spellcheck="false"
+        <input type="text" class="path-in" id="pr-vpath" data-pr-preview-field="video_folder" spellcheck="false"
                placeholder="путь к папке — можно вставить Ctrl+V"
                value="${p.video_folder ? esc(p.video_folder) : ''}"
                oninput="prPathInput(this,'video_folder',${p.id})"
@@ -2677,13 +3032,31 @@ function renderPresetPanel(p){
       </div>
     </div>
 
-    `}
+    <div class="tgl-line" style="margin-top:14px">
+      <div><div class="tt">Добавить 1 интро-ролик перед основной папкой</div>
+        <div class="td">Один случайный ролик публикуется первым; если интро уже выходило в этом профиле, оно пропускается.</div></div>
+      <label class="tgl">
+        <input type="checkbox" ${Number(p.intro_on)?'checked':''}
+               onchange="prSaveField(${p.id},'intro_on',this.checked?1:0)">
+        <span class="track"></span>
+      </label>
+    </div>
+    <div class="field-block" style="margin-top:10px">
+      <label>Папка с интро-видео</label>
+      <div class="path-box">
+        <input type="text" class="path-in" id="pr-intro-path" data-pr-preview-field="intro_folder" spellcheck="false"
+               placeholder="путь к папке с интро-роликами"
+               value="${p.intro_folder ? esc(p.intro_folder) : ''}"
+               oninput="prPathInput(this,'intro_folder',${p.id})"
+               onchange="prPathCommit(this,'intro_folder',${p.id})">
+        <button class="sm" onclick="prPickFolder('intro_folder',${p.id})">Выбрать папку</button>
+      </div>
+      <div class="hint" style="margin-top:7px" id="pr-intro-count">
+        ${p.intro_folder ? 'Папка указана — считаю видео…' : 'Выбери папку — KRAKEN посчитает подходящие видео'}
+      </div>
+    </div>
 
-    ${prTgl(p.id, 'Глубокая уникализация (4 слоя)',
-          'Поворот 0.35–0.85°, зум, подложка 86–94%, скорость 0.975–1.025x, ' +
-          'цвет, зерно, резкость, питч/темп аудио и рандомный AAC. ' +
-          'Кадры выходят разными по картинке, а не только по байтам.',
-          'deep_uniq', p.deep_uniq??0)}
+    `}
 
     <div class="tgl-line">
       <div><div class="tt">Удалять использованные файлы из папки после залива</div>
@@ -2735,11 +3108,20 @@ function renderPresetPanel(p){
           <input type="number" min="0" max="50" value="${p.covers_per_acc||0}"
                  onchange="prSaveField(${p.id},'covers_per_acc',Math.max(0,Math.min(50,+this.value||0)))">
           <div class="sub" style="margin-top:5px">
-            <b>0</b> — всегда первая обложка из папки (по алфавиту),
-            одна и та же на все посты. <b>N</b> — до N обложек по кругу.
-            Обложки нужны в обоих случаях.
+            <b>0</b> — использовать всю папку с ротацией по кругу.
+            <b>N</b> — ограничить набор до N наименее использованных
+            обложек и чередовать их по кругу.
           </div>
         </div>
+      </div>
+      <div class="tgl-line" style="padding-left:14px;border-left:2px solid var(--line);margin-top:8px">
+        <div><div class="tt">Удалять выбранную обложку после подтверждённой публикации</div>
+          <div class="td">Удаляется исходник только после успешного configure_to_clips с media.pk и media.code. При ошибке/остановке обложка остаётся.</div></div>
+        <label class="tgl">
+          <input type="checkbox" ${p.delete_covers?'checked':''}
+                 onchange="prSaveField(${p.id},'delete_covers',this.checked?1:0)">
+          <span class="track"></span>
+        </label>
       </div>
     </div>
   </div>
@@ -2932,7 +3314,7 @@ function renderPresetPanel(p){
       <div><div class="tt">Уникализировать видео перед заливом</div>
         <div class="td">Встроенный ffmpeg — из коробки, внешний скрипт не нужен</div></div>
       <label class="tgl">
-        <input type="checkbox" ${p.uniq_on?'checked':''} onchange="prSaveField(${p.id},'uniq_on',this.checked?1:0);prUniqToggle(this.checked)">
+        <input type="checkbox" ${p.uniq_on?'checked':''} data-pr-preview-field="uniq_on" onchange="prSaveField(${p.id},'uniq_on',this.checked?1:0);prUniqToggle(this.checked)">
         <span class="track"></span>
       </label>
     </div>
@@ -2942,15 +3324,23 @@ function renderPresetPanel(p){
         <div><div class="tt">Перезаписать метаданные</div>
           <div class="td">Чистка тегов, новый энкодер-тег, сдвиг контейнера</div></div>
         <label class="tgl">
-          <input type="checkbox" ${p.uniq_meta?'checked':''} onchange="prSaveField(${p.id},'uniq_meta',this.checked?1:0)">
+          <input type="checkbox" ${p.uniq_meta?'checked':''} data-pr-preview-field="uniq_meta" onchange="prSaveField(${p.id},'uniq_meta',this.checked?1:0)">
           <span class="track"></span>
         </label>
       </div>
       <div class="tgl-line" style="padding-left:14px;border-left:2px solid var(--line)">
-        <div><div class="tt">Лёгкий шум / зерно</div>
-          <div class="td">Новые пиксели в каждом кадре · сила 2–5, незаметно глазу</div></div>
+          <div><div class="tt">Лёгкий шум / зерно</div>
+          <div class="td">Новые пиксели в каждом кадре · сила 2–4, незаметно глазу</div></div>
         <label class="tgl">
-          <input type="checkbox" ${p.uniq_noise?'checked':''} onchange="prSaveField(${p.id},'uniq_noise',this.checked?1:0)">
+          <input type="checkbox" ${p.uniq_noise?'checked':''} data-pr-preview-field="uniq_noise" onchange="prSaveField(${p.id},'uniq_noise',this.checked?1:0)">
+          <span class="track"></span>
+        </label>
+      </div>
+      <div class="tgl-line" style="padding-left:14px;border-left:2px solid var(--line)">
+        <div><div class="tt">Лёгкий RGB-сдвиг</div>
+          <div class="td">Сдвиг каналов на 1–2 px, включён по умолчанию</div></div>
+        <label class="tgl">
+          <input type="checkbox" ${p.uniq_rgbshift?'checked':''} data-pr-preview-field="uniq_rgbshift" onchange="prSaveField(${p.id},'uniq_rgbshift',this.checked?1:0)">
           <span class="track"></span>
         </label>
       </div>
@@ -2958,7 +3348,7 @@ function renderPresetPanel(p){
         <div><div class="tt">Микро-цветокоррекция</div>
           <div class="td">Яркость, контраст, насыщенность · отклонение ±3%</div></div>
         <label class="tgl">
-          <input type="checkbox" ${p.uniq_color?'checked':''} onchange="prSaveField(${p.id},'uniq_color',this.checked?1:0)">
+          <input type="checkbox" ${p.uniq_color?'checked':''} data-pr-preview-field="uniq_color" onchange="prSaveField(${p.id},'uniq_color',this.checked?1:0)">
           <span class="track"></span>
         </label>
       </div>
@@ -2966,19 +3356,17 @@ function renderPresetPanel(p){
       <!-- --- недостающие антифрод-слои --- -->
       <div class="tgl-line" style="padding-left:14px;border-left:2px solid var(--line)">
         <div><div class="tt">Микро-поворот и авто-зум</div>
-          <div class="td">Поворот 0.35°–0.80° с компенсирующим зумом 103–105%:
-            убирает чёрные углы и ломает перцептивный хэш (pHash / PDQ)</div></div>
+          <div class="td">Поворот 0.35°–0.75° с увеличением и обрезкой до исходного размера</div></div>
         <label class="tgl">
-          <input type="checkbox" ${p.uniq_rotate??1?'checked':''} onchange="prSaveField(${p.id},'uniq_rotate',this.checked?1:0)">
+          <input type="checkbox" ${p.uniq_rotate??1?'checked':''} data-pr-preview-field="uniq_rotate" onchange="prSaveField(${p.id},'uniq_rotate',this.checked?1:0)">
           <span class="track"></span>
         </label>
       </div>
       <div class="tgl-line" style="padding-left:14px;border-left:2px solid var(--line)">
         <div><div class="tt">Микро-сдвиг скорости</div>
-          <div class="td">0.975x–1.025x: ключевые кадры при раскадровке Instagram
-            не совпадают по таймкодам</div></div>
+          <div class="td">Скорость 0.98x–1.02x с синхронизацией аудио</div></div>
         <label class="tgl">
-          <input type="checkbox" ${p.uniq_speed??1?'checked':''} onchange="prSaveField(${p.id},'uniq_speed',this.checked?1:0)">
+          <input type="checkbox" ${p.uniq_speed??1?'checked':''} data-pr-preview-field="uniq_speed" onchange="prSaveField(${p.id},'uniq_speed',this.checked?1:0)">
           <span class="track"></span>
         </label>
       </div>
@@ -2987,7 +3375,7 @@ function renderPresetPanel(p){
           <div class="td">Питч/темп ±0.8%–1.5%, шум −60 dB,
             рандомный битрейт AAC (128/160/192k)</div></div>
         <label class="tgl">
-          <input type="checkbox" ${p.uniq_audio??1?'checked':''} onchange="prSaveField(${p.id},'uniq_audio',this.checked?1:0)">
+          <input type="checkbox" ${p.uniq_audio??1?'checked':''} data-pr-preview-field="uniq_audio" onchange="prSaveField(${p.id},'uniq_audio',this.checked?1:0)">
           <span class="track"></span>
         </label>
       </div>
@@ -3000,7 +3388,7 @@ function renderPresetPanel(p){
           <div class="td">Ролик вписывается в кадр на 85–95%, вокруг — размытый
             фон. Меняет композицию целиком, а не только пиксели</div></div>
         <label class="tgl">
-          <input type="checkbox" ${p.bg_on?'checked':''}
+          <input type="checkbox" ${p.bg_on?'checked':''} data-pr-preview-field="bg_on"
                  onchange="prSaveField(${p.id},'bg_on',this.checked?1:0);prBgToggle(this.checked)">
           <span class="track"></span>
         </label>
@@ -3009,7 +3397,7 @@ function renderPresetPanel(p){
         <div class="field-block" style="padding-left:14px;border-left:2px solid var(--line)">
           <label>Папка с фото-фонами</label>
           <div class="path-box">
-            <input type="text" class="path-in" id="pr-bgpath-in" spellcheck="false"
+            <input type="text" class="path-in" id="pr-bgpath-in" data-pr-preview-field="bg_folder" spellcheck="false"
                    placeholder="путь к папке с фонами"
                    value="${p.bg_folder ? esc(p.bg_folder) : ''}"
                    oninput="prPathInput(this,'bg_folder',${p.id})"
@@ -3021,11 +3409,20 @@ function renderPresetPanel(p){
             Pillow, 1080×1920, офлайн — интернет не нужен
           </div>
         </div>
+        <div class="tgl-line" style="padding-left:14px;border-left:2px solid var(--line);margin:8px 0">
+          <div><div class="tt">Удалять использованный фон после успешного рендера</div>
+            <div class="td">Удаляется только выбранный фон и только после успешного FFmpeg. По умолчанию выключено.</div></div>
+          <label class="tgl">
+            <input type="checkbox" ${p.delete_bg_used?'checked':''}
+                   onchange="prSaveField(${p.id},'delete_bg_used',this.checked?1:0)">
+            <span class="track"></span>
+          </label>
+        </div>
         <div class="grid2" style="padding-left:14px;border-left:2px solid var(--line)">
           <div class="field-block">
             <label>Масштаб видео поверх фона <span class="hint">85–95%</span></label>
             <div class="slider">
-              <input type="range" min="85" max="95" value="${p.bg_scale||90}"
+              <input type="range" min="85" max="95" data-pr-preview-field="bg_scale" value="${p.bg_scale||90}"
                      oninput="this.style.setProperty('--fill',((this.value-85)/10*100)+'%');document.getElementById('pr-bgs-v').textContent=this.value+'%'"
                      onchange="prSaveField(${p.id},'bg_scale',+this.value)">
               <span class="val" id="pr-bgs-v">${p.bg_scale||90}%</span>
@@ -3034,7 +3431,7 @@ function renderPresetPanel(p){
           <div class="field-block">
             <label>Размытие фона <span class="hint">0–50</span></label>
             <div class="slider">
-              <input type="range" min="0" max="50" value="${p.bg_blur??26}"
+              <input type="range" min="0" max="50" data-pr-preview-field="bg_blur" value="${p.bg_blur??26}"
                      oninput="this.style.setProperty('--fill',(this.value/50*100)+'%');document.getElementById('pr-bgb-v').textContent=this.value"
                      onchange="prSaveField(${p.id},'bg_blur',+this.value)">
               <span class="val" id="pr-bgb-v">${p.bg_blur??26}</span>
@@ -3044,7 +3441,7 @@ function renderPresetPanel(p){
         <div class="field-block" style="padding-left:14px;border-left:2px solid var(--line);max-width:320px">
           <label>Затемнение фона <span class="hint">0–50%</span></label>
           <div class="slider">
-            <input type="range" min="0" max="50" value="${p.bg_dark??10}"
+            <input type="range" min="0" max="50" data-pr-preview-field="bg_dark" value="${p.bg_dark??10}"
                    oninput="this.style.setProperty('--fill',(this.value/50*100)+'%');document.getElementById('pr-bgd-v').textContent=this.value+'%'"
                    onchange="prSaveField(${p.id},'bg_dark',+this.value)">
             <span class="val" id="pr-bgd-v">${p.bg_dark??10}%</span>
@@ -3058,7 +3455,7 @@ function renderPresetPanel(p){
           <div class="td">PNG с прозрачностью или видео (mp4/mov). Размер,
             позиция и прозрачность — как задано здесь, без рандома</div></div>
         <label class="tgl">
-          <input type="checkbox" ${p.overlay_on?'checked':''}
+          <input type="checkbox" ${p.overlay_on?'checked':''} data-pr-preview-field="overlay_on"
                  onchange="prSaveField(${p.id},'overlay_on',this.checked?1:0);prOvlToggle(this.checked)">
           <span class="track"></span>
         </label>
@@ -3067,7 +3464,7 @@ function renderPresetPanel(p){
         <div class="field-block" style="padding-left:14px;border-left:2px solid var(--line)">
           <label>Папка с оверлеями</label>
           <div class="path-box">
-            <input type="text" class="path-in" id="pr-ovlpath" spellcheck="false"
+            <input type="text" class="path-in" id="pr-ovlpath" data-pr-preview-field="overlay_folder" spellcheck="false"
                    placeholder="путь к папке с оверлеями"
                    value="${p.overlay_folder ? esc(p.overlay_folder) : ''}"
                    oninput="prPathInput(this,'overlay_folder',${p.id})"
@@ -3081,11 +3478,11 @@ function renderPresetPanel(p){
           </div>
         </div>
         <div class="tgl-line" style="padding-left:14px;border-left:2px solid var(--line);margin:8px 0">
-          <div><div class="tt">Удалять использованный оверлей и фон после рендера</div>
-            <div class="td">Удаляется только реально использованный файл и только после успешной сборки. По умолчанию выключено.</div></div>
+          <div><div class="tt">Удалять использованный оверлей после успешного рендера</div>
+            <div class="td">Удаляется только выбранный оверлей и только после успешного FFmpeg. По умолчанию выключено.</div></div>
           <label class="tgl">
-            <input type="checkbox" ${p.delete_render_assets?'checked':''}
-                   onchange="prSaveField(${p.id},'delete_render_assets',this.checked?1:0)">
+            <input type="checkbox" ${p.delete_overlay_used?'checked':''}
+                   onchange="prSaveField(${p.id},'delete_overlay_used',this.checked?1:0)">
             <span class="track"></span>
           </label>
         </div>
@@ -3093,16 +3490,16 @@ function renderPresetPanel(p){
           <div class="field-block">
             <label>Прозрачность <span class="hint">%</span></label>
             <div class="slider">
-              <input type="range" min="0" max="100" value="${p.overlay_opacity??100}"
+              <input type="range" min="0" max="100" data-pr-preview-field="overlay_opacity" value="${p.overlay_opacity??25}"
                      oninput="this.style.setProperty('--fill',(this.value+'%'));document.getElementById('pr-ovo-v').textContent=this.value+'%'"
                      onchange="prSaveField(${p.id},'overlay_opacity',+this.value)">
-              <span class="val" id="pr-ovo-v">${p.overlay_opacity??100}%</span>
+              <span class="val" id="pr-ovo-v">${p.overlay_opacity??25}%</span>
             </div>
           </div>
           <div class="field-block">
             <label>Масштаб <span class="hint">% от кадра</span></label>
             <div class="slider">
-              <input type="range" min="5" max="200" value="${p.overlay_scale??100}"
+              <input type="range" min="5" max="200" data-pr-preview-field="overlay_scale" value="${p.overlay_scale??100}"
                      oninput="this.style.setProperty('--fill',((this.value-5)/195*100)+'%');document.getElementById('pr-ovs-v').textContent=this.value+'%'"
                      onchange="prSaveField(${p.id},'overlay_scale',+this.value)">
               <span class="val" id="pr-ovs-v">${p.overlay_scale??100}%</span>
@@ -3112,7 +3509,7 @@ function renderPresetPanel(p){
         <div class="grid2" style="padding-left:14px;border-left:2px solid var(--line)">
           <div class="field-block">
             <label>Позиция</label>
-            <select onchange="prSaveField(${p.id},'overlay_pos',this.value);prRefreshPanel(${p.id})">
+            <select data-pr-preview-field="overlay_pos" onchange="prSaveField(${p.id},'overlay_pos',this.value);prRefreshPanel(${p.id})">
               <option value="center" ${(p.overlay_pos||'center')==='center'?'selected':''}>По центру</option>
               <option value="top" ${p.overlay_pos==='top'?'selected':''}>Сверху</option>
               <option value="bottom" ${p.overlay_pos==='bottom'?'selected':''}>Снизу</option>
@@ -3128,12 +3525,12 @@ function renderPresetPanel(p){
           <div class="grid2">
             <div class="field-block">
               <label>Смещение X, % от кадра</label>
-              <input type="number" value="${p.overlay_x||0}"
+              <input type="number" data-pr-preview-field="overlay_x" value="${p.overlay_x||0}"
                      onchange="prSaveField(${p.id},'overlay_x',+this.value)">
             </div>
             <div class="field-block">
               <label>Смещение Y, % от кадра</label>
-              <input type="number" value="${p.overlay_y||0}"
+              <input type="number" data-pr-preview-field="overlay_y" value="${p.overlay_y||0}"
                      onchange="prSaveField(${p.id},'overlay_y',+this.value)">
             </div>
           </div>` : ''}
@@ -3142,8 +3539,30 @@ function renderPresetPanel(p){
 
       <div class="row" style="padding-left:14px;margin-top:10px;flex-wrap:wrap;gap:8px">
         <button class="xs ghost" onclick="prUniqTest(${p.id})">Проверить ffmpeg</button>
-        <button class="xs" onclick="prTestSample(${p.id})">Сделать тестовый образец</button>
-        <span id="pr-uniq-info" class="hint"></span>
+        <button class="xs" id="pr-sample-button" onclick="prTestSample(${p.id})">Сделать тестовый образец</button>
+      </div>
+      <div id="pr-uniq-info" class="pr-uniq-check" style="padding-left:14px;margin-top:8px"></div>
+      <div id="pr-preview-status" class="hint" style="padding-left:14px;margin-top:8px"></div>
+      <div id="pr-preview-panel" class="pr-preview-panel" style="display:none">
+        <div class="pr-preview-head">
+          <div style="min-width:0">
+            <div class="pr-preview-title">Предпросмотр тестового образца</div>
+            <div id="pr-preview-file" class="hint" style="overflow-wrap:anywhere"></div>
+          </div>
+          <button class="ghost pr-preview-close" title="Закрыть и удалить временный образец"
+                  aria-label="Закрыть предпросмотр" onclick="prClosePreview()">✕</button>
+        </div>
+        <video id="pr-preview-video" class="pr-preview-video" controls playsinline preload="metadata"></video>
+        <div id="pr-preview-assets" class="pr-preview-extra"></div>
+        <div id="pr-preview-report" class="pr-preview-report"></div>
+        <div id="pr-preview-metadata" class="pr-preview-extra"></div>
+        <details class="pr-preview-extra">
+          <summary>Показать итоговую команду FFmpeg</summary>
+          <pre id="pr-preview-command"></pre>
+        </details>
+        <div class="row" style="justify-content:flex-end;margin-top:10px">
+          <button class="xs" onclick="prPreviewOpenFolder()">Открыть папку с файлом</button>
+        </div>
       </div>
     </div>
   </div>
@@ -3567,7 +3986,7 @@ function renderPresetPanel(p){
    ========================================================================== */
 /* Общий конструктор тумблера для ВСЕЙ панели пресета.
    РАНЬШЕ он жил как `const tgl` ВНУТРИ prW6Sections, а вызывался ещё и
-   из renderPresetPanel (блок «Глубокая уникализация»). Там его в области
+   из renderPresetPanel (раздел «Уникализация FFmpeg»). Там его в области
    видимости не было → ReferenceError: tgl is not defined, шаблонная
    строка падала целиком и вкладка «Пресеты» оставалась пустой. */
 function prTgl(pid, title, desc, field, on, boxId){
@@ -3969,7 +4388,9 @@ function prPayloadFrom(p){
     uniq_on: p.uniq_on, uniq_policy: p.uniq_policy, warmup_on: p.warmup_on,
     uniq_mode: p.uniq_mode || 'builtin',
     uniq_meta: p.uniq_meta, uniq_noise: p.uniq_noise, uniq_color: p.uniq_color,
-    video_folder: p.video_folder||'', cover_folder: p.cover_folder||'',
+    uniq_rgbshift: p.uniq_rgbshift,
+    video_folder: p.video_folder||'', intro_on: Number(p.intro_on)?1:0,
+    intro_folder: p.intro_folder||'', cover_folder: p.cover_folder||'',
     shuffle_files: p.shuffle_files, show_in_grid: p.show_in_grid,
     warmup_posts: p.warmup_posts, warmup_like: p.warmup_like,
     warmup_pause_min: p.warmup_pause_min, warmup_pause_max: p.warmup_pause_max,
@@ -4024,17 +4445,17 @@ function prPayloadFrom(p){
     photo_folder: p.photo_folder || '',
     slides_count: Math.max(1, Math.min(10, p.slides_count ?? 1)),
     bg_folder: p.bg_folder || '',
-    deep_uniq: p.deep_uniq || 0,
     // подложка 9:16
-    bg_on: (p.bg_on && (p.bg_folder || '')) ? 1 : 0,
+    bg_on: p.bg_on ? 1 : 0,
     bg_scale: Math.max(85, Math.min(95, p.bg_scale ?? 90)),
     bg_blur: Math.max(0, Math.min(50, p.bg_blur ?? 26)),
     bg_dark: Math.max(0, Math.min(50, p.bg_dark ?? 10)),
     // статический оверлей
     overlay_folder: p.overlay_folder || '',
-    overlay_on: (p.overlay_on && (p.overlay_folder || '')) ? 1 : 0,
-    delete_render_assets: p.delete_render_assets ? 1 : 0,
-    overlay_opacity: Math.max(0, Math.min(100, p.overlay_opacity ?? 100)),
+    overlay_on: p.overlay_on ? 1 : 0,
+    delete_bg_used: p.delete_bg_used ? 1 : 0,
+    delete_overlay_used: p.delete_overlay_used ? 1 : 0,
+    overlay_opacity: Math.max(0, Math.min(100, p.overlay_opacity ?? 25)),
     overlay_scale: Math.max(5, Math.min(200, p.overlay_scale ?? 100)),
     overlay_pos: p.overlay_pos || 'center',
     overlay_x: p.overlay_x || 0,
@@ -4136,16 +4557,19 @@ async function prPreview(pid){
    поле. В обоих случаях счётчик файлов пересчитывается автоматически. */
 
 const PR_FIELD_WORDS = {
-  video_folder: 'видео', story_folder: 'сторис', avatar_folder: 'аватарок',
+  video_folder: 'видео', intro_folder: 'видео',
+  story_folder: 'сторис', avatar_folder: 'аватарок',
   story_cover_folder: 'обложек', photo_folder: 'фото',
 };
 const PR_FIELD_COUNTER = {
-  video_folder: 'pr-vcount', story_folder: 'pr-scount',
+  video_folder: 'pr-vcount', intro_folder: 'pr-intro-count',
+  story_folder: 'pr-scount',
   avatar_folder: 'pr-avcount', story_cover_folder: 'pr-sccount',
   photo_folder: 'pr-phcount', cover_folder: 'pr-cfcount',
 };
 const PR_FIELD_INPUT = {
-  video_folder: 'pr-vpath', story_folder: 'pr-spath',
+  video_folder: 'pr-vpath', intro_folder: 'pr-intro-path',
+  story_folder: 'pr-spath',
   avatar_folder: 'pr-avpath', story_cover_folder: 'pr-scpath',
   photo_folder: 'pr-phpath', cover_folder: 'pr-cfpath',
 };
@@ -4217,55 +4641,268 @@ async function prGenBackgrounds(id){
   }catch(e){ say('<b>Ошибка:</b> ' + e.message); }
 }
 
-/* Один тестовый образец: KRAKEN прогоняет первый файл через тот же
-   конвейер, что и рабочий залив, и кладёт результат в data/.
-   Видно, как выглядит пост, ДО запуска на аккаунтах. */
+let PR_PREVIEW_ID = '';
+
+function prPreviewDuration(info){
+  if (!info) return '—';
+  const container = info.container_duration_exact
+    || (Number.isFinite(info.container_duration_seconds)
+        ? Number(info.container_duration_seconds).toFixed(6) : 'не сообщает ffprobe');
+  const video = info.video || {};
+  const stream = video.duration_exact
+    || (Number.isFinite(video.duration_seconds)
+        ? Number(video.duration_seconds).toFixed(6) : 'не сообщает ffprobe');
+  return `${container} с · видеопоток ${stream} с`;
+}
+function prPreviewRate(info){
+  if (!info || info.fps == null || !Number.isFinite(Number(info.fps))) return 'не сообщает ffprobe';
+  const basis = info.fps_source === 'avg_frame_rate'
+    ? 'средний' : 'номинальный (средний недоступен)';
+  return `${Number(info.fps).toFixed(3)} кадр/с · ${basis}`
+    + (info.fps_ratio ? ` (${esc(info.fps_ratio)})` : '');
+}
+function prPreviewBitrate(value){
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0
+    ? `${(n/1000).toFixed(0)} кбит/с (${Math.round(n)} бит/с)`
+    : 'не сообщает ffprobe';
+}
+function prPreviewTagBlock(title, tags){
+  const rows = Object.entries(tags || {});
+  const text = rows.length
+    ? rows.map(([key,value])=>`${key}: ${value}`).join('\n')
+    : 'format.tags отсутствуют';
+  return `<details><summary>${esc(title)} · ${rows.length} тегов</summary>`
+    + `<pre class="pr-preview-tags">${esc(text)}</pre></details>`;
+}
+function prPreviewStreamRows(info){
+  const video = info.video || {};
+  const audio = info.audio || null;
+  const resolution = video.width && video.height
+    ? `${video.width} × ${video.height} px` : 'не сообщает ffprobe';
+  const videoCodec = [video.codec, video.profile].filter(Boolean).join(' · ')
+    || 'не сообщает ffprobe';
+  const audioCodec = audio
+    ? [audio.codec, audio.profile].filter(Boolean).join(' · ') || 'кодек не указан'
+    : 'аудиопотока нет';
+  const audioMeta = audio
+    ? `${prPreviewBitrate(audio.bitrate_bps)} · `
+      + (audio.sample_rate_hz ? `${audio.sample_rate_hz} Гц` : 'частота неизвестна')
+      + (audio.channels ? ` · ${audio.channels} кан.` : '')
+    : '—';
+  const rows = [
+    ['Файл', info.file || '—'],
+    ['Контейнер', info.format_name || '—'],
+    ['Разрешение', resolution],
+    ['FPS по ffprobe', prPreviewRate(video)],
+    ['Длительность', prPreviewDuration(info)],
+    ['Видеокодек', videoCodec],
+    ['Видеобитрейт', prPreviewBitrate(video.bitrate_bps)],
+    ['Pixel format', video.pixel_format || 'не сообщает ffprobe'],
+    ['Аудиокодек', audioCodec],
+    ['Аудиобитрейт / частота', audioMeta],
+  ];
+  return rows.map(([key,value])=>`<div class="prr-row"><span class="prr-key">${esc(key)}</span>`
+    + `<span class="prr-val">${esc(String(value))}</span></div>`).join('');
+}
+function prRenderPreviewReport(report){
+  const host = document.getElementById('pr-preview-report');
+  const metaHost = document.getElementById('pr-preview-metadata');
+  if (!host || !metaHost) return;
+  if (!report || !report.available){
+    host.innerHTML = `<div class="pr-preview-card" style="grid-column:1/-1">`
+      + `<h4>Технический отчёт ffprobe</h4><div class="check-row skipped">`
+      + `Недоступен: ${esc((report && report.error) || 'ffprobe не найден')}</div></div>`;
+    metaHost.innerHTML = '<b>Метаданные:</b> нет достоверных данных ffprobe; значения не предполагались.';
+    return;
+  }
+  const before = report.before || {}, after = report.after || {};
+  const sync = report.av_sync || {};
+  const bars = report.black_borders || {};
+  let qa = '';
+  if (sync.available){
+    qa += `<div><b>Синхронизация A/V:</b> <span style="color:${sync.ok?'var(--ok)':'var(--err)'}">`
+      + `${sync.ok?'ОК':'проверьте'}</span> · видео ${Number(sync.video_duration_seconds).toFixed(6)} с, `
+      + `аудио ${Number(sync.audio_duration_seconds).toFixed(6)} с, `
+      + `Δ ${Number(sync.delta_seconds).toFixed(6)} с (порог ${Number(sync.tolerance_seconds).toFixed(3)} с)</div>`;
+  }else{
+    qa += '<div><b>Синхронизация A/V:</b> нет двух потоков для сравнения</div>';
+  }
+  if (bars.status === 'not_detected'){
+    qa += `<div><b>Чёрные рамки:</b> <span style="color:var(--ok)">не обнаружены</span> `
+      + `в ${bars.samples.length} выборочных окнах (${esc(bars.method)}).</div>`;
+  }else if (bars.status === 'detected'){
+    qa += `<div><b>Чёрные рамки:</b> <span style="color:var(--err)">обнаружены</span> `
+      + `в выборочных кадрах (${esc(bars.method)}).</div>`;
+  }else{
+    qa += `<div><b>Чёрные рамки:</b> проверка недоступна (${esc(bars.method||'нет данных')}).</div>`;
+  }
+  host.innerHTML = `<div class="pr-preview-card"><h4>До · исходник</h4>${prPreviewStreamRows(before)}</div>`
+    + `<div class="pr-preview-card"><h4>После · готовый файл</h4>${prPreviewStreamRows(after)}</div>`
+    + `<div class="pr-preview-card" style="grid-column:1/-1"><h4>Проверки результата</h4>${qa}</div>`;
+
+  const metadata = report.metadata || {};
+  const details = [];
+  if ((metadata.removed || []).length) details.push(`Удалено: ${metadata.removed.map(x=>x.key).join(', ')}`);
+  if ((metadata.replaced || []).length) details.push(`Заменено: ${metadata.replaced.map(x=>x.key).join(', ')}`);
+  if ((metadata.regenerated || []).length) details.push(`Задано заново / сформировано контейнером: ${metadata.regenerated.map(x=>x.key).join(', ')}`);
+  if ((metadata.retained || []).length) details.push(`Сохранились без изменения: ${metadata.retained.map(x=>x.key).join(', ')}`);
+  const metadataLine = metadata.clean
+    ? '<span style="color:var(--ok)"><b>Старые пользовательские теги очищены или заменены.</b></span>'
+    : '<span style="color:var(--err)"><b>Есть исходные теги с неизменённым значением.</b></span>';
+  metaHost.innerHTML = `<b>Метаданные контейнера (ffprobe):</b> ${metadataLine}`
+    + (details.length ? `<div class="hint" style="margin-top:4px">${details.map(esc).join(' · ')}</div>` : '')
+    + `<div class="pr-preview-report" style="margin-top:8px">`
+    + `<div class="pr-preview-card"><h4>Теги исходника</h4>${prPreviewTagBlock('До',metadata.source_tags)}</div>`
+    + `<div class="pr-preview-card"><h4>Теги результата</h4>${prPreviewTagBlock('После',metadata.output_tags)}</div></div>`;
+}
+
+async function prClosePreview(silent=false){
+  const video = document.getElementById('pr-preview-video');
+  if (video){
+    try{ video.pause(); video.removeAttribute('src'); video.load(); }catch(_e){}
+  }
+  const panel = document.getElementById('pr-preview-panel');
+  if (panel) panel.style.display = 'none';
+  const id = PR_PREVIEW_ID;
+  if (id){
+    try{
+      await new Promise(resolve=>setTimeout(resolve,120));
+      await api(`/api/presets/preview/${encodeURIComponent(id)}`,'DELETE');
+      if (PR_PREVIEW_ID === id) PR_PREVIEW_ID = '';
+    }catch(e){
+      if (!silent) toast('Не удалось удалить временный образец: '+e.message,5000);
+      const status = document.getElementById('pr-preview-status');
+      if (!silent && status) status.textContent = 'Панель закрыта, но временный файл не удалён; повтори закрытие позже.';
+      return false;
+    }
+  }
+  if (!silent){
+    const status = document.getElementById('pr-preview-status');
+    if (status) status.textContent = 'Предпросмотр закрыт; временный файл освобождён.';
+  }
+  return true;
+}
+
+async function prPreviewOpenFolder(){
+  if (!PR_PREVIEW_ID) return;
+  try{
+    const r = await api(`/api/presets/preview/${encodeURIComponent(PR_PREVIEW_ID)}/open-folder`,'POST',{});
+    toast(r.message || 'Папка открыта', 3500);
+  }catch(e){ toast('Не удалось открыть папку: '+e.message,6000); }
+}
+
+/* Выбирает случайный ролик, применяет текущие настройки секции,
+   после рендера открывает плеер и отчёт ffprobe прямо в карточке пресета. */
 async function prTestSample(id){
   const p = PRS.find(x=>x.id===id);
   if (!p) return;
-  // статус готового образца живёт в блоке слоёв; если его сейчас нет
-  // в DOM (панель перерисована), берём подсказку под кнопкой фона
-  const el = document.getElementById('pr-bgstatus')
-          || document.getElementById('pr-uniq-info');
-  const say = t => { if (el) el.innerHTML = t; };
-  const kind = (p.post_format==='reels') ? 'video' : 'photo';
-
-  // СЛОИ, КОТОРЫЕ ОБЯЗАНЫ ПОПАСТЬ В ОБРАЗЕЦ.
-  // Раньше уходили только source/bg_folder/deep_uniq — поэтому при
-  // включённом «Оверлей поверх видео» образец собирался без оверлея:
-  // сервер просто не знал про него.
+  const flag = value => /^(1|true|yes|on)$/i.test(String(value ?? '0')) ? 1 : 0;
+  const readControl = field => document.querySelector(
+    `#pr-main [data-pr-preview-field="${field}"]`);
+  const readValue = (field, fallback) => {
+    const control = readControl(field);
+    if (!control) return fallback;
+    if (control.type === 'checkbox') return control.checked ? 1 : 0;
+    return control.value;
+  };
+  const readFlag = (field, fallback) => flag(readValue(field, fallback));
+  const readNumber = (field, fallback) => {
+    const parsed = Number.parseFloat(readValue(field, fallback));
+    return Number.isFinite(parsed) ? parsed : Number(fallback);
+  };
+  // Считываем синхронно, до закрытия прошлого плеера и любых await:
+  // серверные сохранения полей выполняются асинхронно, а форма — источник истины.
+  const current = {
+    source: String(readValue('video_folder', p.video_folder || '') ?? '').trim(),
+    uniq_on: readFlag('uniq_on', p.uniq_on ?? 1),
+    uniq_mode: p.uniq_mode || 'builtin',
+    uniq_meta: readFlag('uniq_meta', p.uniq_meta ?? 1),
+    uniq_noise: readFlag('uniq_noise', p.uniq_noise ?? 1),
+    uniq_color: readFlag('uniq_color', p.uniq_color ?? 1),
+    uniq_rgbshift: readFlag('uniq_rgbshift', p.uniq_rgbshift ?? 1),
+    uniq_rotate: readFlag('uniq_rotate', p.uniq_rotate ?? 1),
+    uniq_speed: readFlag('uniq_speed', p.uniq_speed ?? 1),
+    uniq_audio: readFlag('uniq_audio', p.uniq_audio ?? 1),
+    bg_folder: String(readValue('bg_folder', p.bg_folder || '') ?? '').trim(),
+    bg_on: readFlag('bg_on', p.bg_on ?? 0),
+    bg_scale: readNumber('bg_scale', p.bg_scale ?? 90),
+    bg_blur: readNumber('bg_blur', p.bg_blur ?? 26),
+    bg_dark: readNumber('bg_dark', p.bg_dark ?? 10),
+    overlay_on: readFlag('overlay_on', p.overlay_on ?? 0),
+    overlay_folder: String(readValue('overlay_folder', p.overlay_folder || '') ?? '').trim(),
+    overlay_scale: readNumber('overlay_scale', p.overlay_scale ?? 100),
+    overlay_opacity: readNumber('overlay_opacity', p.overlay_opacity ?? 25),
+    overlay_pos: String(readValue('overlay_pos', p.overlay_pos || 'center') || 'center'),
+    overlay_x: readNumber('overlay_x', p.overlay_x ?? 0),
+    overlay_y: readNumber('overlay_y', p.overlay_y ?? 0),
+  };
+  const button = document.getElementById('pr-sample-button');
+  if (button) button.disabled = true;
+  const released = await prClosePreview(true);
+  if (!released){
+    const status = document.getElementById('pr-preview-status');
+    if (status) status.textContent = 'Не удалось освободить предыдущий образец; повтори попытку.';
+    if (button) button.disabled = false;
+    return;
+  }
+  const status = document.getElementById('pr-preview-status');
+  const say = text => { if (status) status.textContent = text; };
+  const kind = 'video';
   const body = {
     preset_id: id, kind,
-    source: kind==='video' ? (p.video_folder||'') : (p.photo_folder||''),
-    bg_folder: p.bg_folder || '',
-    deep_uniq: p.deep_uniq || 0,
-    overlay_on: p.overlay_on ? 1 : 0,
-    overlay_folder: p.overlay_folder || '',
-    overlay_scale: (p.overlay_scale ?? 100),
-    overlay_opacity: (p.overlay_opacity ?? 100),
-    overlay_pos: p.overlay_pos || 'center',
-    overlay_x: (p.overlay_x ?? 0),
-    overlay_y: (p.overlay_y ?? 0),
+    source: current.source,
+    uniq_on: current.uniq_on, uniq_mode: current.uniq_mode,
+    uniq_meta: current.uniq_meta, uniq_noise: current.uniq_noise,
+    uniq_color: current.uniq_color, uniq_rgbshift: current.uniq_rgbshift,
+    uniq_rotate: current.uniq_rotate, uniq_speed: current.uniq_speed,
+    uniq_audio: current.uniq_audio,
+    bg_folder: current.bg_folder, bg_on: current.bg_on,
+    bg_scale: current.bg_scale, bg_blur: current.bg_blur, bg_dark: current.bg_dark,
+    overlay_on: current.overlay_on, overlay_folder: current.overlay_folder,
+    overlay_scale: current.overlay_scale, overlay_opacity: current.overlay_opacity,
+    overlay_pos: current.overlay_pos, overlay_x: current.overlay_x,
+    overlay_y: current.overlay_y,
   };
-
   const layers = [];
-  if (p.bg_folder && p.bg_on) layers.push('фон');
-  if (p.overlay_folder && p.overlay_on) layers.push('оверлей');
-  say('Делаю образец' + (layers.length ? ' (' + layers.join(' + ') + ')' : '')
-      + '…');
+  if (body.bg_folder && body.bg_on) layers.push('фон');
+  if (body.overlay_folder && body.overlay_on) layers.push('оверлей');
+  say('Выбираю случайный файл и собираю образец'
+      + (layers.length ? ` (${layers.join(' + ')})` : '') + '…');
   try{
-    const r = await api('/api/presets/preview','POST', body);
-    if (!r || !r.ok){
-      say('<b>Не получилось:</b> ' + ((r && (r.reason || r.detail))
-           || 'неизвестная причина'));
+    const r = await api('/api/presets/preview','POST',body);
+    if (kind !== 'video'){
+      say(`Образец фото готов: ${r.output || r.path || ''}`);
       return;
     }
-    // строка статуса: подложка И имя файла оверлея, как просили
-    const line = r.status_line || r.mode || '';
-    say(`Образец готов: <code>${esc(r.path)}</code>`
-        + (line ? ` · ${esc(line)}` : '')
-        + (r.seconds ? ` · ${r.seconds}с` : ''));
-  }catch(e){ say('<b>Ошибка:</b> ' + e.message); }
+    PR_PREVIEW_ID = r.preview_id || '';
+    const panel = document.getElementById('pr-preview-panel');
+    const player = document.getElementById('pr-preview-video');
+    const file = document.getElementById('pr-preview-file');
+    const assets = document.getElementById('pr-preview-assets');
+    const command = document.getElementById('pr-preview-command');
+    if (!panel || !player || !PR_PREVIEW_ID){
+      say('Рендер готов, но панель предпросмотра не найдена.');
+      return;
+    }
+    if (file) file.innerHTML = `Исходник: <code>${esc(r.source||'—')}</code> · результат: <code>${esc(r.output||'—')}</code>`;
+    if (assets) assets.innerHTML = `<b>Файлы слоёв этого рендера:</b> `
+      + `фон — <code>${esc(r.bg||'не использовался')}</code>; `
+      + `оверлей — <code>${esc(r.overlay||'не использовался')}</code>`
+      + (r.status_line ? `<div class="hint" style="margin-top:4px">${esc(r.status_line)}</div>` : '');
+    if (command) command.textContent = (r.detail && r.detail.command_display)
+      || 'Эта копия создана без FFmpeg-обработки (уникализация выключена).';
+    prRenderPreviewReport(r.technical_report);
+    panel.style.display = 'block';
+    player.src = r.video_url;
+    player.load();
+    say(`Образец готов за ${Number(r.seconds||0).toFixed(1)} с. Технический отчёт — ниже.`);
+    panel.scrollIntoView({behavior:'smooth',block:'nearest'});
+  }catch(e){
+    say('Не удалось сделать образец: '+e.message);
+  }finally{
+    if (button && button.isConnected) button.disabled = false;
+  }
 }
 
 async function prPickFolder(field, id){
@@ -4374,6 +5011,10 @@ function prShowCount(field, r){
   const word = PR_FIELD_WORDS[field] || 'файлов';
   if (!r.ok){
     box.innerHTML = `<span class="path-bad">${esc(r.reason || 'папка не найдена')}</span>`;
+    return;
+  }
+  if (field === 'intro_folder'){
+    box.innerHTML = `Найдено: <b class="path-ok">${Number(r.videos)||0}</b> видео`;
     return;
   }
   const parts = [];
@@ -4981,7 +5622,7 @@ function cfFillSelects(){
   if (al && !busy){
     const ls = accLists();
     al.innerHTML = ls.length
-      ? ls.map(l => `<option value="${l.id}">${esc(l.name)} · ${l.total||0} шт (${l.live||0} живых)</option>`).join('')
+      ? ls.map(l => `<option value="${l.id}">${esc(l.name)} · ${l.total||0} шт (${l.live||0} готовы)</option>`).join('')
       : '<option value="0">— нет списков аккаунтов —</option>';
   }
   // пулы прокси
@@ -5186,7 +5827,7 @@ function cfAccListChange(){
   const ls = accLists();
   const l = ls.find(x => x.id === +$('cf-acclist').value);
   if (hint) hint.textContent = l
-    ? `В списке «${l.name}»: ${l.total||0} аккаунтов, ${l.live||0} живых.`
+    ? `В списке «${l.name}»: ${l.total||0} аккаунтов, ${l.live||0} готовы к запуску.`
     : 'Откуда брать аккаунты для залива.';
   cfRenderAccs([]);
 }
@@ -5214,7 +5855,9 @@ function cfRenderAccs(selected){
       <input type="checkbox" value="${a.id}" ${sel.has(String(a.id))?'checked':''}
              onchange="this.parentElement.classList.toggle('on',this.checked)">
       <span class="nm">${esc(a.username)}</span>
-      ${a.status === 'ok' ? '<span class="pill cook">живой</span>' : ''}
+      ${accountLaunchReady(a)
+        ? '<span class="pill cook">готов</span>'
+        : `<span class="pill bad" title="${esc(a.launch_reason || a.status_detail || '')}">${esc(accountLaunchLabel(a))}</span>`}
     </label>`).join('');
 }
 
@@ -5392,9 +6035,12 @@ const TK_STATUS = {
   running:  {name:'Выполняется', cls:'b-info'},
   scheduled:{name:'В расписании', cls:'b-warn'},
   stopping: {name:'Останавливается', cls:'b-warn'},
-  done:     {name:'Завершено', cls:'b-ok'},
-  stopped:  {name:'Остановлено', cls:'b-mute'},
-  error:    {name:'Ошибка', cls:'b-err'},
+  done:           {name:'Завершено', cls:'b-ok'},
+  stopped:        {name:'Остановлено', cls:'b-mute'},
+  partial_failed: {name:'Частично с ошибкой', cls:'b-err'},
+  session_expired:{name:'Сессия истекла', cls:'b-err'},
+  failed:         {name:'Не выполнено', cls:'b-err'},
+  error:          {name:'Ошибка', cls:'b-err'},
 };
 
 async function tkLoad(){
@@ -5567,6 +6213,8 @@ async function tkStart(){
   const sel = $('tk-config');
   const c = CFS.find(x => String(x.id) === (sel ? sel.value : ''));
   const chk = $('tk-check');
+  const fwToggle = $('tk-force-now');
+  const forceNowRequested = !!(fwToggle && fwToggle.checked && TK_MODE === 'now');
 
   // проверки перед запуском
   const problems = [];
@@ -5576,7 +6224,7 @@ async function tkStart(){
     if (!c.account_list_id) problems.push('у конфигурации нет списка аккаунтов');
     if (c.proxy_source !== 'proxy9' && !c.proxy_list_id) problems.push('у конфигурации нет прокси');
     const list = accLists().find(l => l.id === c.account_list_id);
-    if (list && !(list.live > 0)) problems.push('в списке аккаунтов нет живых');
+    if (list && !(list.live > 0) && !forceNowRequested) problems.push('в списке нет аккаунтов, готовых к запуску');
   }
   if (TK_MODE === 'at' && !$('tk-date').value) problems.push('укажи дату');
   if (TK_MODE !== 'now' && !$('tk-time').value) problems.push('укажи время');
@@ -5597,7 +6245,7 @@ async function tkStart(){
   const ok = await showModal({
     title: 'Запустить задание?',
     description: `«${c.name}» · пресет «${c.preset_name||'—'}» · ` +
-      `${nAcc ? nAcc + ' аккаунтов' : (list ? 'все живые из «' + list.name + '»' : 'аккаунты из конфигурации')} · ` +
+      `${nAcc ? nAcc + ' аккаунтов' : (list ? 'все готовые к запуску из «' + list.name + '»' : 'аккаунты из конфигурации')} · ` +
       `запуск ${when}.`,
     confirmText: '► Запустить',
   });
@@ -5611,15 +6259,21 @@ async function tkStart(){
   }
 
   try{
-    const fw = $('tk-force-now');
-    const forceNow = !!(fw && fw.checked && TK_MODE === 'now');
+    const forceNow = forceNowRequested;
     const r = await api('/api/tasks/start', 'POST', {
       config_id: c.id, schedule_mode: TK_MODE, scheduled_at,
       force_now: forceNow,
     });
-    showToast(r.scheduled ? 'Задание поставлено в расписание'
-              : (forceNow ? 'Задание запущено без ожидания' : 'Задание запущено'),
-              'success');
+    const baseMessage = r.scheduled ? 'Задание поставлено в расписание'
+      : (forceNow ? 'Задание запущено без ожидания' : 'Задание запущено');
+    const skipped = Number(r.accounts_blocked || 0);
+    const issueSummary = (r.account_issues || []).slice(0, 3)
+      .map(a => `${a.username}: ${a.reason}`).join('; ');
+    const message = skipped
+      ? `${baseMessage} · готово ${r.accounts}, пропущено ${skipped}` +
+        (issueSummary ? `: ${issueSummary}` : '')
+      : baseMessage;
+    showToast(message, skipped ? 'warn' : 'success');
     await tkLoad();
     if (r.task_id && !r.scheduled){
       TK_OPEN[r.task_id] = true;
@@ -5627,6 +6281,32 @@ async function tkStart(){
       TkPoll();
     }
   }catch(e){ showToast('Ошибка запуска: ' + e.message, 'error'); }
+}
+
+function tkResultSummary(task){
+  const r = task && task.result && typeof task.result === 'object'
+    ? task.result : (task || {});
+  const parts = [];
+  if (r.failed_step) parts.push('Шаг: ' + r.failed_step);
+  if (r.http_status) parts.push('HTTP ' + r.http_status);
+  if (r.error_code) parts.push('Код: ' + r.error_code);
+  if (r.logout_reason !== null && r.logout_reason !== undefined){
+    parts.push('logout_reason: ' + r.logout_reason +
+      (r.logout_expectedness ? ' (' + r.logout_expectedness + ')' : ''));
+  }
+  if (r.bio_update_status) parts.push('Био: ' + r.bio_update_status);
+  if (r.avatar_update_status) parts.push('Аватар: ' + r.avatar_update_status);
+  const steps = [];
+  if (Array.isArray(r.requested_steps) && r.requested_steps.length)
+    steps.push('Запрошено: ' + r.requested_steps.join(', '));
+  if (Array.isArray(r.completed_steps) && r.completed_steps.length)
+    steps.push('Выполнено: ' + r.completed_steps.join(', '));
+  if (Array.isArray(r.skipped_steps) && r.skipped_steps.length)
+    steps.push('Пропущено: ' + r.skipped_steps.join(', '));
+  const lines = [...parts, ...steps];
+  return lines.length
+    ? `<div class="sub" style="margin:4px 0 9px">${lines.map(esc).join(' · ')}</div>`
+    : '';
 }
 
 function renderTasks(){
@@ -5679,6 +6359,7 @@ function renderTasks(){
         <div class="tc">Лимиты<b class="warn">${t.limit_count||0}</b></div>
         <div class="tc">Пропущено<b class="info">${t.skipped_count||0}</b></div>
       </div>
+      ${tkResultSummary(t)}
       ${open ? `<div class="tasklogs">
         <div class="logfilters">
           <span class="lf ${(TK_FILTER[t.id]||'all')==='all'?'active':''}" onclick="tkSetFilter(${t.id},'all')">Все</span>
@@ -5923,6 +6604,17 @@ function accCurrentList(){
   return ls.find(l => l.id === ACC_LIST) || null;
 }
 
+function accountLaunchStatus(a){
+  return (a && (a.launch_status || a.status)) || '';
+}
+function accountLaunchReady(a){
+  return !!(a && (a.launch_ready !== undefined
+    ? a.launch_ready : a.status === 'ok'));
+}
+function accountLaunchLabel(a){
+  return (a && a.launch_label) || accountLaunchStatus(a) || '—';
+}
+
 /* ---- главный экран: карточки списков ---- */
 function renderAccLists(){
   const box = $('ac-cards');
@@ -5936,7 +6628,7 @@ function renderAccLists(){
   box.innerHTML = ls.map(l => {
     const rows = all.filter(a => a.list_id === l.id);
     const total = rows.length;
-    const live = rows.filter(a => a.status === 'ok').length;
+    const live = rows.filter(accountLaunchReady).length;
     const posted = rows.reduce((n, a) => n + (a.posted_total || 0), 0);
     const pct = total ? Math.round(live / total * 100) : 0;
     return `<div class="preset-card" onclick="accOpen(${l.id})">
@@ -5944,7 +6636,7 @@ function renderAccLists(){
       <div class="pc-folder">${l.note ? esc(l.note) : 'список аккаунтов'}</div>
       <div class="pc-meta">
         <span><b>${total}</b> аккаунтов</span>
-        <span style="color:${live ? 'var(--ok)' : 'var(--faint)'}"><b style="color:inherit">${pct}%</b> живых</span>
+        <span style="color:${live ? 'var(--ok)' : 'var(--faint)'}"><b style="color:inherit">${pct}%</b> готовы</span>
         <span><b>${posted}</b> залито</span>
       </div>
     </div>`;
@@ -6325,49 +7017,56 @@ function renderAccounts(){
   // сводка под названием списка
   const sum = $('ac-summary');
   if (sum){
-    const liveN = rows.filter(a => a.status === 'ok').length;
+    const readyN = rows.filter(accountLaunchReady).length;
     const postedN = rows.reduce((n, a) => n + (a.posted_total || 0), 0);
-    sum.textContent = `${rows.length} аккаунтов · ${liveN} живых · ${postedN} постов залито`;
+    sum.textContent = `${rows.length} аккаунтов · ${readyN} готовы к запуску · ${postedN} постов залито`;
   }
 
   const sub = $('acc-sub');
   if (sub){
-    const live = rows.filter(a => a.status === 'ok').length;
-    const bad = rows.filter(a => ['error','challenge','checkpoint','ban','banned','suspended'].includes(a.status)).length;
-    const unch = rows.filter(a => !a.status || a.status === 'new' || a.status === 'unchecked').length;
-    sub.textContent = `${live} живых · ${bad} с ошибками · ${unch} не проверено · ` +
+    const readyN = rows.filter(accountLaunchReady).length;
+    const bad = rows.filter(a => !accountLaunchReady(a)).length;
+    const unch = rows.filter(a => ['new','unchecked',''].includes(
+      String(accountLaunchStatus(a)).toLowerCase()) && accountLaunchReady(a)).length;
+    sub.textContent = `${readyN} готовы · ${bad} требуют внимания · ${unch} не проверено · ` +
                       `одновременно ${S.settings.concurrency}`;
   }
   const body = $('acc-body');
   if (!body) return;
 
   let view = rows;
-  if (ACC_FILTER === 'live') view = rows.filter(a => a.status === 'ok');
-  else if (ACC_FILTER === 'bad') view = rows.filter(a => ['error','challenge','checkpoint','ban','banned','suspended'].includes(a.status));
-  else if (ACC_FILTER === 'unchecked') view = rows.filter(a => !a.status || a.status === 'new' || a.status === 'unchecked');
+  if (ACC_FILTER === 'live') view = rows.filter(a =>
+    accountLaunchReady(a) && accountLaunchStatus(a) === 'ok');
+  else if (ACC_FILTER === 'bad') view = rows.filter(a => !accountLaunchReady(a));
+  else if (ACC_FILTER === 'unchecked') view = rows.filter(a =>
+    ['new','unchecked',''].includes(String(accountLaunchStatus(a)).toLowerCase()));
   // «Отработанные» — выполнившие план по пресету; их не запускаем повторно
   else if (ACC_FILTER === 'exhausted') view = rows.filter(a => a.exhausted);
   // фильтр платформы работает поверх статусного
   if (ACC_PLATFORM !== 'all') view = view.filter(a => accPlatformOf(a) === ACC_PLATFORM);
 
-  // checkpoint — отдельный статус: аккаунт ЖИВОЙ, Instagram просит
-  // подтвердить вход с телефона. Это НЕ «сессия истекла» и не ошибка.
-  // ban/banned — постоянная блокировка Instagram. Отделён от «Ошибка»:
-  // аккаунт не должен попадать в автозапуск и ретраи, пока оператор не
-  // заменит или не восстановит его.
+  // Статус и причина приходят с backend из общего account-readiness helper;
+  // сырое status=ok больше не делает зелёным аккаунт на cooldown или без IGT:2.
   const stName = {ok:'Живой', working:'В работе', cooldown:'Пауза', error:'Ошибка',
                   challenge:'Чекпоинт', checkpoint:'Чекпоинт', ban:'Бан',
                   banned:'Забанен', suspended:'Забанен',
-                  login_required:'Сессия истекла',
-                  new:'Не проверен', pause:'Пауза', unchecked:'Не проверен'};
+                  login_required:'Требуется перевход', disabled:'Выключен',
+                  exhausted:'Отработан', new:'Не проверен',
+                  pause:'Пауза', unchecked:'Не проверен'};
   const stCls = {ok:'b-ok', working:'b-info', cooldown:'b-warn', error:'b-err',
                  challenge:'b-warn', checkpoint:'b-warn', ban:'b-err',
                  banned:'b-err', suspended:'b-err',
-                 login_required:'b-warn',
-                 new:'b-mute', pause:'b-warn', unchecked:'b-mute'};
+                 login_required:'b-warn', disabled:'b-mute',
+                 exhausted:'b-mute', new:'b-mute', pause:'b-warn',
+                 unchecked:'b-mute'};
 
   body.innerHTML = view.map(a => {
-    const cls = stCls[a.status] || 'b-mute';
+    const state = accountLaunchStatus(a);
+    const stateLabel = a.launch_label || stName[state] || state || '—';
+    const expiredCooldown = state === 'new'
+      && ['cooldown','pause'].includes(String(a.status || '').toLowerCase());
+    const stateReason = a.launch_reason || (expiredCooldown ? '' : a.status_detail || '');
+    const cls = stCls[state] || 'b-mute';
     // ─── ПЛАТФОРМА И СПОСОБ ВХОДА ───
     // iOS: бейдж «iOS Сессия» + модель iPhone из токена (iPhone 16 Pro).
     // Если iOS-сессии нет — честный бейдж «Нужна iOS-сессия».
@@ -6380,7 +7079,7 @@ function renderAccounts(){
         auth = `<span class="pill ios" title="Нативный Apple iOS API: Authorization Bearer IGT:2">iOS Сессия</span>`;
         if (model) auth += ` <span class="pill ios-model">${esc(model)}</span>`;
       } else {
-        auth = `<span class="pill bad" title="Веб-куки и пароль для iPhone отключены">Нужна iOS-сессия</span>`;
+        auth = `<span class="pill bad" title="${esc(a.ios_session_reason || 'Веб-куки и пароль для iPhone отключены')}">Нужна iOS-сессия</span>`;
       }
     } else {
       const mode = (a.auth_mode || '').toLowerCase();
@@ -6399,9 +7098,9 @@ function renderAccounts(){
       </td>
       <td><div class="chips">${auth}</div></td>
       <td>
-        <span class="badge ${cls}">${stName[a.status] || a.status || '—'}</span>
-        ${a.exhausted ? `<span class="badge b-mut" title="Выполнил план публикаций по пресету — повторно не запускается">Отработан</span>` : ''}
-        ${a.status_detail ? `<div class="sub" style="margin:2px 0 0;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.status_detail)}">${esc((a.status_detail||'').slice(0,40))}</div>` : ''}
+        <span class="badge ${cls}" title="${esc(stateReason)}">${esc(stateLabel)}</span>
+        ${a.exhausted && state !== 'exhausted' ? `<span class="badge b-mut" title="Выполнил план публикаций по пресету — повторно не запускается">Отработан</span>` : ''}
+        ${stateReason ? `<div class="sub" style="margin:2px 0 0;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(stateReason)}">${esc(stateReason.slice(0,40))}</div>` : ''}
       </td>
       <td class="mono">${fmt(a.followers)}</td>
       <td class="mono">${fmt(posted)}</td>
@@ -6782,7 +7481,7 @@ function fillSettings(){
   ['delete_after_upload','uniqueizer_enabled','api_verify_upload','api_warmup_session',
    'share_to_feed','rotate_proxy_on_start','normalize','caption_spintax',
    'totp_clock_check','verbose_steps',
-   'autostart','auto_stats','log_http','log_http_detail',
+   'autostart','auto_stats','log_http','log_http_detail','log_trace',
    'proxy9_auto_replace',
    'update_auto_check'].forEach(k=>{
       const el=$('set-'+k); if(el)el.checked=(s[k]??'1')==='1';});
@@ -6816,14 +7515,17 @@ async function saveBatchSettings(){
 async function batchPreview(){
   try{
     const r=await api('/api/batch/preview','POST',{size:+$('b-size').value});
-    const rows=r.accounts.map(a=>`<tr><td>${esc(a.account)}</td><td>${a.videos}</td><td><span class="pill">${esc(a.engine)}</span></td><td>${a.auth}${a.totp?' + 2FA':''}</td></tr>`).join('');
+    const rows=r.accounts.map(a=>`<tr><td>${esc(a.account)}</td><td>${a.videos}</td><td><span class="pill">${esc(a.engine)}</span></td><td>${esc(a.auth)}${a.totp?' + 2FA':''}</td></tr>`).join('');
+    const issues=(r.account_issues||[]).map(a=>`<div>${esc(a.username)}: ${esc(a.reason)}</div>`).join('');
     const mins=Math.round(r.estimate_sec/60);
     $('batch-plan').innerHTML=`
       <div class="note ${r.enough?'':'warn'}">
         ${r.enough?'✅':'⚠️'} Креативов: <b>${r.creatives_available}</b>, нужно <b>${r.creatives_needed}</b> (режим ${r.mode}).
+        Готовых аккаунтов: <b>${r.accounts_ready||0}</b>${r.accounts_total!==undefined?` из ${r.accounts_total}`:''}.
         Всего видео: <b>${r.total_videos}</b>, примерно <b>${mins} мин</b>.
       </div>
-      <table><thead><tr><th>Аккаунт</th><th>Видео</th><th>Движок</th><th>Вход</th></tr></thead><tbody>${rows||'<tr><td colspan=4 class="muted">Нет аккаунтов</td></tr>'}</tbody></table>`;
+      ${issues?`<div class="note warn">Аккаунты не готовы к запуску:<br>${issues}</div>`:''}
+      <table><thead><tr><th>Аккаунт</th><th>Видео</th><th>Движок</th><th>Вход</th></tr></thead><tbody>${rows||'<tr><td colspan=4 class="muted">Нет готовых аккаунтов</td></tr>'}</tbody></table>`;
   }catch(e){toast('Ошибка: '+e.message);}
 }
 async function batchRun(){
@@ -6834,6 +7536,7 @@ async function batchRun(){
     const r=await api('/api/batch/schedule','POST',{size:size,start:true});
     let msg=`Создано ${r.created} заданий`;
     if(r.warnings&&r.warnings.length)msg+='\n⚠️ '+r.warnings.join('\n');
+    if(r.account_issues&&r.account_issues.length)msg+='\nНе готовы: '+r.account_issues.map(a=>`${a.username}: ${a.reason}`).join('; ');
     toast(msg,7000);
     if(r.plan){
       $('batch-plan').innerHTML='<div class="note">План: '+r.plan.map(p=>`${esc(p.account)} — ${p.videos} видео`).join(' · ')+'</div>';
@@ -7347,7 +8050,9 @@ async function runBatchNow(){
     const accs=$('q-acc').value;
     const r=await api('/api/batch/run','POST',{size:n,account_ids:accs?[+accs]:[]});
     $('q-plan').style.display='block';
-    $('q-plan').innerHTML=`<b>Создано заданий: ${r.created}</b> · ${(r.plan||[]).map(p=>p.account+': '+p.videos).join(', ')||'ничего'}`;
+    const issues=(r.account_issues||[]).map(a=>`${esc(a.username)}: ${esc(a.reason)}`).join('<br>');
+    $('q-plan').innerHTML=`<b>Создано заданий: ${r.created}</b> · ${(r.plan||[]).map(p=>esc(p.account)+': '+p.videos).join(', ')||'ничего'}`+
+      (issues?`<br><span class="warn">Не готовы:<br>${issues}</span>`:'');
     refresh();
   }catch(e){toast(e.message,7000);}
 }
@@ -7357,9 +8062,11 @@ async function qPreview(){
   try{
     const r=await api('/api/batch/preview','POST',{account_ids:accs?[+accs]:[],size:n});
     $('q-plan').style.display='block';
+    const issues=(r.account_issues||[]).map(a=>`${esc(a.username)}: ${esc(a.reason)}`).join('<br>');
     $('q-plan').innerHTML='<b>План пачки</b><br>'+(r.accounts||[]).map(a=>`${esc(a.account)} — ${a.videos} видео (${esc(a.engine)}, ${esc(a.auth)})`).join('<br>')+
       `<br>В библиотеке креативов: <b>${r.creatives_available}</b>`+
-      (r.enough?` <span style="color:#7dffa0">✅ хватает</span>`:` <span style="color:#ffb454">⚠️ не хватает</span>`);
+      (r.enough?` <span style="color:#7dffa0">✅ хватает</span>`:` <span style="color:#ffb454">⚠️ не хватает</span>`)+
+      (issues?`<br><span class="warn">Не готовы к запуску:<br>${issues}</span>`:'');
   }catch(e){toast(e.message,7000);}
 }
 async function delJob(id){await api('/api/jobs/'+id,'DELETE');refresh();}
@@ -7495,7 +8202,7 @@ async function saveSettings(){
   ['delete_after_upload','uniqueizer_enabled','api_verify_upload','api_warmup_session',
    'share_to_feed','rotate_proxy_on_start','normalize','caption_spintax',
    'totp_clock_check','verbose_steps',
-   'autostart','auto_stats','log_http','log_http_detail',
+   'autostart','auto_stats','log_http','log_http_detail','log_trace',
    'proxy9_auto_replace',
    'update_auto_check'
   ].forEach(k=>{const el=$('set-'+k);if(el)v[k]=el.checked?'1':'0';});
@@ -7550,33 +8257,43 @@ function updRender(info){
   if (ver) ver.textContent = (S && S.version) ? 'v' + S.version : '';
   const avail = !!(info && info.available && info.latest);
   const st = info && info.state ? String(info.state) : '';
-  let cls = '', label = 'Обновление';
-  if (avail){ cls = 'b-info'; label = '⬆ ' + info.latest; }
-  else if (st === 'checking'){ cls = 'b-accent'; label = 'Проверка…'; }
+  const activeJob = ['checking','downloading','applying','restarting'].includes(st);
+  let cls = '', label = 'Проверить обновления';
+  if (st === 'checking'){ cls = 'b-accent'; label = 'Проверка…'; }
   else if (st === 'downloading' || st === 'applying' || st === 'restarting'){
     cls = 'b-accent'; label = 'Обновление…';
   }
-  else if (st === 'up-to-date'){ cls = 'b-ok'; label = 'Актуально'; }
-  else if (st === 'error'){ cls = 'b-warn'; label = 'Обновление'; }
+  else if (st === 'error'){ cls = 'b-warn'; label = 'Ошибка обновления'; }
+  else if (info && info.error){ cls = 'b-warn'; label = 'Ошибка проверки'; }
+  else if (avail){ cls = 'b-info'; label = '⬆ ' + info.latest; }
+  else if (st === 'up-to-date' || (info && info.ok && !info.error)){
+    cls = 'b-ok'; label = 'Актуально';
+  }
   if (hdr){
     hdr.className = cls;
     hdr.style.display = '';
-    hdr.style.cursor = avail ? 'pointer' : 'default';
+    // Кнопка шапки проверяет версию даже в актуальном состоянии.
+    hdr.style.cursor = 'pointer';
     hdr.title = avail ? ('Доступно обновление ' + info.latest)
-                       : 'Проверить обновления';
+      : (info && info.ok
+        ? ('Установлена последняя версия ' + (info.current || '') +
+           '. Нажмите, чтобы проверить снова')
+        : 'Нажмите, чтобы проверить обновления');
   }
   if (txt) txt.textContent = label;
   updHeaderProgress(info && info.progress);
-  if (btn) btn.style.display = avail ? '' : 'none';
+  if (btn) btn.style.display = (avail && !activeJob) ? '' : 'none';
   if (status){
-    if (avail){
+    if (info && info.error){
+      const lead = st === 'error' ? 'Не удалось обновить: ' : 'Не удалось проверить: ';
+      status.innerHTML = '<span style="color:#ff6b6b">' + lead +
+        esc(info.error) + '</span>';
+    } else if (avail){
       status.innerHTML = `Доступна версия <b>${esc(info.latest)}</b>` +
         (info.notes ? `<br><span class="muted" style="font-size:11px">${esc(info.notes)}</span>` : '');
-    } else if (info && info.error){
-      status.innerHTML = '<span style="color:#ff6b6b">Не удалось проверить: ' +
-        esc(info.error) + '</span>';
     } else if (info && info.ok){
-      status.textContent = 'Обновлений нет';
+      status.textContent = 'Установлена последняя версия ' +
+        (info.current ? ('v' + info.current) : '');
     } else {
       status.textContent = '';
     }
@@ -7594,8 +8311,13 @@ async function updCheck(){
     updRender(r);
     if (r.available) showToast(`Доступно обновление ${r.latest}`, 'success', 6000);
     else if (!r.ok) showToast('Проверка не удалась: ' + (r.error || ''), 'warn', 6000);
+    else showToast('Установлена последняя версия ' + (r.current ? ('v' + r.current) : ''),
+                   'info', 5000);
+    return r;
   }catch(e){
     if (status) status.textContent = '❌ ' + e.message;
+    showToast('Проверка обновлений не удалась: ' + e.message, 'warn', 6000);
+    return null;
   }
 }
 
@@ -7609,7 +8331,10 @@ async function updApply(){
     {confirmText: 'Установить', danger: false, cancelText: 'Отмена'});
   if (ok !== true) return;
   try{
-    await api('/api/update/apply', 'POST');
+    const started = await api('/api/update/apply', 'POST');
+    if (started && started.ok === false){
+      throw new Error(started.error || 'обновление уже выполняется');
+    }
     updPoll();
   }catch(e){
     showToast('Не удалось начать обновление: ' + e.message, 'error', 8000);
@@ -7659,12 +8384,13 @@ function updPoll(){
   }, 800);
 }
 
-/* Клик по кнопке в шапке: есть обновление — ставим, нет — просто
-   проверяем вручную. */
-function updInstallFromHeader(){
+/* Одна кнопка в шапке: проверить, а если версия доступна — сразу
+   показать подтверждение установки. */
+async function updInstallFromHeader(){
   const info = (S && S.update) || {};
-  if (info && info.available){ updApply(); return; }
-  updCheck();
+  if (info && info.available){ await updApply(); return; }
+  const result = await updCheck();
+  if (result && result.available) await updApply();
 }
 
 function updOpen(){

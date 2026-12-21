@@ -152,8 +152,9 @@ chk("пишет причину, если менять не на что",
 chk("_handle_error обрабатывает PROXY", "if ekind == ErrorKind.PROXY:" in w)
 chk("407 не ставит статус error",
     'self.store.set_status(acc["id"], "ok",\n                                  f"прокси 407' in w)
-chk("407 возвращает задание в очередь",
-    "UPDATE jobs SET status='pending', scheduled_at=?" in w)
+chk("407 возвращает задание в очередь без обхода stop-guard",
+    "retry_at = time.time() if switched else time.time() + 120" in w
+    and "self.store.reschedule_job(int(job[\"id\"]), retry_at)" in w)
 chk("_report_login_failure: 407 не наказывает аккаунт",
     "if ekind == ErrorKind.PROXY:" in w.split("def _report_login_failure")[1][:1500])
 
@@ -174,10 +175,14 @@ chk("api: отдельная ветка PROXY",
 chk("api: cookies_valid не меняется",
     ap.split("if kind == ErrorKind.PROXY:")[1][:600].find(
         '"cookies_valid": None') > 0)
-chk("api: статус «Сессия истекла» только для SESSION",
-    'status_label": "Сессия истекла"' in ap
-    and ap.index("if kind == ErrorKind.PROXY:") < ap.index(
-        'status_label": "Сессия истекла"'))
+chk("api: статус перевхода только для SESSION",
+    "if kind == ErrorKind.PROXY:" in ap
+    and "if kind == ErrorKind.SESSION:" in ap
+    and ap.index("if kind == ErrorKind.PROXY:")
+        < ap.index("if kind == ErrorKind.SESSION:")
+    and 'status_label": "Требуется перевход"' in ap.split(
+        "if kind == ErrorKind.SESSION:", 1)[1].split(
+        "if kind == ErrorKind.UNKNOWN", 1)[0])
 
 # ═══════════════════════════════════════════════════════════════
 print()

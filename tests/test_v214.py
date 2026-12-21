@@ -215,7 +215,13 @@ class _Resp:
     text = '{"status":"ok"}'
 
     def json(self):
-        return {"status": "ok"}
+        return {"status": "ok", "user": {
+            "pk": "5522113344", "username": "account",
+            "first_name": "Ada", "biography": "Old biography",
+            "external_url": "https://example.test/profile",
+            "email": "ada@example.test", "phone_number": "+38160000000",
+            "gender": "2",
+        }}
 
 
 def capture(cl, call):
@@ -352,7 +358,13 @@ chk("worker: обложка — только IMAGE_EXT", "cp.suffix.lower() in I
 chk("worker: выключатель cover_enabled и cover_on",
     '_int_flag(preset.get("cover_enabled"))' in ws
     and '_int_flag(preset.get("cover_on"))' in ws)
-chk("worker: превью-кадр в TMP_DIR", "TMP_DIR / f\"{video.stem}" in ws)
+preview_branch = ws.split(
+    'if self.store.sbool("make_thumbnail"):', 1)[1].split(
+        "if cover:", 1)[0]
+chk("worker: превью-кадр в TMP_DIR",
+    "thumb = TMP_DIR / (" in preview_branch
+    and "{video.stem}_" in preview_branch
+    and "media.thumbnail(video, thumb" in preview_branch)
 
 api_src = src("kraken/api.py")
 chk("api: список видео — из media_types", "from .media_types import IMAGE_EXT, VIDEO_EXT" in api_src)
@@ -411,82 +423,90 @@ try:
 except Exception as exc:  # noqa: BLE001
     print("   (прогрев упал на пустом ответе — это ожидаемо):", str(exc)[:80])
 posts = [c for c in clw.calls if c[0] == "POST"]
-chk("warmup: хоть один POST ушёл", len(posts) > 0, str([c[1] for c in clw.calls][:3]))
-chk("warmup: POST именно в clips/discover",
-    any("clips/discover" in c[1] for c in posts), str(posts[:1])[:120])
 
-# ═══════════════════════════════════════════════════════════════
-print()
-print("=" * 70)
-print("6. ОТМЕНА ОСТАТКА ПАЧКИ И СБРОС КЭША")
-print("=" * 70)
+# Keep this standalone version audit import-safe for pytest.
+def main():
+    chk("warmup: хоть один POST ушёл", len(posts) > 0, str([c[1] for c in clw.calls][:3]))
+    chk("warmup: POST именно в clips/discover",
+        any("clips/discover" in c[1] for c in posts), str(posts[:1])[:120])
 
-chk("остаток пачки снимается со статусом «пачка отменена»",
-    "_cancel_batch" in ws and "пачка отменена" in ws)
-chk("снятие остатка не трогает уже закрытые задания",
-    'current.get("status") in (' in ws and '"published", "failed"' in ws)
-# v2.1.6: остаток гасится в _handle_error ДО статуса/кулдауна — иначе
-# отменённые задания выглядят как «очередь стоит — отложенный старт».
-_h = ws.find("def _handle_error")
-_start = ws.find("if ekind == ErrorKind.SESSION:", _h)
-_end = ws.find("if ekind in (ErrorKind.AUTH", _start)
-_session_branch = ws[_start:_end] if _start != -1 and _end != -1 else ""
-chk("ветка SESSION найдена в _handle_error", bool(_session_branch))
-if _session_branch:
-    chk("отмена пачки стоит раньше статуса и кулдауна",
-        _session_branch.find("_cancel_batch")
-        < _session_branch.find("set_status("),
-        f'cancel={_session_branch.find("_cancel_batch")} '
-        f'status={_session_branch.find("set_status(")}')
-throttle_branch = ws.split("if ekind == ErrorKind.THROTTLE:", 1)[1].split(
-    "if ekind == ErrorKind.MEDIA:", 1)[0]
-run_session = ws.split("def _run_session(", 1)[1].split(
-    "def _run_single(", 1)[0]
-chk("429 ставит cooldown и помечает лимит",
-    "self.store.cooldown(acc[\"id\"], mins)" in throttle_branch
-    and 'self._task_mark("limit"' in throttle_branch)
-chk("ошибка публикации останавливает текущую пачку до повтора",
-    "retry_wait = True" in run_session and "break" in run_session)
-chk("reset-session вызывает purge с remove_root=True",
-    "purge_account_sessions(acc, remove_root=True)" in api_src)
+    # ═══════════════════════════════════════════════════════════════
+    print()
+    print("=" * 70)
+    print("6. ОТМЕНА ОСТАТКА ПАЧКИ И СБРОС КЭША")
+    print("=" * 70)
 
-sf_src = src("kraken/session_files.py")
-chk("purge_sessions умеет remove_root", "remove_root: bool = False" in sf_src
-    and "if remove_root:" in sf_src)
+    chk("остаток пачки снимается со статусом «пачка отменена»",
+        "_cancel_batch" in ws and "пачка отменена" in ws)
+    chk("снятие остатка не трогает уже закрытые задания",
+        'current.get("status") in (' in ws and '"published", "failed"' in ws)
+    # v2.1.6: остаток гасится в _handle_error ДО статуса/кулдауна — иначе
+    # отменённые задания выглядят как «очередь стоит — отложенный старт».
+    _h = ws.find("def _handle_error")
+    _start = ws.find("if ekind == ErrorKind.SESSION:", _h)
+    _end = ws.find("if ekind in (ErrorKind.AUTH", _start)
+    _session_branch = ws[_start:_end] if _start != -1 and _end != -1 else ""
+    chk("ветка SESSION найдена в _handle_error", bool(_session_branch))
+    if _session_branch:
+        chk("отмена пачки стоит раньше статуса и кулдауна",
+            _session_branch.find("_cancel_batch")
+            < _session_branch.find("set_status("),
+            f'cancel={_session_branch.find("_cancel_batch")} '
+            f'status={_session_branch.find("set_status(")}')
+    throttle_branch = ws.split("if ekind == ErrorKind.THROTTLE:", 1)[1].split(
+        "if ekind == ErrorKind.MEDIA:", 1)[0]
+    run_session = ws.split("def _run_session(", 1)[1].split(
+        "def _run_single(", 1)[0]
+    chk("429 ставит cooldown с причиной throttle и помечает лимит",
+        "self.store.cooldown(" in throttle_branch
+        and 'reason=f"Instagram throttle: {text}"' in throttle_branch
+        and 'self._task_mark("limit"' in throttle_branch)
+    chk("ошибка публикации останавливает текущую пачку до повтора",
+        "retry_wait = True" in run_session and "break" in run_session)
+    chk("reset-session вызывает purge с remove_root=True",
+        "purge_account_sessions(acc, remove_root=True)" in api_src)
 
-# ═══════════════════════════════════════════════════════════════
-print()
-print("=" * 70)
-print("7. ВЕРСИЯ")
-print("=" * 70)
+    sf_src = src("kraken/session_files.py")
+    chk("purge_sessions умеет remove_root", "remove_root: bool = False" in sf_src
+        and "if remove_root:" in sf_src)
 
-# Версия не зашивается в наборе: иначе каждый бамп релиза ломает его.
-# Сравниваем с фактической версией проекта.
-from kraken.version import __version__ as VER  # noqa: E402
+    # ═══════════════════════════════════════════════════════════════
+    print()
+    print("=" * 70)
+    print("7. ВЕРСИЯ")
+    print("=" * 70)
 
-ver = src("kraken/version.py")
-chk(f"версия {VER}", f'__version__ = "{VER}"' in ver)
-iss_path = ROOT / "build" / "installer" / "KRAKEN.iss"
-if iss_path.is_file():
-    chk(f"установщик {VER}",
-        f'MyAppVersion "{VER}"' in iss_path.read_text(encoding="utf-8"))
-else:
-    chk("локальный установщик ещё не собран", True,
-        "генерируется Windows release workflow")
-notes_path = ROOT / "build" / "release_notes.md"
-if notes_path.is_file():
-    notes = notes_path.read_text(encoding="utf-8")
-    chk(f"заметки о выпуске v{VER}", f"## v{VER}" in notes)
-else:
-    chk("локальный release_notes ещё не сгенерирован", True,
-        "релизные заметки не являются исходным файлом checkout")
+    # Версия не зашивается в наборе: иначе каждый бамп релиза ломает его.
+    # Сравниваем с фактической версией проекта.
+    from kraken.version import __version__ as VER  # noqa: E402
 
-print()
-print("=" * 70)
-print(f"ИТОГ: {len(OK)} OK, {len(FAIL)} провалов")
-if FAIL:
-    print("ПРОВАЛЫ:")
-    for f in FAIL:
-        print("  -", f)
-print("=" * 70)
-sys.exit(1 if FAIL else 0)
+    ver = src("kraken/version.py")
+    chk(f"версия {VER}", f'__version__ = "{VER}"' in ver)
+    iss_path = ROOT / "build" / "installer" / "KRAKEN.iss"
+    if iss_path.is_file():
+        chk(f"установщик {VER}",
+            f'MyAppVersion "{VER}"' in iss_path.read_text(encoding="utf-8"))
+    else:
+        chk("локальный установщик ещё не собран", True,
+            "генерируется Windows release workflow")
+    notes_path = ROOT / "build" / "release_notes.md"
+    if notes_path.is_file():
+        notes = notes_path.read_text(encoding="utf-8")
+        chk(f"заметки о выпуске v{VER}", f"## v{VER}" in notes)
+    else:
+        chk("локальный release_notes ещё не сгенерирован", True,
+            "релизные заметки не являются исходным файлом checkout")
+
+    print()
+    print("=" * 70)
+    print(f"ИТОГ: {len(OK)} OK, {len(FAIL)} провалов")
+    if FAIL:
+        print("ПРОВАЛЫ:")
+        for f in FAIL:
+            print("  -", f)
+    print("=" * 70)
+    sys.exit(1 if FAIL else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -57,6 +57,43 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def write_build_info(version: str) -> Path:
+    """Stamp the exact source revision into the frozen Windows application."""
+    DIST.mkdir(parents=True, exist_ok=True)
+    git_hash = "unknown"
+    tree_state = "unknown"
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=5,
+            **no_console_kwargs(),
+        )
+        if head.returncode == 0:
+            git_hash = str(head.stdout or "").strip()[:12] or "unknown"
+            status = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=all"],
+                cwd=str(ROOT), capture_output=True, text=True, timeout=5,
+                **no_console_kwargs(),
+            )
+            if status.returncode == 0:
+                tree_state = "dirty" if str(status.stdout or "").strip() else "clean"
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    metadata = {
+        "git_hash": git_hash,
+        "tree_state": tree_state,
+        "built_at": _now_iso(),
+        "version": str(version),
+    }
+    output = DIST / "kraken_build_info.json"
+    output.write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return output
+
+
 def read_version() -> str:
     text = (ROOT / "kraken" / "version.py").read_text(encoding="utf-8")
     m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', text)
@@ -91,6 +128,8 @@ def build_executables() -> None:
     if importlib.util.find_spec("PyInstaller") is None:
         fail("PyInstaller не установлен: pip install pyinstaller")
     prepare_brand()
+    build_info = write_build_info(read_version())
+    print(f"  build identity: {build_info}")
 
     py = sys.executable
     # --specpath с .spec не сочетается (это опция makespec), поэтому спеки
@@ -175,6 +214,11 @@ def make_manifest(version: str, installer: Path, portable: Path) -> Path:
         notes = notes_file.read_text(encoding="utf-8").strip()
     if not notes:
         notes = "Обновление KRAKEN. Подробности — на вкладке «Обновление»."
+
+    # update.json is returned through /api/state and displayed in the install
+    # confirmation. Ship only this release's section, not the full changelog.
+    from kraken.updater import compact_release_notes
+    notes = compact_release_notes(notes, version)
 
     base = f"https://github.com/DenShifter/Kraken/releases/download/v{version}"
     manifest = {
