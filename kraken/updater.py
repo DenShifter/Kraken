@@ -391,20 +391,40 @@ def _pid_alive(pid: int) -> bool:
     if os.name == "nt":
         try:
             import ctypes
-            query = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
-            kernel = ctypes.windll.kernel32
-            handle = kernel.OpenProcess(query, False, pid)
+            from ctypes import wintypes
+
+            # HANDLE is pointer-sized on 64-bit Windows. ctypes' implicit
+            # c_int return type truncates handles, which can make a live app
+            # look exited and let the helper overwrite files it still holds.
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel.OpenProcess
+            open_process.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                     wintypes.DWORD]
+            open_process.restype = wintypes.HANDLE
+            get_exit_code = kernel.GetExitCodeProcess
+            get_exit_code.argtypes = [wintypes.HANDLE,
+                                      ctypes.POINTER(wintypes.DWORD)]
+            get_exit_code.restype = wintypes.BOOL
+            close_handle = kernel.CloseHandle
+            close_handle.argtypes = [wintypes.HANDLE]
+            close_handle.restype = wintypes.BOOL
+
+            handle = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
             if not handle:
-                return False
+                # Access denied is not proof that the process exited. Be
+                # conservative: never overwrite a possibly-live installation.
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
             try:
-                code = ctypes.c_ulong(0)
-                if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
-                    return False
+                code = wintypes.DWORD(0)
+                if not get_exit_code(handle, ctypes.byref(code)):
+                    return True
                 return code.value == 259  # STILL_ACTIVE
             finally:
-                kernel.CloseHandle(handle)
+                close_handle(handle)
         except Exception:  # noqa: BLE001
-            return False
+            # Unknown process state is treated as alive; the caller will fail
+            # safely on timeout instead of racing a running KRAKEN.exe.
+            return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -418,17 +438,27 @@ def _pid_alive(pid: int) -> bool:
 
 def wait_for_pid(pid: int, timeout: int = APPLY_GRACE) -> bool:
     """Дождаться выхода процесса. True — вышел (или уже не было)."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
         if not _pid_alive(pid):
             return True
-        time.sleep(0.4)
-    return not _pid_alive(pid)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.4, remaining))
 
 
-def _spawn_detached(cmd: list[str]):
+def _spawn_detached(cmd: list[str], *, cwd: Path | str | None = None):
     kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                   stderr=subprocess.DEVNULL, close_fds=True)
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
     if os.name == "nt":
         flags = getattr(subprocess, "DETACHED_PROCESS", 0)
         flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -439,24 +469,73 @@ def _spawn_detached(cmd: list[str]):
 
 
 def _relaunch(target: Path) -> None:
-    """Перезапустить программу после обновления."""
-    target = Path(target)
+    """Перезапустить программу после обновления или явно сообщить об ошибке."""
+    target = Path(target).resolve()
     if os.name == "nt":
         exe = target / "KRAKEN.exe"
         if exe.is_file():
-            _spawn_detached([str(exe)])
+            _spawn_detached([str(exe)], cwd=target)
             return
     bat = target / "start.bat"
     if bat.is_file():
-        _spawn_detached(["cmd.exe", "/c", str(bat)])
+        _spawn_detached(["cmd.exe", "/c", str(bat)], cwd=target)
         return
     sh = target / "start.sh"
     if sh.is_file():
-        _spawn_detached(["bash", str(sh)])
+        _spawn_detached(["bash", str(sh)], cwd=target)
         return
     py = target / "run.py"
     if py.is_file():
-        _spawn_detached([sys.executable, str(py)])
+        _spawn_detached([sys.executable, str(py)], cwd=target)
+        return
+    raise FileNotFoundError(f"не найден KRAKEN.exe/start.bat/run.py в {target}")
+
+
+def _stage_update_helper(zip_path: Path, target: Path) -> Path | None:
+    """Stage a fresh helper from the verified update ZIP outside the app tree.
+
+    This avoids both running/overwriting a locked helper in the install folder
+    and depending on an older helper binary that may have a broken updater.
+    """
+    helper_dir = Path(DATA_DIR) / "update-helper"
+    helper_dir.mkdir(parents=True, exist_ok=True)
+    suffix = ".exe" if os.name == "nt" else ""
+    staged = helper_dir / f"KRAKENUpdater-{os.getpid()}-{time.time_ns()}{suffix}"
+    temp_path = staged.with_name(staged.name + ".tmp")
+    try:
+        if zip_path.is_file():
+            with zipfile.ZipFile(zip_path) as zf:
+                names = set(zf.namelist())
+                candidates = (("KRAKENUpdater.bootstrap.exe", "KRAKENUpdater.exe")
+                              if os.name == "nt" else
+                              ("KRAKENUpdater.bootstrap", "KRAKENUpdater"))
+                member = next((name for name in candidates if name in names), None)
+                if member:
+                    info = zf.getinfo(member)
+                    if info.file_size <= 0 or info.file_size > 128 * 1024 * 1024:
+                        raise ValueError("размер helper в ZIP вне допустимого диапазона")
+                    with zf.open(info) as src, open(temp_path, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.replace(temp_path, staged)
+                    return staged
+    except zipfile.BadZipFile:
+        raise ValueError("архив обновления повреждён") from None
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # Compatibility with older portable archives without a bundled bootstrap.
+    helper_names = (("KRAKENUpdater.bootstrap.exe", "KRAKENUpdater.exe")
+                    if os.name == "nt" else
+                    ("KRAKENUpdater.bootstrap", "KRAKENUpdater"))
+    existing = next((target / name for name in helper_names
+                     if (target / name).is_file()), None)
+    if existing is None:
+        return None
+    shutil.copy2(existing, staged)
+    return staged
 
 
 def schedule_apply(zip_path: Path, target_dir: Path,
@@ -464,47 +543,103 @@ def schedule_apply(zip_path: Path, target_dir: Path,
     """
     Запустить helper, который подождёт выхода основного процесса и обновит файлы.
 
-    В Windows-пакете helper лежит в папке программы, но запускать его оттуда
-    нельзя: Windows блокирует исполняемый файл, и он не сможет наложить архив
-    на самого себя. Копируем helper в DATA_DIR и запускаем копию. В portable
-    ZIP он называется ``KRAKENUpdater.bootstrap.exe`` — это также позволяет
-    старым версиям обновиться, не перезаписывая уже запущенный helper.
+    Helper извлекается из уже проверенного ZIP в DATA_DIR и запускается оттуда:
+    файлы установки не блокируются, а старая версия updater.exe не может
+    незаметно сорвать обновление.
     """
     zip_path = Path(zip_path).resolve()
     target = Path(target_dir).resolve()
     if wait_pid is None:
         wait_pid = os.getpid()
 
-    helper_names = (("KRAKENUpdater.bootstrap.exe", "KRAKENUpdater.exe")
-                    if os.name == "nt" else
-                    ("KRAKENUpdater.bootstrap", "KRAKENUpdater"))
-    updater_exe = next((target / name for name in helper_names
-                        if (target / name).is_file()), None)
-    if updater_exe is not None:
-        helper_dir = DATA_DIR / "update-helper"
-        helper_dir.mkdir(parents=True, exist_ok=True)
-        staged_name = "KRAKENUpdater.exe" if os.name == "nt" else "KRAKENUpdater"
-        staged_helper = helper_dir / staged_name
-        shutil.copy2(updater_exe, staged_helper)
-        cmd = [str(staged_helper), "--zip", str(zip_path),
-               "--target", str(target), "--wait-pid", str(wait_pid)]
-    elif getattr(sys, "frozen", False):
-        # Совместимость со старыми сборками, в которых helper не поставлялся.
-        cmd = [str(Path(sys.executable).resolve()), "--update-apply",
-               "--zip", str(zip_path), "--target", str(target),
-               "--wait-pid", str(wait_pid)]
+    if os.name == "nt":
+        staged_helper = _stage_update_helper(zip_path, target)
+        if staged_helper is not None:
+            cmd = [str(staged_helper), "--zip", str(zip_path),
+                   "--target", str(target), "--wait-pid", str(wait_pid)]
+        elif getattr(sys, "frozen", False):
+            # Compatibility with old installations that have no helper file.
+            cmd = [str(Path(sys.executable).resolve()), "--update-apply",
+                   "--zip", str(zip_path), "--target", str(target),
+                   "--wait-pid", str(wait_pid)]
+        else:
+            helper = PROG_DIR / "kraken" / "update_helper.py"
+            cmd = [sys.executable, str(helper), "--zip", str(zip_path),
+                   "--target", str(target), "--wait-pid", str(wait_pid)]
     else:
         helper = PROG_DIR / "kraken" / "update_helper.py"
         cmd = [sys.executable, str(helper), "--zip", str(zip_path),
                "--target", str(target), "--wait-pid", str(wait_pid)]
-    _spawn_detached(cmd)
+
+    _spawn_detached(cmd, cwd=Path(DATA_DIR))
     log.info("helper обновления запущен: %s", " ".join(cmd))
     return cmd
+
+
+def _configure_helper_logging() -> Path:
+    """Attach the detached updater's output to a persistent UTF-8 log."""
+    candidates = (
+        Path(DATA_DIR) / "logs" / "update-helper.log",
+        Path(tempfile.gettempdir()) / "KRAKEN-update-helper.log",
+    )
+    for path in candidates:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handler = logging.FileHandler(path, encoding="utf-8")
+            handler.setFormatter(logging.Formatter(
+                "%(asctime)s %(levelname)s %(name)s: %(message)s"))
+            logging.basicConfig(level=logging.INFO, handlers=[handler],
+                                force=True)
+            return path
+        except OSError:
+            continue
+    logging.basicConfig(level=logging.INFO, force=True)
+    return Path(os.devnull)
+
+
+def _write_helper_result(status: str, *, target: Path, log_path: Path,
+                         message: str = "", applied: int | None = None) -> None:
+    """Persist the helper outcome so a detached failure is never invisible."""
+    result_path = Path(DATA_DIR) / "logs" / "update-helper-result.json"
+    payload = {
+        "status": str(status),
+        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "target": str(target),
+        "message": str(message)[:1000],
+        "applied_files": applied,
+        "log": str(log_path),
+    }
+    try:
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = result_path.with_name(result_path.name + ".tmp")
+        temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2)
+                             + "\n", encoding="utf-8")
+        os.replace(temp_path, result_path)
+    except OSError:
+        log.exception("не удалось записать результат обновления: %s", result_path)
+
+
+def _show_helper_error(log_path: Path) -> None:
+    """Show a visible error because this process has no console or parent UI."""
+    if os.name != "nt":
+        return
+    message = (
+        "Не удалось завершить обновление KRAKEN. "
+        "При повторном запуске приложение может остаться на прежней версии.\n\n"
+        f"Диагностический файл: {log_path}"
+    )
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            None, message, "KRAKEN — ошибка обновления", 0x10 | 0x1000)
+    except Exception:  # noqa: BLE001
+        log.exception("не удалось показать сообщение об ошибке updater")
 
 
 def helper_main(argv: list[str] | None = None) -> int:
     """Точка входа KRAKENUpdater.exe / update_helper.py."""
     import argparse
+    log_path = _configure_helper_logging()
     parser = argparse.ArgumentParser(description="Установка обновления KRAKEN")
     # Старые сборки запускают главный exe с этим dispatch-флагом, после чего
     # передают все аргументы сюда. Он не влияет на установку, только снимается
@@ -522,18 +657,44 @@ def helper_main(argv: list[str] | None = None) -> int:
     if not args.zip_path:
         parser.error("нужен --zip <archive.zip>")
 
+    target = Path(args.target).resolve()
+    zip_path = Path(args.zip_path).resolve()
+    log.info("updater стартовал: target=%s zip=%s wait_pid=%s",
+             target, zip_path, args.wait_pid)
     try:
         if args.wait_pid > 0:
-            wait_for_pid(args.wait_pid)
-        applied = apply_zip(Path(args.zip_path), Path(args.target))
+            if not wait_for_pid(args.wait_pid):
+                raise TimeoutError(
+                    f"процесс KRAKEN {args.wait_pid} не завершился за "
+                    f"{APPLY_GRACE} секунд; файлы не заменялись")
+
+        # A Windows update archive always contains the root executable; check
+        # it before extraction, so a wrong/incomplete package cannot be called
+        # a successful update.
+        if os.name == "nt":
+            with zipfile.ZipFile(zip_path) as zf:
+                if "KRAKEN.exe" not in zf.namelist():
+                    raise ValueError("в архиве обновления нет KRAKEN.exe")
+
+        applied = apply_zip(zip_path, target)
+        if applied <= 0:
+            raise RuntimeError("архив не установил ни одного файла")
+        if os.name == "nt" and not (target / "KRAKEN.exe").is_file():
+            raise RuntimeError("после распаковки не найден KRAKEN.exe")
+
         log.info("обновление установлено: файлов записано — %d", applied)
-        print(f"KRAKEN: обновление установлено ({applied} файлов)", flush=True)
         if not args.no_relaunch:
-            _relaunch(Path(args.target))
+            _relaunch(target)
+        _write_helper_result("installed", target=target, log_path=log_path,
+                             message="Обновление установлено.", applied=applied)
+        print(f"KRAKEN: обновление установлено ({applied} файлов)", flush=True)
         return 0
     except Exception as exc:  # noqa: BLE001
         log.exception("установка обновления не удалась")
+        _write_helper_result("error", target=target, log_path=log_path,
+                             message=f"{type(exc).__name__}: {exc}")
         print(f"KRAKEN: обновление НЕ удалось: {exc}", flush=True)
+        _show_helper_error(log_path)
         return 1
 
 

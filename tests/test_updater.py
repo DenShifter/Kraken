@@ -6,6 +6,7 @@
 Запуск: python3 tests/test_updater.py
 """
 import hashlib
+import os
 import sys
 import tempfile
 import zipfile
@@ -233,20 +234,32 @@ print("═" * 66)
 chk("pid_alive: 0 — не ждём", updater._pid_alive(0) is False)
 chk("pid_alive: текущий процесс жив", updater._pid_alive(__import__("os").getpid()))
 
-z2 = make_zip(tmp / "upd2.zip", {"run.py": b"print('new')", "kraken/x.py": b"x=1"})
+z2 = make_zip(tmp / "upd2.zip", {
+    "run.py": b"print('new')", "kraken/x.py": b"x=1",
+    "KRAKENUpdater.bootstrap.exe": b"fresh helper from verified ZIP",
+})
 t2 = tmp / "target2"
 t2.mkdir()
-rc = updater.helper_main(["--update-apply", "--zip", str(z2),
-                          "--target", str(t2), "--no-relaunch"])
-chk("helper_main: legacy --update-apply флаг принят", rc == 0)
-chk("helper_main: файл установлен", (t2 / "run.py").exists())
-legacy_target = tmp / "legacy-target"
-legacy_target.mkdir()
-legacy_rc = updater.helper_main([
-    "--update-apply", str(z2), "--target", str(legacy_target),
-    "--no-relaunch"])
-chk("helper_main: старый positional ZIP принимается",
-    legacy_rc == 0 and (legacy_target / "run.py").exists())
+original_data_dir = updater.DATA_DIR
+updater.DATA_DIR = tmp / "helper-data"
+try:
+    rc = updater.helper_main(["--update-apply", "--zip", str(z2),
+                              "--target", str(t2), "--no-relaunch"])
+    chk("helper_main: legacy --update-apply флаг принят", rc == 0)
+    chk("helper_main: файл установлен", (t2 / "run.py").exists())
+    result_file = updater.DATA_DIR / "logs" / "update-helper-result.json"
+    chk("helper_main: результат установки сохранён",
+        result_file.exists() and '"status": "installed"' in
+        result_file.read_text(encoding="utf-8"))
+    legacy_target = tmp / "legacy-target"
+    legacy_target.mkdir()
+    legacy_rc = updater.helper_main([
+        "--update-apply", str(z2), "--target", str(legacy_target),
+        "--no-relaunch"])
+    chk("helper_main: старый positional ZIP принимается",
+        legacy_rc == 0 and (legacy_target / "run.py").exists())
+finally:
+    updater.DATA_DIR = original_data_dir
 
 # Helper из папки программы не должен пытаться перезаписать собственный EXE.
 live_target = tmp / "live-helper-target"
@@ -273,7 +286,7 @@ chk("apply_zip: запущенный helper EXE пропущен",
 
 captured = {}
 orig_spawn = updater._spawn_detached
-updater._spawn_detached = lambda cmd: captured.setdefault("cmd", cmd)
+updater._spawn_detached = lambda cmd, **kwargs: captured.setdefault("cmd", cmd)
 try:
     cmd = updater.schedule_apply(z2, t2, wait_pid=12345)
 finally:
@@ -296,21 +309,42 @@ staged_capture = {}
 original_os = updater.os
 original_data_dir = updater.DATA_DIR
 orig_spawn = updater._spawn_detached
-updater.os = SimpleNamespace(name="nt")
+updater.os = SimpleNamespace(name="nt", getpid=original_os.getpid,
+                             replace=original_os.replace)
 updater.DATA_DIR = staged_data
-updater._spawn_detached = lambda cmd: staged_capture.setdefault("cmd", cmd)
+updater._spawn_detached = lambda cmd, **kwargs: staged_capture.setdefault("cmd", cmd)
 try:
     staged_cmd = updater.schedule_apply(z2, t2, wait_pid=67890)
 finally:
     updater.os = original_os
     updater.DATA_DIR = original_data_dir
     updater._spawn_detached = orig_spawn
-staged_helper = staged_data / "update-helper" / "KRAKENUpdater.exe"
-chk("schedule_apply: bootstrap helper скопирован вне PROG_DIR",
-    staged_cmd[0] == str(staged_helper) and
-    staged_helper.read_bytes() == b"portable helper")
+staged_helper = Path(staged_cmd[0])
+chk("schedule_apply: helper из ZIP скопирован вне PROG_DIR",
+    staged_helper.parent == staged_data / "update-helper" and
+    staged_helper.name.startswith("KRAKENUpdater-") and
+    staged_helper.read_bytes() == b"fresh helper from verified ZIP")
 chk("schedule_apply: внешний helper ждёт тот же PID",
     "67890" in staged_cmd and str(t2) in staged_cmd)
+
+# A timeout must not fall through to extraction (which can overwrite live EXEs).
+timeout_target = tmp / "timeout-target"
+timeout_target.mkdir()
+original_wait = updater.wait_for_pid
+original_data_dir = updater.DATA_DIR
+updater.wait_for_pid = lambda pid, timeout=0: False
+updater.DATA_DIR = tmp / "timeout-helper-data"
+try:
+    timeout_rc = updater.helper_main([
+        "--zip", str(z2), "--target", str(timeout_target),
+        "--wait-pid", "99999", "--no-relaunch"])
+finally:
+    updater.wait_for_pid = original_wait
+    updater.DATA_DIR = original_data_dir
+chk("helper_main: при таймауте не распаковывает ZIP",
+    timeout_rc == 1 and not (timeout_target / "run.py").exists())
+chk("helper_main: ошибка сохраняется в логе",
+    (tmp / "timeout-helper-data" / "logs" / "update-helper.log").is_file())
 
 print()
 print("═" * 66)
@@ -378,9 +412,12 @@ import time
 z3 = make_zip(tmp / "upd3.zip", {"kraken/new_module.py": b"x=1"})
 t3 = tmp / "target3"
 t3.mkdir()
+helper_env = os.environ.copy()
+helper_env["KRAKEN_DATA"] = str(t3 / "helper-data")
 proc = subprocess.run(
     [sys.executable, str(ROOT / "kraken" / "update_helper.py"),
      "--zip", str(z3), "--target", str(t3), "--no-relaunch"],
+    env=helper_env,
     **no_console_kwargs(capture_output=True, text=True, timeout=60))
 chk("update_helper.py как процесс: код 0", proc.returncode == 0,
     (proc.stderr or proc.stdout)[-120:])

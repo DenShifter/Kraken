@@ -8348,7 +8348,7 @@ function updStateText(st){
     case 'checking': return '⏳ проверяю GitHub…';
     case 'downloading': return `⬇ скачиваю ${mb(st.downloaded)} из ${mb(st.total)}…`;
     case 'applying': return '🔧 устанавливаю файлы…';
-    case 'restarting': return '🔄 перезапуск…';
+    case 'restarting': return '🔄 запускаю помощник установки…';
     case 'downloaded': return '✅ архив скачан';
     case 'up-to-date': return 'Обновлений нет';
     case 'error': return '❌ ' + (st.error || 'ошибка');
@@ -8371,8 +8371,8 @@ function updPoll(){
     // скачивания видна и там, и там.
     updRender(Object.assign({}, (S && S.update) || {}, st));
     if (st.state === 'restarting'){
-      if (txt) txt.textContent = '✅ обновление установлено — перезапуск…';
-      showToast('Обновление установлено. Перезапускаю…', 'success', 8000);
+      if (txt) txt.textContent = 'Помощник завершит установку после закрытия программы…';
+      showToast('Помощник установки запущен. Программа сейчас закроется…', 'info', 8000);
       clearInterval(UPD_POLL); UPD_POLL = null;
     } else if (st.state === 'error'){
       showToast('Обновление не удалось: ' + (st.error || ''), 'error', 9000);
