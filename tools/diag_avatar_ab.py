@@ -1271,7 +1271,8 @@ def run_diagnostics(client, store, account_id: int, image_bytes: bytes,
     _emit(emit, _result_row(
         client, "preflight.current_user", current_response,
         current_payload, current_exception, auth_mode="igt2",
-        note="current_user_confirmed" if current_ok else "current_user_preflight_failed"))
+        note=("current_user_confirmed" if current_ok
+              else "current_user_preflight_failed")))
     if not current_ok:
         return False
 
@@ -1337,6 +1338,7 @@ def _load_store_and_client(account_id: int, db_path=None):
 
     selected_db = (Path(db_path).expanduser() if db_path
                    else DATA_DIR / "state.db")
+    selected_data_dir = selected_db.parent if db_path else DATA_DIR
     store = Store(selected_db)
     client = None
     try:
@@ -1351,7 +1353,7 @@ def _load_store_and_client(account_id: int, db_path=None):
             str(account.get("platform") or "ios").strip().lower() == "ios"
             and any(str(settings.get(key) or "").strip().lower() == "session"
                     for key in ("ios_version", "ig_version")))
-        session_file = (account_session_dir(DATA_DIR / "sessions", account)
+        session_file = (account_session_dir(selected_data_dir / "sessions", account)
                         / "session.json")
         client = tls.NativeIosClient(
             session_file, account, proxy=proxy, strict_fingerprint=strict)
