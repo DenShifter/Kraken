@@ -40,8 +40,10 @@ import socket
 import threading
 import time
 from datetime import datetime
+from email.message import Message
 from itertools import count
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 log = logging.getLogger("kraken.http")
 
@@ -148,7 +150,9 @@ _COOKIE_FIELD_TEXT = re.compile(
     r"[^\"\r\n]+")
 _COOKIE_JSON_JOIN = re.compile(
     r"(?i)(?P<cookie>\bcookie\s*[:=]\s*\[REDACTED\])"
-    r"(?=\"[A-Za-z_][A-Za-z0-9_-]{0,63}\"\s*:)" )
+    r"(?=(?:\"[A-Za-z_][A-Za-z0-9_-]{0,63}\"|"
+    r"'[A-Za-z_][A-Za-z0-9_-]{0,63}')\s*:|"
+    r"[A-Za-z_][A-Za-z0-9_-]{0,63}\s*[:=])")
 _URL_CREDENTIALS_TEXT = re.compile(
     r"(?i)(?P<prefix>\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
 _BEARER_TEXT = re.compile(r"(?i)\bBearer\s+[^\s,;\"'}]+")
@@ -414,8 +418,11 @@ def _headers_line(headers, *, redact_private_values: bool = False) -> str:
         if low not in _ALLOWED_HEADERS:
             continue
         text = str(value)
-        if low == "ig-u-rur" or (
-                redact_private_values and low in _TRACE_PRIVATE_HEADER_NAMES):
+        if (low == "ig-u-rur"
+                or low in {"x-ig-device-id", "x-ig-family-device-id",
+                           "x-mid", "ig-u-ds-user-id"}
+                or (redact_private_values
+                    and low in _TRACE_PRIVATE_HEADER_NAMES)):
             text = "present" if text.strip() else "absent"
         else:
             safe_text = mask_secrets(text)
@@ -549,8 +556,8 @@ def request_line(method: str, url: str, headers=None,
     полей, по которым видно, ЧЕМ именно POST отличается от проходящего GET —
     наличием Bearer, типом тела и sessionid-cookie, применимой к URL. Теперь в строке:
     `req_auth`/`has_auth`/`auth_scheme`, `req_content_type`,
-    `req_has_cookie`, `has_cookie_sessionid`, `has_www_claim`, presence-only
-    `ig-u-rur`, `X-Mid` и `Accept-Language`.
+    `req_has_cookie`, `has_cookie_sessionid`, `has_www_claim`; `ig-u-rur` и
+    `X-Mid` выводятся только как признаки наличия, `Accept-Language` — открыто.
 
     Секреты не печатаются: Bearer и Cookie только признаками наличия,
     WWW-Claim — только masked/present с длиной, без значения claim. DNS
@@ -620,9 +627,7 @@ def request_line(method: str, url: str, headers=None,
         out.append("ig-u-rur=" + ("present" if rur else "absent"))
     mid = (_header_value(headers, "X-Mid")
            or _header_value(headers, "X-MID"))
-    if redact_private_values and mid:
-        mid = "present"
-    out.append("X-Mid=" + (mid or "—"))
+    out.append("X-Mid=" + ("present" if mid else "—"))
     out.append(f"has_www_claim={nonzero_claim}"
                if "rupload_" not in path.lower() else "")
     out.append("Accept-Language="
@@ -661,14 +666,18 @@ _TRACE_SAFE_METADATA_KEYS = frozenset({
     "authorization_prefix", "authorization_present", "authorization_state",
     "authorization_length", "authorization_sha8", "has_auth",
     "auth_mode", "primary_auth_mode", "fallback_auth_mode",
-    "upload_auth_mode", "bind_auth_mode", "auth_mode_matched",
+    "upload_auth_mode", "bind_auth_mode", "bind_attempted",
+    "auth_mode_matched",
     "fallback_reason", "fallback_auth_succeeded", "fallback_error_class",
     "igt2_refresh_required", "sent_field_lengths",
     "has_cookie", "has_cookie_sessionid", "has_sessionid",
     "cookie_present", "cookie_names",
     "request_cookie_names", "response_cookie_names", "wire_cookie_header_present",
     "wire_cookie_names", "jar_cookie_names", "user_field_states",
-    "preserved_fields", "profile_edit_params", "profile_edit_param_keys",
+    "preserved_fields", "blocking_flags", "profile_edit_params",
+    "profile_edit_param_keys",
+    "request_body_safe_value_types", "multipart_part_names",
+    "multipart_file_content_type",
     "rupload_status", "upload_id_matched", "upload_id_type",
     "www_claim", "www_claim_kind", "www_claim_action",
     "fresh_www_claim_present", "www_claim_length",
@@ -698,11 +707,31 @@ _PROFILE_EDIT_FIELDS = (
 )
 _CURRENT_USER_BLOCKING_FLAGS = (
     "action_blocked", "blocked_by_viewer", "blocking", "has_blocked_viewer",
+    "has_legacy_bb_pending_profile_picture_update",
+    "has_mv4b_pending_profile_picture_update",
     "is_action_blocked", "is_blocked", "is_blocked_by_viewer", "is_daily_limit_blocking",
-    "is_disabled", "is_restricted", "is_restricted_by_viewer", "is_spam", "is_suspended",
-    "is_user_blocked", "is_viewer_blocked", "restricted_by_viewer",
-    "restricting",
+    "is_disabled", "is_mv4b_application_matured_for_profile_edit",
+    "is_mv4b_biz_asset_profile_locked", "is_mv4b_max_profile_edit_reached",
+    "is_restricted", "is_restricted_by_viewer", "is_spam", "is_suspended",
+    "is_user_blocked", "is_verified_by_mv4b", "is_viewer_blocked",
+    "restricted_by_viewer", "restricting",
 )
+_CURRENT_USER_SAFE_BOOLEAN_FIELDS = frozenset(
+    _CURRENT_USER_BLOCKING_FLAGS + (
+        "has_anonymous_profile_picture", "is_business", "is_creator",
+        "is_private", "is_professional_account", "is_verified"))
+_CURRENT_USER_SAFE_INTEGER_FIELDS = {
+    # Small protocol enums and a bounded offset are useful diagnostics; raw
+    # identifiers, counts, gender, and other profile attributes stay omitted.
+    "account_type": (0, 3),
+    "timezone_offset": (-50400, 50400),
+}
+_CURRENT_USER_TIMEZONE_FIELDS = (
+    "last_seen_timezone", "timezone", "timezone_id", "timezone_name", "tz_name",
+)
+_TRACE_SAFE_MULTIPART_PART_NAMES = frozenset({
+    "_uid", "_uuid", "_csrftoken", "device_id", "profile_pic",
+})
 _EDIT_PROFILE_TRACE_FIELDS = frozenset(
     _PROFILE_EDIT_FIELDS + ("_uid", "_uuid", "device_id", "raw_text",
                             "_csrftoken"))
@@ -781,7 +810,8 @@ def _trace_safe_value(value, key: str = "", *, allow_field_names: bool = False):
         return "[REDACTED]"
     if isinstance(value, dict):
         preserve_names = allow_field_names or low in {
-            "user_field_states", "sent_field_lengths"}
+            "user_field_states", "sent_field_lengths", "blocking_flags",
+            "profile_edit_params"}
         result = {}
         for name, item in value.items():
             clean_name = str(name)
@@ -998,6 +1028,10 @@ def task_error_metadata(exc, *, failed_step=None, error_code=None,
             if http_status is None:
                 http_status = _safe_task_int(
                     getattr(candidate, "status_code", None),
+                    minimum=100, maximum=599)
+            if http_status is None:
+                http_status = _safe_task_int(
+                    getattr(candidate, "avatar_update_http_status", None),
                     minimum=100, maximum=599)
             if logout_reason is None:
                 for attr in ("logout_reason", "_kraken_logout_reason"):
@@ -1317,9 +1351,94 @@ def _safe_request_body_scalar(value) -> str:
     return text
 
 
+def _request_scalar_type(value) -> str:
+    """Report the JSON scalar type separately from its safe string value."""
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    return "other"
+
+
+def _multipart_body_shape(body, content_type: str) -> dict:
+    """Extract only ordered form part names and the first file part MIME type."""
+    if (not isinstance(body, bytes) or len(body) > 2_000_000
+            or "multipart/form-data" not in str(content_type or "").lower()):
+        return {}
+    try:
+        media_type = Message()
+        media_type["Content-Type"] = str(content_type)
+        boundary = media_type.get_param("boundary", header="Content-Type")
+        if not isinstance(boundary, str) or not (1 <= len(boundary) <= 200):
+            return {}
+        boundary_bytes = boundary.encode("ascii")
+    except (LookupError, UnicodeEncodeError, TypeError, ValueError):
+        return {}
+    delimiter = b"--" + boundary_bytes
+    names = []
+    file_content_type = ""
+    for chunk in body.split(delimiter)[1:65]:
+        if chunk.startswith(b"--"):
+            break
+        part = chunk.lstrip(b"\r\n")
+        header_block, separator, _part_value = part.partition(b"\r\n\r\n")
+        if not separator:
+            continue
+        part_headers = {}
+        for line in header_block.split(b"\r\n")[:32]:
+            raw_name, colon, raw_value = line.partition(b":")
+            if not colon:
+                continue
+            try:
+                header_name = raw_name.decode("ascii").strip().lower()
+                header_value = raw_value.decode("latin-1").strip()
+            except (UnicodeDecodeError, AttributeError):
+                continue
+            if header_name in {"content-disposition", "content-type"}:
+                part_headers[header_name] = header_value
+        disposition = Message()
+        raw_disposition = part_headers.get("content-disposition", "")
+        if raw_disposition:
+            try:
+                disposition["Content-Disposition"] = raw_disposition
+                part_name = disposition.get_param(
+                    "name", header="Content-Disposition", unquote=True)
+                filename = disposition.get_param(
+                    "filename", header="Content-Disposition", unquote=True)
+            except (LookupError, TypeError, ValueError):
+                part_name = filename = None
+            if (isinstance(part_name, str)
+                    and part_name.lower() in _TRACE_SAFE_MULTIPART_PART_NAMES):
+                names.append(part_name.lower())
+            if filename is not None and not file_content_type:
+                file_type = Message()
+                raw_file_type = part_headers.get("content-type", "")
+                if raw_file_type:
+                    try:
+                        file_type["Content-Type"] = raw_file_type
+                        parsed_type = str(file_type.get_content_type() or "").lower()
+                    except (LookupError, TypeError, ValueError):
+                        parsed_type = ""
+                    if re.fullmatch(
+                            r"[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/"
+                            r"[a-z0-9][a-z0-9!#$&^_.+-]{0,63}", parsed_type):
+                        file_content_type = parsed_type
+    result = {}
+    if names:
+        result["multipart_part_names"] = names
+    if file_content_type:
+        result["multipart_file_content_type"] = file_content_type
+    return result
+
+
 def _request_body_shape(*, data=None, json_body=None, content=None,
                         params=None, headers=None) -> dict:
-    content_type = _header_value(headers, "Content-Type").lower()
+    raw_content_type = _header_value(headers, "Content-Type")
+    content_type = raw_content_type.lower()
     body = json_body if json_body is not None else (
         data if data is not None else content)
     if isinstance(body, bytes):
@@ -1364,6 +1483,7 @@ def _request_body_shape(*, data=None, json_body=None, content=None,
 
     key_names: set[str] = set()
     safe_values: dict[str, str] = {}
+    safe_value_types: dict[str, str] = {}
     upload_ids: set[str] = set()
 
     def visit(node, depth=0):
@@ -1379,6 +1499,7 @@ def _request_body_shape(*, data=None, json_body=None, content=None,
                 if low in _TRACE_SAFE_BODY_FIELDS and value is not None \
                         and not isinstance(value, (dict, list, tuple)):
                     safe_values[key] = _safe_request_body_scalar(value)
+                    safe_value_types[key] = _request_scalar_type(value)
                 if isinstance(value, (dict, list, tuple)):
                     visit(value, depth + 1)
         elif isinstance(node, (list, tuple)):
@@ -1402,6 +1523,7 @@ def _request_body_shape(*, data=None, json_body=None, content=None,
             if (str(key).lower() in _TRACE_SAFE_BODY_FIELDS and value is not None
                     and not isinstance(value, (dict, list, tuple))):
                 safe_values[str(key)] = _safe_request_body_scalar(value)
+                safe_value_types[str(key)] = _request_scalar_type(value)
     xsharing = rupload.get("xsharing_user_ids")
     result = {
         "request_body_bytes": body_size,
@@ -1409,10 +1531,12 @@ def _request_body_shape(*, data=None, json_body=None, content=None,
         "request_form_keys": form_keys,
         "request_param_keys": outer_keys,
         "request_body_safe_values": safe_values,
+        "request_body_safe_value_types": safe_value_types,
         "upload_ids": sorted(value for value in upload_ids if value),
         "retry_context_present": "retry_context" in key_names,
         "xsharing_user_ids_present": "xsharing_user_ids" in key_names,
     }
+    result.update(_multipart_body_shape(body, raw_content_type))
     if isinstance(xsharing, (list, tuple, set)):
         result["xsharing_user_ids_count"] = len(xsharing)
     elif isinstance(xsharing, str):
@@ -1778,29 +1902,91 @@ def rupload_response_summary(body, *, request_upload_id=None) -> dict:
     }
 
 
+def _safe_current_user_boolean(value):
+    """Normalize a known boolean scalar without serializing arbitrary data."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in {
+            "true", "false", "1", "0"}:
+        return value.strip().lower() in {"true", "1"}
+    return None
+
+
+def _safe_iana_timezone(value) -> str:
+    """Accept only a short, installed IANA zone name (an enum, not free text)."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if (not text or len(text) > 64
+            or not re.fullmatch(r"[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*", text)):
+        return ""
+    try:
+        ZoneInfo(text)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return ""
+    return text
+
+
 def current_user_blocking_flags(body) -> dict:
-    """Return only allowlisted boolean block/restriction flags from ``user``."""
+    """Return only explicitly allowlisted scalar account-state diagnostics."""
     payload = _json_parse(body)
     user = payload.get("user") if isinstance(payload, dict) else None
     if not isinstance(user, dict):
         return {}
     flags = {}
-    for name in _CURRENT_USER_BLOCKING_FLAGS:
+    for name in sorted(_CURRENT_USER_SAFE_BOOLEAN_FIELDS):
+        if name not in user:
+            continue
+        value = _safe_current_user_boolean(user[name])
+        # Do not echo a malformed server value; retain only its safe type state.
+        flags[name] = value if value is not None else "non_boolean"
+    for name, (minimum, maximum) in _CURRENT_USER_SAFE_INTEGER_FIELDS.items():
         if name not in user:
             continue
         value = user[name]
-        if isinstance(value, bool):
+        if (isinstance(value, int) and not isinstance(value, bool)
+                and minimum <= value <= maximum):
             flags[name] = value
-        elif isinstance(value, int) and value in (0, 1):
-            flags[name] = bool(value)
-        elif isinstance(value, str) and value.strip().lower() in {
-                "true", "false", "1", "0"}:
-            flags[name] = value.strip().lower() in {"true", "1"}
         else:
-            # Preserve the fact that the server returned a non-boolean type,
-            # without serializing arbitrary response data.
-            flags[name] = "non_boolean"
+            flags[name] = "non_integer"
+    for name in _CURRENT_USER_TIMEZONE_FIELDS:
+        if name not in user:
+            continue
+        timezone_name = _safe_iana_timezone(user[name])
+        if timezone_name:
+            flags[name] = timezone_name
     return flags
+
+
+def _current_user_profile_edit_params(payload) -> dict:
+    """Keep profile_edit_params to allowlisted field names and bool scalars."""
+    if not isinstance(payload, dict):
+        return {}
+    user = payload.get("user")
+    candidates = (payload.get("profile_edit_params"),
+                  user.get("profile_edit_params") if isinstance(user, dict) else None)
+    params = next((item for item in candidates if isinstance(item, dict)), None)
+    if params is None:
+        return {}
+    allowed_names = (_EDIT_PROFILE_TRACE_FIELDS
+                     | _CURRENT_USER_SAFE_BOOLEAN_FIELDS
+                     | frozenset(_CURRENT_USER_SAFE_INTEGER_FIELDS)
+                     | frozenset(_CURRENT_USER_TIMEZONE_FIELDS))
+    names = set()
+    bool_values = []
+    for raw_name, value in params.items():
+        name = str(raw_name or "").strip().lower()
+        if name not in allowed_names:
+            continue
+        names.add(name)
+        if name in _CURRENT_USER_SAFE_BOOLEAN_FIELDS:
+            safe_bool = _safe_current_user_boolean(value)
+            if safe_bool is not None:
+                bool_values.append({"key": name, "value": safe_bool})
+    bool_values.sort(key=lambda item: item["key"])
+    return {"keys": sorted(names), "boolean_values": bool_values}
 
 
 def _safe_response_diagnostic_value(value, *, max_length: int = 180):
@@ -2057,7 +2243,8 @@ def current_user_edit_summary(body) -> dict:
                 "body_bytes": len(body_text.encode("utf-8", "replace")),
                 "json_keys": [], "user_keys": [], "name_source": "missing",
                 "user_field_states": {key: "missing"
-                                       for key in _PROFILE_EDIT_FIELDS}}
+                                       for key in _PROFILE_EDIT_FIELDS},
+                "blocking_flags": {}, "profile_edit_params": {}}
     user = payload.get("user")
     states = {}
     user_keys = sorted(str(key) for key in user) if isinstance(user, dict) else []
@@ -2082,6 +2269,8 @@ def current_user_edit_summary(body) -> dict:
                        "object" if isinstance(user, dict) else "non_object"),
         "name_source": _profile_name_source(user),
         "user_field_states": states,
+        "blocking_flags": current_user_blocking_flags(payload),
+        "profile_edit_params": _current_user_profile_edit_params(payload),
     }
 
 
@@ -2514,6 +2703,10 @@ def record(method: str, url: str, proxy: str = "", status: int = 0,
         safe_error = mask_secrets(
             mask_trace_text(error),
             max_length=None if full_failure else 200)
+        # The second credential scrub can consume the space repaired by
+        # mask_trace_text after a redacted Cookie marker; restore it here so
+        # adjacent response-header diagnostics remain parseable.
+        safe_error = _COOKIE_JSON_JOIN.sub(r"\g<cookie> ", safe_error)
         line += f" · ошибка: {safe_error}"
     text = _body_line(body, full=full_failure)
     if text:

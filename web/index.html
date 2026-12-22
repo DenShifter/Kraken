@@ -878,6 +878,26 @@ hr.sep{border:none;border-top:1px solid var(--border);margin:16px 0}
   font:10.5px/1.5 var(--mono)}
 .pr-preview-tags{max-height:160px;overflow:auto;white-space:pre-wrap;word-break:break-word;
   font:10px/1.5 var(--mono);color:var(--muted);margin-top:5px}
+
+/* Глобальное меню ПКМ для окон pywebview и Edge --app. */
+#kraken-context-menu{
+  position:fixed;z-index:2147483647;box-sizing:border-box;min-width:204px;
+  max-width:calc(100vw - 16px);padding:5px;overflow:hidden;
+  color:var(--text);background:#17171D;border:1px solid #383842;border-radius:9px;
+  box-shadow:0 12px 34px rgba(0,0,0,.48);font:12.5px/1.35 var(--sans);
+  user-select:none;-webkit-user-select:none;
+}
+#kraken-context-menu[hidden]{display:none}
+#kraken-context-menu .kcm-item{
+  display:flex;align-items:center;gap:18px;width:100%;min-height:34px;padding:7px 10px;
+  color:inherit;background:transparent;border:0;border-radius:5px;text-align:left;
+  font:inherit;cursor:default;white-space:nowrap;user-select:none;-webkit-user-select:none;
+}
+#kraken-context-menu .kcm-item[aria-current="true"],
+#kraken-context-menu .kcm-item:hover:not(:disabled){background:#292932;color:#fff}
+#kraken-context-menu .kcm-item:disabled{opacity:.42;cursor:default}
+#kraken-context-menu .kcm-shortcut{margin-left:auto;color:#777783;font-size:10.5px}
+#kraken-context-menu .kcm-divider{height:1px;margin:4px 6px;background:#33333C}
 @media(max-width:720px){.pr-preview-report{grid-template-columns:1fr}}
 </style>
 </head>
@@ -8636,6 +8656,550 @@ async function p9Assign(){
 // старые вызовы нигде не падали.
 let TAGS=[],TSTATS={};
 function loadTags(){ return; }
+
+/* ================= ГЛОБАЛЬНОЕ КОНТЕКСТНОЕ МЕНЮ ================= */
+/* KRAKEN_CONTEXT_MENU_TESTABLE_HELPERS_BEGIN */
+function krakenContextDispatchEditEvents(target, text, inputType='insertFromPaste', includeInput=true){
+  if(includeInput){
+    let inputEvent;
+    try{
+      inputEvent=new InputEvent('input',{
+        bubbles:true,inputType,data:String(text??''),
+      });
+    }catch(e){inputEvent=new Event('input',{bubbles:true});}
+    target.dispatchEvent(inputEvent);
+  }
+  // change обычно приходит при blur; для вставки из меню отправляем его сразу,
+  // чтобы существующие oninput/onchange и делегированные обработчики увидели edit.
+  target.dispatchEvent(new Event('change',{bubbles:true}));
+}
+
+function krakenContextApplyText(snapshot, text, inputType='insertFromPaste'){
+  const editor=snapshot&&snapshot.editor;
+  if(!editor||!snapshot.isTextControl||!snapshot.editable||editor.disabled||editor.readOnly)return false;
+  const oldValue=String(editor.value??'');
+  const replacement=String(text??'');
+  let start=Number.isInteger(snapshot.selectionStart)?snapshot.selectionStart:null;
+  let end=Number.isInteger(snapshot.selectionEnd)?snapshot.selectionEnd:null;
+  const direction=snapshot.selectionDirection||'none';
+  let rangeKnown=start!==null&&end!==null;
+  if(!rangeKnown){
+    try{
+      if(Number.isInteger(editor.selectionStart)&&Number.isInteger(editor.selectionEnd)){
+        start=editor.selectionStart;end=editor.selectionEnd;rangeKnown=true;
+      }
+    }catch(e){}
+  }
+  if(rangeKnown){
+    start=Math.max(0,Math.min(start,oldValue.length));
+    end=Math.max(start,Math.min(end,oldValue.length));
+  }
+
+  let inputObserved=false;
+  const noteInput=()=>{inputObserved=true;};
+  if(typeof editor.addEventListener==='function')editor.addEventListener('input',noteInput,true);
+  let applied=false;
+  try{
+    if(typeof editor.focus==='function')editor.focus({preventScroll:true});
+    if(rangeKnown&&typeof editor.setRangeText==='function'){
+      try{
+        editor.setRangeText(replacement,start,end,'end');
+        applied=true;
+      }catch(e){}
+    }
+    // input[type=number] не предоставляет selectionStart во всех Chromium.
+    // Сначала просим движок вставить в его внутреннюю каретку; если он не умеет,
+    // ниже используем безопасную замену всего значения.
+    if(!applied&&typeof document!=='undefined'&&typeof document.execCommand==='function'){
+      try{
+        if(rangeKnown&&typeof editor.setSelectionRange==='function')
+          editor.setSelectionRange(start,end,direction);
+        const executed=document.execCommand('insertText',false,replacement);
+        const changed=String(editor.value??'')!==oldValue;
+        applied=changed||!!(executed&&inputObserved);
+      }catch(e){}
+    }
+    if(!applied){
+      if(rangeKnown){
+        editor.value=oldValue.slice(0,start)+replacement+oldValue.slice(end);
+      }else{
+        start=0;end=oldValue.length;editor.value=replacement;
+      }
+      applied=true;
+    }
+    const caret=Math.max(0,Math.min(start+replacement.length,String(editor.value??'').length));
+    if(typeof editor.setSelectionRange==='function'){
+      try{editor.setSelectionRange(caret,caret,'none');}catch(e){}
+    }
+  }finally{
+    if(typeof editor.removeEventListener==='function')editor.removeEventListener('input',noteInput,true);
+  }
+  if(!inputObserved)krakenContextDispatchEditEvents(editor,replacement,inputType,true);
+  else krakenContextDispatchEditEvents(editor,replacement,inputType,false);
+  return applied;
+}
+
+function krakenContextApplyContentEditable(snapshot, text, inputType='insertFromPaste'){
+  const editor=snapshot&&snapshot.editor;
+  if(!editor||!snapshot.isContentEditable||!snapshot.editable||editor.isConnected===false)return false;
+  let range=null;
+  try{range=snapshot.range&&snapshot.range.cloneRange();}catch(e){}
+  if(!range||!(editor===range.commonAncestorContainer||editor.contains(range.commonAncestorContainer))){
+    range=document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+  }
+  let inputObserved=false;
+  const noteInput=()=>{inputObserved=true;};
+  editor.addEventListener('input',noteInput,true);
+  try{
+    if(typeof editor.focus==='function')editor.focus({preventScroll:true});
+    const replacement=String(text??'');
+    range.deleteContents();
+    if(replacement){
+      const node=document.createTextNode(replacement);
+      range.insertNode(node);
+      range.setStartAfter(node);
+    }
+    range.collapse(true);
+    const selection=window.getSelection();
+    selection.removeAllRanges();selection.addRange(range);
+  }catch(e){
+    editor.removeEventListener('input',noteInput,true);
+    return false;
+  }
+  editor.removeEventListener('input',noteInput,true);
+  if(!inputObserved)krakenContextDispatchEditEvents(editor,text,inputType,true);
+  else krakenContextDispatchEditEvents(editor,text,inputType,false);
+  return true;
+}
+/* KRAKEN_CONTEXT_MENU_TESTABLE_HELPERS_END */
+
+const KRAKEN_CONTEXT_INPUT_TYPES=new Set(['text','search','url','tel','email','password','number']);
+const KRAKEN_CONTEXT_SCOPE_SELECTOR=
+  '.log,.term,.logterm,.tasklogs,table,pre,code,.filelist,.path-box,'+
+  '.queue-panel-text,.note,.modal,.acc-modal-card,.sub';
+let _krakenContextMenu=null;
+let _krakenContextState=null;
+
+function krakenContextElement(node){
+  if(!node)return null;
+  return node.nodeType===1?node:node.parentElement||null;
+}
+function krakenContextIsTextControl(el){
+  if(!el)return false;
+  const tag=(el.tagName||'').toLowerCase();
+  if(tag==='textarea')return true;
+  if(tag!=='input')return false;
+  return KRAKEN_CONTEXT_INPUT_TYPES.has(String(el.type||'text').toLowerCase());
+}
+function krakenContextFindEditable(target){
+  let node=krakenContextElement(target);
+  while(node&&node.nodeType===1){
+    if(node.hasAttribute&&node.hasAttribute('contenteditable')){
+      const mode=String(node.getAttribute('contenteditable')||'').toLowerCase();
+      if(mode==='false')return null;
+      if(mode===''||mode==='true'||mode==='plaintext-only')return node;
+    }
+    node=node.parentElement;
+  }
+  return document.designMode&&document.designMode.toLowerCase()==='on'?document.body:null;
+}
+function krakenContextCapture(target){
+  const element=krakenContextElement(target)||document.body;
+  const isTextControl=krakenContextIsTextControl(element);
+  const contentEditor=isTextControl?null:krakenContextFindEditable(element);
+  const editor=isTextControl?element:contentEditor;
+  const editable=!!(editor&&(isTextControl?(!editor.disabled&&!editor.readOnly):true));
+  let selectionStart=null,selectionEnd=null,selectionDirection='none';
+  if(isTextControl){
+    try{
+      if(Number.isInteger(element.selectionStart)&&Number.isInteger(element.selectionEnd)){
+        selectionStart=element.selectionStart;selectionEnd=element.selectionEnd;
+        selectionDirection=element.selectionDirection||'none';
+      }
+    }catch(e){}
+  }
+  let range=null;
+  const selection=window.getSelection();
+  if(selection&&selection.rangeCount){
+    try{
+      const candidate=selection.getRangeAt(0);
+      if(!isTextControl&&(!contentEditor||contentEditor===candidate.commonAncestorContainer||
+          contentEditor.contains(candidate.commonAncestorContainer)))range=candidate.cloneRange();
+    }catch(e){}
+  }
+  if(contentEditor&&!range){
+    try{
+      range=document.createRange();
+      const point=contentEditor.contains(element)?element:contentEditor;
+      range.selectNodeContents(point);range.collapse(false);
+    }catch(e){range=null;}
+  }
+  let selectedText='';
+  if(isTextControl&&selectionStart!==null){
+    selectedText=String(element.value??'').slice(selectionStart,selectionEnd);
+  }else if(range&&!range.collapsed){
+    try{selectedText=range.toString();}catch(e){}
+  }
+  const scoped=editor||element.closest(KRAKEN_CONTEXT_SCOPE_SELECTOR)||document.body;
+  return {
+    target:element,editor,isTextControl,isContentEditable:!!contentEditor,editable,
+    selectionStart,selectionEnd,selectionDirection,range,scope:scoped,
+    selectedText:String(selectedText??''),
+  };
+}
+function krakenContextRestore(snapshot){
+  if(!snapshot)return;
+  const editor=snapshot.editor;
+  if(editor&&document.contains(editor)){
+    if(!(snapshot.isTextControl&&editor.disabled)){
+      try{editor.focus({preventScroll:true});}catch(e){try{editor.focus();}catch(_){}}
+    }
+    if(snapshot.isTextControl&&snapshot.selectionStart!==null&&
+       typeof editor.setSelectionRange==='function'){
+      try{editor.setSelectionRange(snapshot.selectionStart,snapshot.selectionEnd,
+                                  snapshot.selectionDirection||'none');}catch(e){}
+    }else if(snapshot.isContentEditable&&snapshot.range){
+      try{
+        const common=snapshot.range.commonAncestorContainer;
+        if(editor===common||editor.contains(common)){
+          const selection=window.getSelection();
+          selection.removeAllRanges();selection.addRange(snapshot.range);
+        }
+      }catch(e){}
+    }
+    return;
+  }
+  if(snapshot.range){
+    try{
+      const common=snapshot.range.commonAncestorContainer;
+      if(document.documentElement.contains(common)){
+        const selection=window.getSelection();
+        selection.removeAllRanges();selection.addRange(snapshot.range);
+      }
+    }catch(e){}
+  }
+}
+function krakenContextHasText(snapshot){
+  if(!snapshot)return false;
+  if(snapshot.isTextControl)return String(snapshot.editor.value??'').length>0;
+  const content=snapshot.scope&&(snapshot.scope.innerText||snapshot.scope.textContent);
+  return !!String(content||'').length;
+}
+function krakenContextSetActive(action){
+  if(!_krakenContextMenu)return;
+  const items=Array.from(_krakenContextMenu.querySelectorAll('[data-kcm-action]'));
+  let active=null;
+  items.forEach(item=>{
+    const current=item.dataset.kcmAction===action&&!item.disabled;
+    item.setAttribute('aria-current',current?'true':'false');
+    if(current)active=item;
+  });
+  if(active)_krakenContextMenu.setAttribute('aria-activedescendant',active.id);
+}
+function krakenContextEnsureMenu(){
+  if(_krakenContextMenu)return _krakenContextMenu;
+  const menu=document.createElement('div');
+  menu.id='kraken-context-menu';menu.setAttribute('role','menu');
+  menu.setAttribute('aria-label','Контекстное меню');menu.setAttribute('aria-hidden','true');
+  menu.tabIndex=-1;menu.hidden=true;
+  menu.addEventListener('mousedown',e=>{if(e.button===0)e.preventDefault();});
+  menu.addEventListener('click',e=>{
+    const target=krakenContextElement(e.target);
+    const item=target&&target.closest('[data-kcm-action]');
+    if(item&&!item.disabled){e.preventDefault();krakenContextRun(item.dataset.kcmAction);}
+  });
+  document.body.appendChild(menu);
+  _krakenContextMenu=menu;
+  return menu;
+}
+function krakenContextRender(snapshot){
+  const menu=krakenContextEnsureMenu();
+  menu.textContent='';
+  const definitions=snapshot.editable?[
+    ['cut','Вырезать','Ctrl+X',!snapshot.selectedText],
+    ['copy','Копировать','Ctrl+C',!snapshot.selectedText],
+    ['paste','Вставить','Ctrl+V',false],
+    ['selectAll','Выделить всё','Ctrl+A',!krakenContextHasText(snapshot)],
+  ]:[
+    ['copy','Копировать','Ctrl+C',!snapshot.selectedText],
+    ['selectAll','Выделить всё','Ctrl+A',!krakenContextHasText(snapshot)],
+  ];
+  definitions.forEach((definition,index)=>{
+    const [action,label,shortcut,disabled]=definition;
+    if(index>0&&action==='selectAll'){
+      const divider=document.createElement('div');divider.className='kcm-divider';
+      divider.setAttribute('role','separator');menu.appendChild(divider);
+    }
+    const button=document.createElement('button');
+    button.type='button';button.className='kcm-item';button.id='kraken-context-'+action;
+    button.dataset.kcmAction=action;button.setAttribute('role','menuitem');
+    button.setAttribute('aria-disabled',disabled?'true':'false');button.disabled=disabled;
+    button.setAttribute('aria-current','false');
+    const title=document.createElement('span');title.textContent=label;
+    const key=document.createElement('span');key.className='kcm-shortcut';key.textContent=shortcut;
+    button.append(title,key);menu.appendChild(button);
+  });
+  const first=menu.querySelector('[data-kcm-action]:not(:disabled)');
+  if(first)krakenContextSetActive(first.dataset.kcmAction);
+  menu.setAttribute('aria-hidden','false');menu.hidden=false;
+  menu.style.visibility='hidden';menu.style.left='0px';menu.style.top='0px';
+  return menu;
+}
+function krakenContextOpen(event){
+  const target=krakenContextElement(event.target);
+  const existing=krakenContextEnsureMenu();
+  if(target&&existing.contains(target)){event.preventDefault();return;}
+  event.preventDefault();
+  const snapshot=krakenContextCapture(target);
+  _krakenContextState=snapshot;
+  const menu=krakenContextRender(snapshot);
+  let x=Number(event.clientX)||0,y=Number(event.clientY)||0;
+  if(!x&&!y&&target){
+    const rect=target.getBoundingClientRect();x=rect.left;y=rect.bottom;
+  }
+  menu.style.left=`${x}px`;menu.style.top=`${y}px`;
+  const rect=menu.getBoundingClientRect();
+  const margin=8;
+  const viewWidth=window.innerWidth||document.documentElement.clientWidth;
+  const viewHeight=window.innerHeight||document.documentElement.clientHeight;
+  x=Math.max(margin,Math.min(x,viewWidth-rect.width-margin));
+  y=Math.max(margin,Math.min(y,viewHeight-rect.height-margin));
+  menu.style.left=`${x}px`;menu.style.top=`${y}px`;menu.style.visibility='';
+}
+function krakenContextHide(restoreFocus=false){
+  if(!_krakenContextMenu||_krakenContextMenu.hidden)return;
+  const snapshot=_krakenContextState;
+  _krakenContextMenu.hidden=true;
+  _krakenContextMenu.style.visibility='';
+  _krakenContextMenu.setAttribute('aria-hidden','true');
+  _krakenContextMenu.removeAttribute('aria-activedescendant');
+  _krakenContextState=null;
+  if(restoreFocus)krakenContextRestore(snapshot);
+}
+function krakenContextSelectAll(snapshot){
+  if(!snapshot)return;
+  const editor=snapshot.editor;
+  if(snapshot.isTextControl&&editor){
+    try{editor.focus({preventScroll:true});}catch(e){}
+    const length=String(editor.value??'').length;
+    if(typeof editor.setSelectionRange==='function'){
+      try{editor.setSelectionRange(0,length,'none');return;}catch(e){}
+    }
+    try{editor.select();}catch(e){}
+    return;
+  }
+  if(snapshot.isContentEditable&&editor){
+    try{
+      editor.focus({preventScroll:true});
+      const range=document.createRange();range.selectNodeContents(editor);
+      const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+    }catch(e){}
+    return;
+  }
+  const scope=snapshot.scope||document.body;
+  if(scope===document.body){
+    const hadTabIndex=document.body.hasAttribute('tabindex');
+    const oldTabIndex=document.body.getAttribute('tabindex');
+    try{
+      if(!hadTabIndex)document.body.setAttribute('tabindex','-1');
+      document.body.focus({preventScroll:true});
+      if(document.execCommand('selectAll'))return;
+    }catch(e){}
+    finally{
+      if(!hadTabIndex)document.body.removeAttribute('tabindex');
+      else document.body.setAttribute('tabindex',oldTabIndex);
+    }
+  }
+  try{
+    const range=document.createRange();range.selectNodeContents(scope);
+    const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+  }catch(e){}
+}
+function krakenContextPythonClipboard(method,...args){
+  const api=window.pywebview&&window.pywebview.api;
+  if(!api||typeof api[method]!=='function')return null;
+  try{return Promise.resolve(api[method](...args));}
+  catch(error){return Promise.reject(error);}
+}
+function krakenContextLegacyCopy(text){
+  const temp=document.createElement('textarea');
+  temp.value=String(text);temp.setAttribute('aria-hidden','true');temp.tabIndex=-1;
+  temp.style.cssText='position:fixed;left:-10000px;top:0;width:1px;height:1px;opacity:0';
+  document.body.appendChild(temp);
+  let copied=false;
+  try{temp.select();copied=!!document.execCommand('copy');}catch(e){}
+  temp.remove();
+  return copied;
+}
+function krakenContextCopy(snapshot){
+  const text=String(snapshot&&snapshot.selectedText||'');
+  if(!text)return Promise.resolve(false);
+  krakenContextRestore(snapshot);
+  try{if(document.execCommand('copy'))return Promise.resolve(true);}catch(e){}
+  const bridge=krakenContextPythonClipboard('write_clipboard_text',text);
+  if(bridge)return bridge.then(()=>true).catch(error=>{
+    const clipboard=navigator.clipboard;
+    if(clipboard&&typeof clipboard.writeText==='function'){
+      try{return Promise.resolve(clipboard.writeText(text)).then(()=>true).catch(()=>{
+        krakenContextRestore(snapshot);
+        if(krakenContextLegacyCopy(text)){krakenContextRestore(snapshot);return true;}
+        throw error;
+      });}catch(e){}
+    }
+    krakenContextRestore(snapshot);
+    if(krakenContextLegacyCopy(text)){krakenContextRestore(snapshot);return true;}
+    throw error;
+  });
+  const clipboard=navigator.clipboard;
+  if(clipboard&&typeof clipboard.writeText==='function'){
+    try{return Promise.resolve(clipboard.writeText(text)).then(()=>true).catch(error=>{
+      krakenContextRestore(snapshot);
+      if(krakenContextLegacyCopy(text)){krakenContextRestore(snapshot);return true;}
+      throw error;
+    });}catch(error){}
+  }
+  const copied=krakenContextLegacyCopy(text);
+  krakenContextRestore(snapshot);
+  return copied?Promise.resolve(true):Promise.reject(new Error('Буфер обмена недоступен'));
+}
+function krakenContextCut(snapshot){
+  krakenContextCopy(snapshot).then(copied=>{
+    if(!copied)return;
+    krakenContextRestore(snapshot);
+    const removed=snapshot.isTextControl
+      ?krakenContextApplyText(snapshot,'','deleteByCut')
+      :krakenContextApplyContentEditable(snapshot,'','deleteByCut');
+    if(!removed)showToast('Не удалось вырезать выделенный текст','warn');
+  }).catch(error=>{
+    console.warn('Не удалось скопировать текст перед вырезанием:',error);
+    showToast('Не удалось скопировать текст в буфер обмена','warn');
+  });
+}
+function krakenContextTryNativePaste(snapshot){
+  const editor=snapshot&&snapshot.editor;
+  if(!editor||!snapshot.editable)return null;
+  let captured=false,clipboardText='',inputObserved=false;
+  const onPaste=event=>{
+    if(!event.clipboardData||typeof event.clipboardData.getData!=='function')return;
+    captured=true;clipboardText=event.clipboardData.getData('text/plain')||'';
+    event.preventDefault();
+  };
+  const onInput=()=>{inputObserved=true;};
+  const before=snapshot.isTextControl?String(editor.value??''):String(editor.innerHTML??'');
+  editor.addEventListener('paste',onPaste,true);editor.addEventListener('input',onInput,true);
+  krakenContextRestore(snapshot);
+  let executed=false;
+  try{executed=!!document.execCommand('paste');}catch(e){}
+  editor.removeEventListener('paste',onPaste,true);editor.removeEventListener('input',onInput,true);
+  if(captured)return{text:String(clipboardText)};
+  const after=snapshot.isTextControl?String(editor.value??''):String(editor.innerHTML??'');
+  if(after!==before||(executed&&inputObserved)){
+    krakenContextDispatchEditEvents(editor,'','insertFromPaste',!inputObserved);
+    return{inserted:true};
+  }
+  return null;
+}
+function krakenContextBrowserRead(snapshot){
+  const clipboard=navigator.clipboard;
+  if(!clipboard||typeof clipboard.readText!=='function')
+    return Promise.reject(new Error('Чтение буфера обмена недоступно'));
+  let pending;
+  try{pending=clipboard.readText();}catch(error){pending=Promise.reject(error);}
+  return Promise.resolve(pending).then(text=>({text:String(text??'')})).catch(error=>{
+    const fallback=krakenContextTryNativePaste(snapshot);
+    if(fallback)return fallback;
+    throw error;
+  });
+}
+function krakenContextReadClipboard(snapshot){
+  const nativeResult=krakenContextTryNativePaste(snapshot);
+  if(nativeResult)return Promise.resolve(nativeResult);
+  const bridge=krakenContextPythonClipboard('read_clipboard_text');
+  if(bridge)return bridge.then(text=>({text:String(text??'')})).catch(()=>
+    krakenContextBrowserRead(snapshot));
+  return krakenContextBrowserRead(snapshot);
+}
+function krakenContextPaste(snapshot){
+  let pending;
+  try{pending=krakenContextReadClipboard(snapshot);}catch(error){pending=Promise.reject(error);}
+  Promise.resolve(pending).then(result=>{
+    if(result&&result.inserted)return;
+    const text=String(result&&result.text||'');
+    // Пустой системный буфер — штатный no-op, как при обычной вставке.
+    if(!text)return;
+    krakenContextRestore(snapshot);
+    const inserted=snapshot.isTextControl
+      ?krakenContextApplyText(snapshot,text,'insertFromPaste')
+      :krakenContextApplyContentEditable(snapshot,text,'insertFromPaste');
+    if(!inserted)throw new Error('Поле больше недоступно для вставки');
+  }).catch(error=>{
+    console.warn('Не удалось вставить из буфера обмена:',error);
+    showToast('Не удалось прочитать буфер обмена. Проверьте разрешение на вставку или используйте Ctrl+V','warn');
+  });
+}
+function krakenContextRun(action){
+  const snapshot=_krakenContextState;
+  if(!snapshot)return;
+  if(action==='copy'){
+    const pending=krakenContextCopy(snapshot);
+    krakenContextHide(false);
+    pending.catch(error=>{
+      console.warn('Не удалось скопировать текст:',error);
+      showToast('Не удалось скопировать текст в буфер обмена','warn');
+    });
+  }else if(action==='cut'){
+    krakenContextHide(false);krakenContextCut(snapshot);
+  }else if(action==='paste'){
+    // readText/execCommand запускаются до выхода из пользовательского клика,
+    // чтобы Chromium не потерял transient user activation.
+    krakenContextPaste(snapshot);krakenContextHide(false);
+  }else if(action==='selectAll'){
+    krakenContextHide(false);krakenContextSelectAll(snapshot);
+  }
+}
+function krakenContextMoveActive(direction){
+  if(!_krakenContextMenu)return;
+  const items=Array.from(_krakenContextMenu.querySelectorAll('[data-kcm-action]'))
+    .filter(item=>!item.disabled);
+  if(!items.length)return;
+  let index=items.findIndex(item=>item.getAttribute('aria-current')==='true');
+  index=index<0?(direction>0?0:items.length-1):(index+direction+items.length)%items.length;
+  krakenContextSetActive(items[index].dataset.kcmAction);
+}
+function krakenContextHandleKeydown(event){
+  if(!_krakenContextMenu||_krakenContextMenu.hidden)return;
+  if(event.key==='Escape'){
+    event.preventDefault();event.stopPropagation();event.stopImmediatePropagation();
+    krakenContextHide(true);return;
+  }
+  if(event.key==='ArrowDown'||event.key==='ArrowUp'){
+    event.preventDefault();event.stopPropagation();event.stopImmediatePropagation();
+    krakenContextMoveActive(event.key==='ArrowDown'?1:-1);return;
+  }
+  if(event.key==='Enter'||event.key===' '){
+    const active=_krakenContextMenu.querySelector('[aria-current="true"]');
+    if(active&&!active.disabled){
+      event.preventDefault();event.stopPropagation();event.stopImmediatePropagation();
+      krakenContextRun(active.dataset.kcmAction);return;
+    }
+  }
+  // Не блокируем Ctrl+X/C/V/A и обычный ввод: закрываем меню и отдаём клавишу
+  // текущему полю, как в штатном системном контекстном меню.
+  krakenContextHide(true);
+}
+function krakenContextDismissOutside(event){
+  if(_krakenContextMenu&&!_krakenContextMenu.hidden&&
+     !_krakenContextMenu.contains(event.target))krakenContextHide(false);
+}
+document.addEventListener('contextmenu',krakenContextOpen,true);
+document.addEventListener('pointerdown',krakenContextDismissOutside,true);
+document.addEventListener('keydown',krakenContextHandleKeydown,true);
+document.addEventListener('scroll',()=>krakenContextHide(false),true);
+document.addEventListener('wheel',()=>krakenContextHide(false),true);
+window.addEventListener('resize',()=>krakenContextHide(false));
+
 $('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal();});
 const hdrUpd=$('hdr-update');
 if (hdrUpd) hdrUpd.addEventListener('click',()=>updInstallFromHeader());

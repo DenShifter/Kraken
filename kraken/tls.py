@@ -2036,6 +2036,7 @@ class NativeIosClient:
 
     BASE_URL = "https://i.instagram.com"
     APP_ID = "124024574287414"
+    CURRENT_USER_LIVE_TTL_SECONDS = 120.0
     EDIT_PROFILE_CACHE_TTL_SECONDS = 20.0
     _EDIT_PROFILE_FIELDS = frozenset((
         "username", "first_name", "biography", "external_url",
@@ -2063,6 +2064,7 @@ class NativeIosClient:
         self._kraken_auth_mode_fallback_auth_succeeded = False
         self._kraken_current_user_live = False
         self._kraken_current_user_id = ""
+        self._kraken_current_user_username = ""
         self._kraken_current_user_checked_at = 0.0
         self._kraken_edit_profile_fields_cache = None
         self._kraken_edit_profile_fields_cached_at = 0.0
@@ -4481,12 +4483,14 @@ class NativeIosClient:
 
     @staticmethod
     def _trace_avatar_auth(*, upload_auth_mode="", bind_auth_mode="",
-                           auth_mode_matched=None, request_cookie_names=(),
-                           has_sessionid=False):
-        """Trace only auth modes and cookie names; never credential values."""
+                           bind_attempted=None, auth_mode_matched=None,
+                           request_cookie_names=(),
+                           has_sessionid=False, event_name="native.avatar_auth",
+                           include_bind_fields=True):
+        """Trace only known auth decisions and cookie names, never credentials."""
         try:
             from . import http_log
-            allowed_modes = {"cookie", "igt2", "bearer", "none"}
+            allowed_modes = {"cookie", "igt2", "bearer", "none", "not_sent"}
 
             def mode(value):
                 value = str(value or "").strip().lower()
@@ -4498,14 +4502,21 @@ class NativeIosClient:
                 if (text and re.fullmatch(
                         r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", text)):
                     safe_names.append(text.lower())
-            http_log.trace_event(
-                "native.avatar_auth",
-                upload_auth_mode=mode(upload_auth_mode),
-                bind_auth_mode=mode(bind_auth_mode),
-                auth_mode_matched=(None if auth_mode_matched is None
-                                   else bool(auth_mode_matched)),
-                request_cookie_names=sorted(set(safe_names)),
-                has_sessionid=bool(has_sessionid))
+            fields = {
+                "upload_auth_mode": mode(upload_auth_mode),
+                "request_cookie_names": sorted(set(safe_names)),
+                "has_sessionid": bool(has_sessionid),
+            }
+            if include_bind_fields:
+                fields.update({
+                    "bind_auth_mode": mode(bind_auth_mode),
+                    "bind_attempted": (None if bind_attempted is None
+                                       else bool(bind_attempted)),
+                    "auth_mode_matched": (
+                        None if auth_mode_matched is None
+                        else bool(auth_mode_matched)),
+                })
+            http_log.trace_event(event_name, **fields)
         except Exception:  # noqa: BLE001
             pass
 
@@ -4528,7 +4539,7 @@ class NativeIosClient:
             raise RuntimeError(
                 "Native iOS profile changes stopped after auth fallback failure")
         if (str(method or "").upper() == "POST"
-                and not getattr(self, "_kraken_current_user_live", False)):
+                and not self._current_user_live_within_ttl()):
             # Preserve NativeIosClient.request's existing live-current_user
             # gate, but run it before selecting an auth mode so cookies refreshed
             # by that GET are eligible for this first media POST.
@@ -4701,7 +4712,7 @@ class NativeIosClient:
         method = str(method or "GET").upper()
         self._kraken_last_request_http_status = 0
         if (method == "POST"
-                and not getattr(self, "_kraken_current_user_live", False)):
+                and not self._current_user_live_within_ttl()):
             # Every Native iOS client must receive a lightweight account-bound
             # routing refresh before its first POST, including direct upload
             # and warmup callers that bypass ApiEngine.login().
@@ -5458,6 +5469,9 @@ class NativeIosClient:
         def hvalue(source, name: str) -> str:
             return _header_value_case_insensitive(source, name)
 
+        def private_header_state(name: str) -> str:
+            return "present" if hvalue(headers, name) else "absent"
+
         auth = (hvalue(headers, "Authorization")
                 or hvalue(self.headers, "Authorization"))
         # Исходящие заголовки — отдельной строкой и в лог, и в диагностике:
@@ -5619,11 +5633,12 @@ class NativeIosClient:
             "request_user_agent": hvalue(headers, "User-Agent"),
             "request_accept_language": hvalue(headers, "Accept-Language"),
             "request_x_ig_app_id": hvalue(headers, "X-IG-App-ID"),
-            "request_x_ig_device_id": hvalue(headers, "X-IG-Device-ID"),
-            "request_x_ig_family_device_id": hvalue(
-                headers, "X-IG-Family-Device-ID"),
-            "request_x_mid": hvalue(headers, "X-MID"),
-            "request_ig_u_ds_user_id": hvalue(headers, "ig-u-ds-user-id"),
+            "request_x_ig_device_id": private_header_state("X-IG-Device-ID"),
+            "request_x_ig_family_device_id": private_header_state(
+                "X-IG-Family-Device-ID"),
+            "request_x_mid": private_header_state("X-MID"),
+            "request_ig_u_ds_user_id": private_header_state(
+                "ig-u-ds-user-id"),
             "request_x_entity_type": hvalue(headers, "X-Entity-Type"),
             "request_x_entity_name": hvalue(headers, "X-Entity-Name"),
             "request_x_entity_length": hvalue(headers, "X-Entity-Length"),
@@ -5637,14 +5652,15 @@ class NativeIosClient:
                 for flag, name in rupload_field_names.items())
             + "]"
         ) if is_rupload else ""
+
         rupload_fields_line = (
             f"User-Agent={hvalue(headers, 'User-Agent') or '—'} · "
             f"accept-language={hvalue(headers, 'Accept-Language') or '—'} · "
             f"x-ig-app-id={hvalue(headers, 'X-IG-App-ID') or '—'} · "
-            f"x-ig-device-id={hvalue(headers, 'X-IG-Device-ID') or '—'} · "
-            f"x-ig-family-device-id={hvalue(headers, 'X-IG-Family-Device-ID') or '—'} · "
-            f"x-mid={hvalue(headers, 'X-MID') or '—'} · "
-            f"ig-u-ds-user-id={hvalue(headers, 'ig-u-ds-user-id') or '—'} · "
+            f"x-ig-device-id={private_header_state('X-IG-Device-ID')} · "
+            f"x-ig-family-device-id={private_header_state('X-IG-Family-Device-ID')} · "
+            f"x-mid={private_header_state('X-MID')} · "
+            f"ig-u-ds-user-id={private_header_state('ig-u-ds-user-id')} · "
             f"x-entity-type={hvalue(headers, 'X-Entity-Type') or '—'} · "
             f"x-entity-name={hvalue(headers, 'X-Entity-Name') or '—'} · "
             f"x-entity-length={hvalue(headers, 'X-Entity-Length') or '—'} · "
@@ -5729,7 +5745,9 @@ class NativeIosClient:
             safe_response_body = "<response redacted>"
         def routing_header_for_log(name: str) -> str:
             value = hvalue(headers, name)
-            if str(name or "").strip().lower() == "ig-u-rur":
+            low = str(name or "").strip().lower()
+            if low in {"ig-u-rur", "x-mid", "ig-u-ds-user-id",
+                       "x-ig-device-id", "x-ig-family-device-id"}:
                 return "present" if value else "absent"
             if avatar_bind_http_400:
                 return "present" if value else "НЕТ"
@@ -5891,6 +5909,7 @@ class NativeIosClient:
         # ApiEngine refreshes it immediately before uploading media.
         self._kraken_current_user_live = False
         self._kraken_current_user_id = ""
+        self._kraken_current_user_username = ""
         self._kraken_current_user_checked_at = 0.0
         response = self.request(
             "GET", "/api/v1/accounts/current_user/?edit=true")
@@ -5902,6 +5921,8 @@ class NativeIosClient:
         if live:
             self._kraken_current_user_live = True
             self._kraken_current_user_id = str(user.get("pk") or "").strip()
+            self._kraken_current_user_username = str(
+                user.get("username") or "").strip()
             self._kraken_current_user_checked_at = time.time()
             try:
                 self._cache_current_edit_fields(
@@ -6247,6 +6268,35 @@ class NativeIosClient:
             pass
         if not self._has_active_igt2_authorization():
             return
+
+        def apply_current_claim() -> str:
+            # ``0`` is a wire-only fallback. A persisted nonzero claim must
+            # survive a fresh-proof fast path just as it does after a GET.
+            claim = str(self._current_www_claim() or "0").strip() or "0"
+            self.headers["X-IG-WWW-Claim"] = claim
+            if claim != "0":
+                self.state["www_claim"] = claim
+                self.state.pop("x-ig-www-claim", None)
+            else:
+                self.state.pop("www_claim", None)
+                self.state.pop("x-ig-www-claim", None)
+            try:
+                self.private.headers["X-IG-WWW-Claim"] = claim
+            except Exception:  # noqa: BLE001
+                pass
+            return claim
+
+        if self._current_user_live_within_ttl():
+            apply_current_claim()
+            if not getattr(self, "_kraken_igt2_refresh_required", False):
+                return
+            # A successful same-account Cookie route is sufficient for this
+            # paired avatar upload/bind. Do not spend another current_user GET
+            # solely to refresh IGT:2 when a verified Cookie credential exists.
+            cookies = self._route_cookie_values()
+            if (cookies.get("sessionid")
+                    and self._cookie_auth_matches_live_user(cookies)):
+                return
         payload = self.get_current_user()
         user = payload.get("user") if isinstance(payload, dict) else None
         if not isinstance(user, dict) or not (user.get("pk") or user.get("username")):
@@ -6255,18 +6305,7 @@ class NativeIosClient:
         # Native IGT:2 sessions may legitimately receive no claim header from
         # current_user. The native fallback "0" is acceptable once the live
         # response has confirmed the account.
-        claim = str(self._current_www_claim() or "0").strip() or "0"
-        self.headers["X-IG-WWW-Claim"] = claim
-        if claim != "0":
-            self.state["www_claim"] = claim
-            self.state.pop("x-ig-www-claim", None)
-        else:
-            self.state.pop("www_claim", None)
-            self.state.pop("x-ig-www-claim", None)
-        try:
-            self.private.headers["X-IG-WWW-Claim"] = claim
-        except Exception:  # noqa: BLE001
-            pass
+        apply_current_claim()
 
     @staticmethod
     def _retry_context_params(num_step_manual_retry: int = 0) -> str:
@@ -6501,16 +6540,30 @@ class NativeIosClient:
                         headers=resume_headers)
         return decode_upload_post(response)
 
-    def _current_user_id_for_cookie_auth(self) -> str:
-        """Return a fresh current_user ID for a cookie-auth identity check."""
-        now = time.time()
+    def _current_user_live_within_ttl(self) -> bool:
+        """Whether this client has a recent account-bound current_user proof."""
+        if not getattr(self, "_kraken_current_user_live", False):
+            return False
         try:
             checked_at = float(getattr(
                 self, "_kraken_current_user_checked_at", 0.0) or 0.0)
         except (TypeError, ValueError):
             checked_at = 0.0
-        if (getattr(self, "_kraken_current_user_live", False)
-                and checked_at > 0 and 0 <= now - checked_at <= 120):
+        age = time.time() - checked_at
+        if checked_at <= 0 or not 0 <= age <= self.CURRENT_USER_LIVE_TTL_SECONDS:
+            return False
+        live_user_id = str(getattr(
+            self, "_kraken_current_user_id", "") or "").strip()
+        expected_user_id = str(
+            getattr(self, "user_id", "")
+            or (getattr(self, "uuids", {}) or {}).get("ds_user_id")
+            or "").strip()
+        return not (live_user_id and expected_user_id
+                    and live_user_id != expected_user_id)
+
+    def _current_user_id_for_cookie_auth(self) -> str:
+        """Return a fresh current_user ID for a cookie-auth identity check."""
+        if self._current_user_live_within_ttl():
             return str(getattr(self, "_kraken_current_user_id", "") or "").strip()
         try:
             payload = self.get_current_user()
@@ -7325,7 +7378,9 @@ class NativeIosClient:
             self._trace_avatar_auth(
                 upload_auth_mode=metadata["auth_mode"],
                 request_cookie_names=metadata["request_cookie_names"],
-                has_sessionid=metadata["has_sessionid"])
+                has_sessionid=metadata["has_sessionid"],
+                event_name="native.avatar_upload_auth",
+                include_bind_fields=False)
         return upload_result
 
     @staticmethod
@@ -7580,9 +7635,12 @@ class NativeIosClient:
                 })
 
         def record_bind_auth():
+            bind_attempted = bool(bind_attempt_metadata)
             observed = (bind_attempt_metadata[-1]
-                        if bind_attempt_metadata else {})
-            bind_auth_mode = str(observed.get("auth_mode") or "unknown")
+                        if bind_attempted else {})
+            bind_auth_mode = str(observed.get("auth_mode") or "").strip().lower()
+            if bind_auth_mode not in {"cookie", "igt2", "bearer", "none"}:
+                bind_auth_mode = "unknown" if bind_attempted else "not_sent"
             matched = bool(
                 upload_auth_mode in {"cookie", "igt2"}
                 and bind_auth_mode in {"cookie", "igt2"}
@@ -7590,6 +7648,7 @@ class NativeIosClient:
             metadata = {
                 "upload_auth_mode": upload_auth_mode or "unknown",
                 "bind_auth_mode": bind_auth_mode,
+                "bind_attempted": bind_attempted,
                 "auth_mode_matched": matched,
                 "request_cookie_names": list(
                     observed.get("request_cookie_names") or []),

@@ -163,6 +163,81 @@ class HttpLogRedactionTests(unittest.TestCase):
         self.assertIn("ig-u-rur=present", detail_line)
         self.assertNotIn(rur_value, detail_line)
 
+    def test_private_device_and_account_headers_are_presence_only(self):
+        headers = {
+            "X-IG-Device-ID": "DEVICE-ID-PRIVATE",
+            "X-IG-Family-Device-ID": "FAMILY-DEVICE-ID-PRIVATE",
+            "X-MID": "MID-PRIVATE",
+            "ig-u-ds-user-id": "DS-USER-ID-PRIVATE",
+        }
+        secrets = tuple(value for value in headers.values())
+        for redact_private_values in (False, True):
+            rendered = http_log._headers_line(
+                headers, redact_private_values=redact_private_values)
+            for secret in secrets:
+                self.assertNotIn(secret, rendered)
+            for name in ("X-IG-Device-ID", "X-IG-Family-Device-ID",
+                         "X-MID", "ig-u-ds-user-id"):
+                self.assertIn(f"{name}=present", rendered)
+
+        request_line = http_log.request_line(
+            "POST", "https://i.instagram.com/rupload_igphoto/ENTITY",
+            headers=headers)
+        for secret in secrets:
+            self.assertNotIn(secret, request_line)
+        self.assertIn("X-Mid=present", request_line)
+
+        detailed = http_log.record(
+            "POST", "https://i.instagram.com/api/v1/accounts/edit_profile/",
+            headers=headers,
+            context={
+                "auth_mode": "igt2",
+                "response_set_header_states": http_log.response_set_header_states(
+                    {"ig-set-u-rur": "RVA,PRIVATE-RUR"}),
+            },
+            force=True)
+        for secret in secrets:
+            self.assertNotIn(secret, detailed)
+        for name in ("X-IG-Device-ID", "X-IG-Family-Device-ID",
+                     "X-MID", "ig-u-ds-user-id"):
+            self.assertIn(f"{name}=present", detailed)
+        self.assertIn("auth_mode=igt2 · response_set_header_states=", detailed)
+
+    def test_403_detail_masks_private_headers_and_keeps_cookie_separator(self):
+        headers = {
+            "X-IG-Device-ID": "DEVICE-403-PRIVATE",
+            "X-IG-Family-Device-ID": "FAMILY-403-PRIVATE",
+            "X-MID": "MID-403-PRIVATE",
+            "ig-u-ds-user-id": "DS-USER-403-PRIVATE",
+            "Cookie": "sessionid=COOKIE-403-PRIVATE",
+        }
+        states = http_log.response_set_header_states({
+            "ig-set-authorization": "Bearer RESPONSE-AUTH-PRIVATE",
+            "ig-set-u-rur": "RVA,RESPONSE-RUR-PRIVATE",
+        })
+        # Reproduce the legacy concatenation that used to make the response
+        # state marker disappear when the detailed line was redacted.
+        error = ('Cookie=[REDACTED]"response_set_header_states":'
+                 + json.dumps(states, separators=(",", ":")))
+        line = http_log.record(
+            "POST", "https://i.instagram.com/api/v1/accounts/edit_profile/",
+            status=403, headers=headers,
+            context={"auth_mode": "igt2", "has_cookie": True,
+                     "response_set_header_states": states},
+            error=error, force=True)
+
+        for secret in (
+                "DEVICE-403-PRIVATE", "FAMILY-403-PRIVATE", "MID-403-PRIVATE",
+                "DS-USER-403-PRIVATE", "COOKIE-403-PRIVATE",
+                "RESPONSE-AUTH-PRIVATE", "RESPONSE-RUR-PRIVATE"):
+            self.assertNotIn(secret, line)
+        for name in ("X-IG-Device-ID", "X-IG-Family-Device-ID",
+                     "X-MID", "ig-u-ds-user-id"):
+            self.assertIn(f"{name}=present", line)
+        self.assertIn("Cookie=[REDACTED] \"response_set_header_states\":", line)
+        self.assertIn("response_set_header_states=", line)
+        self.assertIn("ig-set-u-rur", line)
+
     def test_rupload_params_are_not_cut_by_header_or_store_log_limits(self):
         params = '{"media_type":"1","upload_id":"' + ("UPLOAD-" * 300) + '"}'
         line = http_log.record(
@@ -381,6 +456,7 @@ class HttpLogRedactionTests(unittest.TestCase):
                     account={"username": "http-fallback-test", "platform": "ios"},
                     proxy="http://127.0.0.1:8080")
                 client._kraken_current_user_live = True
+                client._kraken_current_user_checked_at = tls.time.time()
                 client.state["authorization"] = "IGT:2:FALLBACK-TEST"
                 client.headers["Authorization"] = "Bearer IGT:2:FALLBACK-TEST"
                 cookie_values = {
@@ -510,6 +586,7 @@ class HttpLogRedactionTests(unittest.TestCase):
                     account={"username": "http-retry-test", "platform": "ios"},
                     proxy="http://127.0.0.1:8080")
                 client._kraken_current_user_live = True
+                client._kraken_current_user_checked_at = tls.time.time()
                 client.state["authorization"] = "IGT:2:RETRY-TEST"
                 client.headers["Authorization"] = "Bearer IGT:2:RETRY-TEST"
                 client._auth_mode_available = lambda mode, cookie_values=None: (

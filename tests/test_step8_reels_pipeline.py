@@ -1554,11 +1554,10 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(context["request_accept_language"],
                          "en-US,en;q=0.9")
         self.assertEqual(context["request_x_ig_app_id"], "124024574287414")
-        self.assertEqual(context["request_x_ig_device_id"], "IOS-DEVICE-403")
-        self.assertEqual(context["request_x_ig_family_device_id"],
-                         "IOS-FAMILY-403")
-        self.assertEqual(context["request_x_mid"], "MID-403")
-        self.assertEqual(context["request_ig_u_ds_user_id"], "123456")
+        self.assertEqual(context["request_x_ig_device_id"], "present")
+        self.assertEqual(context["request_x_ig_family_device_id"], "present")
+        self.assertEqual(context["request_x_mid"], "present")
+        self.assertEqual(context["request_ig_u_ds_user_id"], "present")
         self.assertEqual(context["request_x_entity_type"], "image/jpeg")
         self.assertEqual(context["request_x_entity_name"], "AVATAR-ENTITY-403")
         self.assertEqual(context["request_x_entity_length"], str(len(b"jpeg-bytes")))
@@ -1572,9 +1571,9 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         for safe_value in (
                 "User-Agent=Instagram", "accept-language=en-US,en;q=0.9",
                 "x-ig-app-id=124024574287414",
-                "x-ig-device-id=IOS-DEVICE-403",
-                "x-ig-family-device-id=IOS-FAMILY-403", "x-mid=MID-403",
-                "ig-u-ds-user-id=123456", "x-entity-type=image/jpeg",
+                "x-ig-device-id=present",
+                "x-ig-family-device-id=present", "x-mid=present",
+                "ig-u-ds-user-id=present", "x-entity-type=image/jpeg",
                 "x-entity-name=AVATAR-ENTITY-403", "offset=0",
                 "x-fb-debug=debug-token-avatar-403",
                 "www-authenticate=Bearer realm=upload",
@@ -1582,7 +1581,8 @@ class Step8ReelsPipelineTests(unittest.TestCase):
                 "x-ig-www-claim=present(masked,len=",
                 "www_claim_kind=hmac", "login_required"):
             self.assertIn(safe_value, joined)
-        for secret in (*secrets, "request-claim-secret-403"):
+        for secret in (*secrets, "request-claim-secret-403",
+                       "IOS-DEVICE-403", "IOS-FAMILY-403", "MID-403", "123456"):
             self.assertNotIn(secret, joined)
         safe_body = diag_call.kwargs["body"]
         self.assertIn("login_required", safe_body)
@@ -1992,6 +1992,9 @@ class Step8ReelsPipelineTests(unittest.TestCase):
                 holder["client"].private.cookies.set(
                     "sessionid", "999999%3Aother-account")
                 holder["client"].private.cookies.set("ds_user_id", "999999")
+                # The server supplied a new identity alongside the failed
+                # upload; require a fresh current_user check before Cookie use.
+                holder["client"]._kraken_current_user_checked_at = 0
                 return FakeResponse(
                     {"message": "login_required", "status": "fail"},
                     status=403,
@@ -2006,9 +2009,8 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         client = make_client(
             responder=responder,
             token=igt2_token({"ds_user_id": "123456"}))
-        # No initial sessionid means the automatic no-cookie caveat starts in
-        # IGT:2; force a fresh identity GET before any Cookie retry.
-        client._kraken_current_user_checked_at = 0
+        # The current_user proof is fresh for the upload; the rejected
+        # response invalidates it before any Cookie retry.
         holder["client"] = client
 
         with self.assertRaises(tls.NativeHttpError):
@@ -2038,6 +2040,7 @@ class Step8ReelsPipelineTests(unittest.TestCase):
                 holder["client"].private.cookies.set(
                     "sessionid", "123456%3Acookie-session")
                 holder["client"].private.cookies.set("ds_user_id", "123456")
+                holder["client"]._kraken_current_user_checked_at = 0
                 return FakeResponse(
                     {"message": "login_required", "status": "fail"},
                     status=403,
@@ -2052,9 +2055,8 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         client = make_client(
             responder=responder,
             token=igt2_token({"ds_user_id": "123456"}))
-        # No initial sessionid means the automatic no-cookie caveat starts in
-        # IGT:2; force a fresh identity GET before any Cookie retry.
-        client._kraken_current_user_checked_at = 0
+        # The current_user proof is fresh for the upload; the rejected
+        # response requires a new check before any Cookie retry.
         holder["client"] = client
 
         with self.assertRaises(tls.NativeHttpError):

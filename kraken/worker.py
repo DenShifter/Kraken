@@ -2447,6 +2447,10 @@ class Runner:
             self._ctx_set("_active_task_step", "current_user")
             check = engine.soft_check() if hasattr(engine, "soft_check") else {"ok": True}
             if check.get("ok") is False:
+                structured_error = getattr(
+                    engine, "_kraken_soft_check_error", None)
+                if isinstance(structured_error, Exception):
+                    raise structured_error
                 raise RuntimeError(check.get("error") or "soft_check не прошёл")
             self._record_task_step(aid, "current_user")
             if not interruptible_wait(random.uniform(3, 7), getattr(engine, "should_stop", None)):
@@ -4473,6 +4477,8 @@ class Runner:
                     if bio_status not in {
                             "updated", "failed", "unconfirmed", "mismatch"}:
                         bio_status = ""
+                    bio_step_emitted = bool(getattr(
+                        engine, "_kraken_bio_update_step_emitted", False))
                     bio_ok = (ok_bio is True
                               and bio_status not in {
                                   "failed", "unconfirmed", "mismatch"})
@@ -4483,23 +4489,27 @@ class Runner:
                             aid, failed_step="bio",
                             error_code=self._profile_failure_code("bio", bio_status),
                             bio_update_status=bio_status)
-                        self.store.step(
-                            aid, "био не обновлено: клиент не подтвердил результат"
-                                 f" · bio_update_status={bio_status}",
-                            stage="profile", level="warn", job_id=jid)
+                        if not bio_step_emitted:
+                            self.store.step(
+                                aid, "био не обновлено: клиент не подтвердил результат"
+                                     f" · bio_update_status={bio_status}",
+                                stage="profile", level="warn", job_id=jid)
                     elif getattr(engine, "_kraken_bio_update_changed", True) is False:
-                        self._record_task_step(aid, "bio")
-                        self._record_task_outcome(aid,
-                                                  bio_update_status="updated")
-                        self.store.step(
-                            aid, "био уже совпадает с текущим",
-                            stage="profile", job_id=jid)
+                        self._record_task_outcome(
+                            aid, completed_steps=["bio"],
+                            bio_update_status="updated")
+                        if not bio_step_emitted:
+                            self.store.step(
+                                aid, "био уже совпадает с текущим",
+                                stage="profile", job_id=jid)
                     else:
-                        self._record_task_step(aid, "bio")
-                        self._record_task_outcome(aid,
-                                                  bio_update_status="updated")
-                        self.store.step(aid, f"био обновлено · {len(text)} симв.",
-                                        stage="profile", job_id=jid)
+                        self._record_task_outcome(
+                            aid, completed_steps=["bio"],
+                            bio_update_status="updated")
+                        if not bio_step_emitted:
+                            self.store.step(
+                                aid, f"био обновлено · {len(text)} симв.",
+                                stage="profile", job_id=jid)
                 except Exception as exc:  # noqa: BLE001
                     self._check_profile_stop(exc)
                     bio_status = str(getattr(

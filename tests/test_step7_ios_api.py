@@ -111,6 +111,7 @@ def make_client(responder=None, cookies=None, account=None):
     client.user_id = "123456"
     # These API form tests model a client after its startup current_user GET.
     client._kraken_current_user_live = True
+    client._kraken_current_user_checked_at = tls.time.time()
     client.headers = tls.CaseInsensitiveDict({
         "Authorization": "Bearer IGT:2:test",
         "X-IG-App-ID": tls.NativeIosClient.APP_ID,
@@ -267,6 +268,9 @@ class Step7IosApiTests(unittest.TestCase):
                 return FakeResponse({"status": "ok"})
 
             client = make_client(responder=responder)
+            # Exercise the expired-proof path: the avatar preflight must refresh
+            # current_user before rupload, then reuse that fresh proof for bind.
+            client._kraken_current_user_checked_at = 0
             engine = ApiEngine.__new__(ApiEngine)
             engine._logged_in = True
             engine.cl = client

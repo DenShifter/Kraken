@@ -86,6 +86,23 @@ def main() -> int:
     # ---------- 2b. выбор движка окна ----------
     print("\n2b. Окно: WebView2 или msedge --app=")
     wsrc = (ROOT / "kraken" / "window.py").read_text(encoding="utf-8")
+    import webview
+    pywebview_root = Path(webview.__file__).resolve().parent
+    pywebview_platforms = pywebview_root / "platforms"
+    window_api_src = (pywebview_root / "window.py").read_text(encoding="utf-8")
+    winforms_src = (pywebview_platforms / "winforms.py").read_text(
+        encoding="utf-8")
+    edgechromium_src = (pywebview_platforms / "edgechromium.py").read_text(
+        encoding="utf-8")
+    chk("pywebview разделяет backend gui и WinForms native window",
+        "self.gui = gui" in window_api_src
+        and "self.native = None" in window_api_src
+        and "self.pywebview_window.native = self" in winforms_src)
+    chk("WebView2 control лежит в native.webview",
+        "self.webview = self.browser.webview" in winforms_src)
+    chk("pywebview release выключает default context menu без override",
+        "settings.AreDefaultContextMenusEnabled = _state['debug']"
+        in edgechromium_src)
     chk("проверка WebView2 Runtime есть", "_webview2_runtime" in wsrc)
     chk("edgechromium включается только при рантайме",
         "_webview2_runtime()" in wsrc and "kwargs[\"gui\"] = \"edgechromium\"" in wsrc)
@@ -96,31 +113,152 @@ def main() -> int:
         "webview_profile" in wsrc)
     chk("title окна — KRAKEN", 'WINDOW_TITLE = "KRAKEN"' in wsrc)
     chk("иконка окна — icon.ico", "icon.ico" in wsrc)
-    chk("WebView2 включает нативное контекстное меню",
-        "AreDefaultContextMenusEnabled = True" in wsrc)
+    chk("WebView2 settings берутся из pywebview native path",
+        all(token in wsrc for token in (
+            'getattr(win, "native", None)', 'getattr(native, "webview", None)',
+            'getattr(control, "CoreWebView2", None)',
+            'getattr(core, "Settings", None)',
+            'getattr(control, "Invoke", None)',
+            "AreDefaultContextMenusEnabled = True")))
+    chk("меню включается после загрузки окна",
+        "_enable_webview2_context_menu(win)" in wsrc
+        and "events.loaded += _on_loaded" in wsrc)
+    chk("pywebview регистрирует Clipboard bridge для WebView2",
+        "js_api=clipboard_api" in wsrc
+        and "clipboard_api._bind_window(win)" in wsrc
+        and "def read_clipboard_text(self)" in wsrc
+        and "def write_clipboard_text(self, text: str)" in wsrc)
     html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
-    chk("выделение разрешено в полях и contenteditable",
-        all(token in html for token in (
-            "input,textarea", '[contenteditable="true"]',
-            "user-select:text")))
-    chk("страница не перехватывает contextmenu",
-        not re.search(r"oncontextmenu\s*=|addEventListener\(\s*['\"]contextmenu",
-                      html, re.I))
+    selectable = (
+        "input,textarea", '[contenteditable="true"]', "user-select:text",
+        "-webkit-user-select:text", ".log", ".term", ".logterm",
+        ".tasklogs", "table", "td", "pre", "code")
+    chk("выделение разрешено в полях, логах и таблицах",
+        all(token in html for token in selectable))
+    context_menu = html.split("/* ================= ГЛОБАЛЬНОЕ КОНТЕКСТНОЕ МЕНЮ ================= */", 1)[1]
+    chk("глобальный обработчик ПКМ делегирован на document",
+        "document.addEventListener('contextmenu',krakenContextOpen,true)" in context_menu
+        and "event.preventDefault()" in context_menu)
+    chk("названия команд меню на русском",
+        all(label in context_menu for label in (
+            "Вырезать", "Копировать", "Вставить", "Выделить всё")))
+    chk("editable получает 4 команды, read-only только Copy/Select All",
+        "const definitions=snapshot.editable?[" in context_menu
+        and "['cut','Вырезать','Ctrl+X',!snapshot.selectedText]" in context_menu
+        and "['paste','Вставить','Ctrl+V',false]" in context_menu
+        and context_menu.count("['copy','Копировать','Ctrl+C',!snapshot.selectedText]") == 2)
+    chk("Cut/Copy отключены без выделения, Select All — без текста",
+        "!snapshot.selectedText" in context_menu
+        and "!krakenContextHasText(snapshot)" in context_menu)
+    chk("вставка заменяет выделение и ставит каретку после вставленного текста",
+        "editor.setRangeText(replacement,start,end,'end')" in context_menu
+        and "editor.setSelectionRange(caret,caret,'none')" in context_menu)
+    chk("вставка посылает bubbling input и change",
+        "new InputEvent('input'" in context_menu
+        and "new Event('change',{bubbles:true})" in context_menu)
+    chk("contenteditable заменяет Range и восстанавливает каретку",
+        "range.deleteContents()" in context_menu
+        and "range.setStartAfter(node)" in context_menu
+        and "selection.addRange(range)" in context_menu)
+    chk("есть Clipboard API, pywebview clipboard bridge и native paste fallback",
+        "navigator.clipboard" in context_menu
+        and "krakenContextPythonClipboard('read_clipboard_text')" in context_menu
+        and "krakenContextTryNativePaste(snapshot)" in context_menu
+        and "clipboardData.getData('text/plain')" in context_menu)
+    chk("меню закрывается вне него, по Esc и при скролле",
+        "document.addEventListener('pointerdown',krakenContextDismissOutside,true)" in context_menu
+        and "event.key==='Escape'" in context_menu
+        and "document.addEventListener('scroll'" in context_menu
+        and "document.addEventListener('wheel'" in context_menu)
+    chk("позиция меню ограничивается viewport",
+        "Math.min(x,viewWidth-rect.width-margin)" in context_menu
+        and "Math.min(y,viewHeight-rect.height-margin)" in context_menu)
+    chk("Ctrl+X/C/V/A не перехватываются обработчиком меню",
+        "Не блокируем Ctrl+X/C/V/A" in context_menu
+        and "event.ctrlKey" not in context_menu
+        and "event.metaKey" not in context_menu)
+    modal = html.split("function showModal(opts){", 1)[1].split(
+        "/* Короткие обёртки", 1)[0]
+    chk("динамические модалки создают обычные редактируемые поля",
+        "document.createElement('div')" in modal
+        and "document.body.appendChild(bg)" in modal
+        and 'id="modal-input" type="text"' in modal
+        and "document.addEventListener('contextmenu',krakenContextOpen,true)" in html)
 
     class _ContextSettings:
-        AreDefaultContextMenusEnabled = False
+        def __init__(self):
+            self.AreDefaultContextMenusEnabled = False
 
-    class _ContextController:
-        Settings = _ContextSettings()
+    class _CoreWebView2:
+        def __init__(self):
+            self.Settings = _ContextSettings()
+
+    class _WebViewControl:
+        def __init__(self):
+            self.CoreWebView2 = _CoreWebView2()
+            self.invoke_count = 0
+
+        def Invoke(self, callback):
+            self.invoke_count += 1
+            callback()
+
+    class _NativeWindow:
+        def __init__(self):
+            self.webview = _WebViewControl()
 
     class _ContextWindow:
-        web_view_controller = _ContextController()
+        def __init__(self):
+            self.native = _NativeWindow()
 
     context_window = _ContextWindow()
-    with patch.object(kwin.sys, "platform", "win32"):
+    fake_system = type("_System", (), {"Action": staticmethod(lambda fn: fn)})
+    with patch.dict(sys.modules, {"System": fake_system}), \
+            patch.object(kwin.sys, "platform", "win32"):
         kwin._enable_webview2_context_menu(context_window)
-    chk("контекстное меню WebView2 реально включается",
-        context_window.web_view_controller.Settings.AreDefaultContextMenusEnabled)
+    chk("настройка меняется через UI-thread Invoke",
+        context_window.native.webview.invoke_count == 1)
+    chk("нативное меню включено на CoreWebView2.Settings",
+        context_window.native.webview.CoreWebView2.Settings
+        .AreDefaultContextMenusEnabled)
+
+    from types import ModuleType
+
+    class _FakeClipboard:
+        text = "из системного буфера"
+
+        @classmethod
+        def GetText(cls):
+            return cls.text
+
+        @classmethod
+        def SetText(cls, value):
+            cls.text = value
+
+        @classmethod
+        def Clear(cls):
+            cls.text = ""
+
+    fake_system = ModuleType("System")
+    fake_system.__path__ = []
+    fake_system.Action = lambda callback: callback
+    fake_windows = ModuleType("System.Windows")
+    fake_windows.__path__ = []
+    fake_forms = ModuleType("System.Windows.Forms")
+    fake_forms.Clipboard = _FakeClipboard
+    clipboard_bridge = kwin._ClipboardBridge()
+    clipboard_bridge._bind_window(context_window)
+    with patch.dict(sys.modules, {
+            "System": fake_system,
+            "System.Windows": fake_windows,
+            "System.Windows.Forms": fake_forms,
+    }), patch.object(kwin.sys, "platform", "win32"):
+        clipboard_text = clipboard_bridge.read_clipboard_text()
+        clipboard_written = clipboard_bridge.write_clipboard_text("новая строка")
+    chk("Clipboard bridge читает Windows clipboard в UI Invoke",
+        clipboard_text == "из системного буфера"
+        and context_window.native.webview.invoke_count == 3)
+    chk("Clipboard bridge записывает текст в clipboard",
+        clipboard_written and _FakeClipboard.text == "новая строка")
 
     # ---------- 3. закрытие окна гасит сервер ----------
     print("\n3. Закрытие окна останавливает сервер")

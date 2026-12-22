@@ -57,49 +57,45 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def write_build_info(version: str) -> Path:
-    """Stamp the exact source revision into the frozen Windows application."""
-    DIST.mkdir(parents=True, exist_ok=True)
-    git_hash = "unknown"
-    tree_state = "unknown"
-    try:
-        head = subprocess.run(
-            ["git", "rev-parse", "--short=12", "HEAD"],
-            cwd=str(ROOT), capture_output=True, text=True, timeout=5,
-            **no_console_kwargs(),
-        )
-        if head.returncode == 0:
-            git_hash = str(head.stdout or "").strip()[:12] or "unknown"
-            status = subprocess.run(
-                ["git", "status", "--porcelain", "--untracked-files=all"],
-                cwd=str(ROOT), capture_output=True, text=True, timeout=5,
-                **no_console_kwargs(),
-            )
-            if status.returncode == 0:
-                tree_state = "dirty" if str(status.stdout or "").strip() else "clean"
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-    metadata = {
-        "git_hash": git_hash,
-        "tree_state": tree_state,
-        "built_at": _now_iso(),
-        "version": str(version),
-    }
-    output = DIST / "kraken_build_info.json"
-    output.write_text(
-        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    return output
-
-
 def read_version() -> str:
     text = (ROOT / "kraken" / "version.py").read_text(encoding="utf-8")
     m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', text)
     if not m:
         fail("не нашёл __version__ в kraken/version.py")
     return m.group(1)
+
+
+def write_build_info(version: str) -> Path:
+    """Write the source revision and build timestamp for the frozen app."""
+    DIST.mkdir(parents=True, exist_ok=True)
+    git_hash = "unknown"
+    tree_state = "unknown"
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"], cwd=str(ROOT),
+            **no_console_kwargs(
+                capture_output=True, text=True, timeout=2, check=False))
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=str(ROOT), **no_console_kwargs(
+                capture_output=True, text=True, timeout=3, check=False))
+        if head.returncode == 0:
+            git_hash = str(head.stdout or "").strip()[:12] or "unknown"
+        if status.returncode == 0:
+            tree_state = "dirty" if str(status.stdout or "").strip() else "clean"
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[WARN] build identity unavailable: {type(exc).__name__}")
+
+    output = DIST / "kraken_build_info.json"
+    metadata = {
+        "git_hash": git_hash,
+        "tree_state": tree_state,
+        "built_at": _now_iso(),
+        "version": str(version or "").strip(),
+    }
+    output.write_text(json.dumps(metadata, ensure_ascii=False, indent=2),
+                      encoding="utf-8")
+    return output
 
 
 def copy_program_files() -> None:
@@ -123,13 +119,12 @@ def copy_program_files() -> None:
         encoding="utf-8")
 
 
-def build_executables() -> None:
+def build_executables(version: str | None = None) -> None:
     import importlib.util
     if importlib.util.find_spec("PyInstaller") is None:
         fail("PyInstaller не установлен: pip install pyinstaller")
+    write_build_info(version or read_version())
     prepare_brand()
-    build_info = write_build_info(read_version())
-    print(f"  build identity: {build_info}")
 
     py = sys.executable
     # --specpath с .spec не сочетается (это опция makespec), поэтому спеки
@@ -207,18 +202,30 @@ def make_installer(version: str) -> Path:
     return out
 
 
+def _release_notes_for_version(text: str, version: str) -> str:
+    """Return only the changelog section matching this build's version."""
+    version = str(version or "").strip().removeprefix("v")
+    if not version:
+        return ""
+    heading = re.compile(
+        rf"(?m)^##\s+v?{re.escape(version)}(?=\s|$)[^\r\n]*(?:\r?\n|$)")
+    match = heading.search(str(text or ""))
+    if match is None:
+        return ""
+    next_heading = re.search(r"(?m)^##\s+v?\d", str(text or "")[match.end():])
+    end = (match.end() + next_heading.start()
+           if next_heading is not None else len(str(text or "")))
+    return str(text or "")[match.start():end].strip()
+
+
 def make_manifest(version: str, installer: Path, portable: Path) -> Path:
     notes_file = BUILD / "release_notes.md"
     notes = ""
     if notes_file.exists():
-        notes = notes_file.read_text(encoding="utf-8").strip()
+        notes = _release_notes_for_version(
+            notes_file.read_text(encoding="utf-8"), version)
     if not notes:
         notes = "Обновление KRAKEN. Подробности — на вкладке «Обновление»."
-
-    # update.json is returned through /api/state and displayed in the install
-    # confirmation. Ship only this release's section, not the full changelog.
-    from kraken.updater import compact_release_notes
-    notes = compact_release_notes(notes, version)
 
     base = f"https://github.com/DenShifter/Kraken/releases/download/v{version}"
     manifest = {
@@ -296,7 +303,7 @@ def run_step(step: str, version: str) -> None:
     # копирует в неё собранный exe, и без папки падает shutil.copy2
     APP.mkdir(parents=True, exist_ok=True)
     if step == "pyinstaller":
-        build_executables()
+        build_executables(version)
     elif step == "files":
         copy_program_files()
     elif step == "zip":
@@ -337,7 +344,7 @@ def main() -> int:
     APP.mkdir(parents=True)
 
     print("\n[1/5] PyInstaller: KRAKEN.exe + KRAKENUpdater.exe")
-    build_executables()
+    build_executables(version)
 
     print("\n[2/5] Program files (web, scripts, docs)")
     copy_program_files()

@@ -2399,6 +2399,7 @@ class Store:
                 return {}
             if jid <= 0:
                 return {}
+        trace_outcome = safe
         with self._lock:
             row = self.conn.execute(
                 "SELECT status, result_json FROM tasks WHERE id = ?", (int(tid),)
@@ -2466,6 +2467,7 @@ class Store:
                             "ig_status"):
                     if safe.get(key) is not None:
                         current[key] = safe[key]
+                trace_outcome = dict(current)
                 accounts.sort(key=lambda item: int(item.get("account_id") or 0))
                 result["account_results"] = accounts
                 result["completed_steps"] = list(dict.fromkeys(
@@ -2487,15 +2489,16 @@ class Store:
             http_log.trace_event(
                 "task.account_outcome", task_id=int(tid),
                 account_id=aid,
-                account_status=safe.get("final_task_status"),
-                failed_step=safe.get("failed_step"),
-                http_status=safe.get("http_status"),
-                error_code=safe.get("error_code"),
-                completed_steps=safe.get("completed_steps", []),
-                skipped_steps=safe.get("skipped_steps", []),
-                avatar_update_status=safe.get("avatar_update_status"),
-                bio_update_status=safe.get("bio_update_status"),
-                ig_status=safe.get("ig_status"))
+                account_status=trace_outcome.get(
+                    "account_status", trace_outcome.get("final_task_status")),
+                failed_step=trace_outcome.get("failed_step"),
+                http_status=trace_outcome.get("http_status"),
+                error_code=trace_outcome.get("error_code"),
+                completed_steps=trace_outcome.get("completed_steps", []),
+                skipped_steps=trace_outcome.get("skipped_steps", []),
+                avatar_update_status=trace_outcome.get("avatar_update_status"),
+                bio_update_status=trace_outcome.get("bio_update_status"),
+                ig_status=trace_outcome.get("ig_status"))
         except Exception:  # noqa: BLE001
             pass
         return result

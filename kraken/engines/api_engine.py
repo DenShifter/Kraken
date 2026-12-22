@@ -1098,12 +1098,35 @@ class ApiEngine(BaseEngine):
 
     def soft_check(self, cl=None) -> dict:
         cl = cl or self.cl
+        self._kraken_soft_check_error = None
         if cl is None:
             return {"ok": False, "user": {}, "error": "клиент не создан"}
+        live_within_ttl = getattr(cl, "_current_user_live_within_ttl", None)
+        if callable(live_within_ttl):
+            try:
+                if live_within_ttl():
+                    cached_user = {}
+                    pk = str(getattr(
+                        cl, "_kraken_current_user_id", "") or "").strip()
+                    username = str(getattr(
+                        cl, "_kraken_current_user_username", "") or "").strip()
+                    if pk:
+                        cached_user["pk"] = pk
+                    if username:
+                        cached_user["username"] = username
+                    if cached_user:
+                        return {"ok": True, "user": cached_user, "error": ""}
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[%s] cached current_user proof skipped: %s",
+                          self.account_name, type(exc).__name__)
         try:
             user = self._validated_current_user(cl)
             return {"ok": True, "user": user, "error": ""}
         except Exception as exc:
+            # Keep the legacy dict response, but preserve the structured
+            # exception for the worker so HTTP status, logout reason, and
+            # ErrorKind are not lost behind a plain RuntimeError.
+            self._kraken_soft_check_error = exc
             return {"ok": False, "user": {}, "error": str(exc)[:200]}
 
     def _apply_uuids(self, cl) -> None:
@@ -1428,6 +1451,8 @@ class ApiEngine(BaseEngine):
             cl._kraken_current_user_live = bool(
                 user.get("pk") or user.get("username"))
             cl._kraken_current_user_id = str(user.get("pk") or "").strip()
+            cl._kraken_current_user_username = str(
+                user.get("username") or "").strip()
             cl._kraken_current_user_checked_at = time.time()
         except Exception:  # noqa: BLE001
             pass
@@ -2874,8 +2899,26 @@ class ApiEngine(BaseEngine):
                         short="auth_mode_fallback_failed: session_expired") from exc
                 raise
             if not result.get("ok"):
-                raise RuntimeError(
+                error = RuntimeError(
                     result.get("error") or "Native iOS не подтвердил смену аватарки")
+                try:
+                    error.avatar_update_status = str(
+                        result.get("avatar_update_status") or "failed").lower()
+                    error.avatar_update_reason = str(
+                        result.get("avatar_update_reason") or "")
+                    status = int(result.get("avatar_update_http_status") or 0)
+                    if 100 <= status <= 599:
+                        error.avatar_update_http_status = status
+                    ig_status = (result.get("ig_status")
+                                 or self._kraken_avatar_ig_status)
+                    if ig_status:
+                        error.avatar_ig_status = ig_status
+                    error._kraken_endpoint = (
+                        "/api/v1/accounts/change_profile_picture/")
+                    error._kraken_request_path = error._kraken_endpoint
+                except (TypeError, ValueError, AttributeError):
+                    pass
+                raise error
         else:
             # Keep simple legacy clients that expose only this convenience
             # method compatible, while still checking a response-bearing
@@ -2985,6 +3028,7 @@ class ApiEngine(BaseEngine):
         requested = ("biography",) if requested_fields is None else requested_fields
         self._kraken_bio_update_status = ""
         self._kraken_bio_update_changed = False
+        self._kraken_bio_update_step_emitted = False
         try:
             result = self._account_edit_with_control_get(
                 requested_fields=requested, biography=bio)
@@ -3037,13 +3081,16 @@ class ApiEngine(BaseEngine):
                 invalidate()
             message = ("bio_update_status=mismatch" if status == "mismatch"
                        else "bio_update_status=unconfirmed")
+            self._kraken_bio_update_step_emitted = True
             self.step(message + " · био не подтверждено", "profile", "warn")
             return False
 
         self.save()
         if isinstance(result, dict) and result.get("skipped"):
+            self._kraken_bio_update_step_emitted = True
             self.step("био уже совпадает с текущим", "profile")
             return True
+        self._kraken_bio_update_step_emitted = True
         self.step(f"био обновлено · {len(bio)} симв.", "profile")
         return True
 

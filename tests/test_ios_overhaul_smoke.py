@@ -419,6 +419,7 @@ def _check_native_client(account: dict) -> None:
         proxy="socks5://user:pass@127.0.0.1:1080")
     # This smoke test focuses on POST serialization after a successful login.
     client._kraken_current_user_live = True
+    client._kraken_current_user_checked_at = tls.time.time()
     try:
         headers = dict(client.headers)
         user_agent = _header(headers, "User-Agent")
@@ -1065,6 +1066,7 @@ def _check_reels_cover_and_202_retry(account: dict) -> None:
         session_file, account=account,
         proxy="socks5://user:pass@127.0.0.1:1080")
     client._kraken_current_user_live = True
+    client._kraken_current_user_checked_at = tls.time.time()
     uid = "UPLOAD-ID-SAME-1"
     uploads: list[tuple] = []
     configure_ids: list[str] = []

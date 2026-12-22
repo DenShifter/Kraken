@@ -313,6 +313,7 @@ def main():
                               proxy="http://u:p@127.0.0.1:8000")
     # This check is scoped to signed-form encoding after successful login.
     cl2._kraken_current_user_live = True
+    cl2._kraken_current_user_checked_at = tls.time.time()
     captured = {}
 
 

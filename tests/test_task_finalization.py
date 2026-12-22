@@ -77,6 +77,76 @@ class TaskFinalizationTests(unittest.TestCase):
         self.assertEqual(result["completed_steps"], ["bio", "publish"])
         self.assertEqual(result["bio_update_status"], "updated")
 
+    def test_avatar_failure_and_bio_success_merge_without_losing_http_issue(self):
+        from kraken import http_log
+
+        tid, jobs = self._task_with_jobs([self.account_a])
+        previous_enabled = http_log.is_trace_enabled()
+        previous_sink = http_log._trace_sink
+        trace_rows = []
+        http_log.set_trace_sink(lambda _level, line, _task_id=None:
+                                trace_rows.append(json.loads(line)))
+        http_log.set_trace_enabled(True)
+        self.addCleanup(http_log.set_trace_sink, previous_sink)
+        self.addCleanup(http_log.set_trace_enabled, previous_enabled)
+
+        avatar_error = RuntimeError("Instagram returned HTTP 200 status=fail")
+        avatar_error.avatar_update_http_status = 200
+        avatar_error.avatar_update_status = "failed"
+        avatar_error.avatar_ig_status = "fail"
+        avatar_metadata = http_log.task_error_metadata(
+            avatar_error, failed_step="change_profile_picture",
+            error_code="avatar_bind_failed")
+        self.assertEqual(avatar_metadata["http_status"], 200)
+
+        self.store.record_task_outcome(
+            tid, self.account_a, account_status="partial_failed",
+            requested_steps=["change_profile_picture", "bio"],
+            failed_step="change_profile_picture",
+            http_status=avatar_metadata["http_status"],
+            error_code=avatar_metadata["error_code"],
+            avatar_update_status=avatar_error.avatar_update_status,
+            ig_status=avatar_error.avatar_ig_status)
+        interim = self.store.record_task_outcome(
+            tid, self.account_a, completed_steps=["bio"],
+            bio_update_status="updated")
+
+        account = interim["account_results"][0]
+        self.assertEqual(account["account_status"], "partial_failed")
+        self.assertEqual(account["failed_step"], "change_profile_picture")
+        self.assertEqual(account["http_status"], 200)
+        self.assertEqual(account["error_code"], "avatar_bind_failed")
+        self.assertEqual(account["avatar_update_status"], "failed")
+        self.assertEqual(account["bio_update_status"], "updated")
+        self.assertEqual(account["ig_status"], "fail")
+        self.assertEqual(account["completed_steps"], ["bio"])
+
+        outcome_traces = [row for row in trace_rows
+                          if row.get("event") == "task.account_outcome"]
+        self.assertEqual(len(outcome_traces), 2)
+        avatar_trace, merged_trace = outcome_traces
+        self.assertEqual(avatar_trace["http_status"], 200)
+        self.assertEqual(avatar_trace["avatar_update_status"], "failed")
+        self.assertEqual(avatar_trace["ig_status"], "fail")
+        self.assertEqual(avatar_trace["bio_update_status"], None)
+        self.assertEqual(merged_trace["account_status"], "partial_failed")
+        self.assertEqual(merged_trace["failed_step"], "change_profile_picture")
+        self.assertEqual(merged_trace["http_status"], 200)
+        self.assertEqual(merged_trace["error_code"], "avatar_bind_failed")
+        self.assertEqual(merged_trace["avatar_update_status"], "failed")
+        self.assertEqual(merged_trace["bio_update_status"], "updated")
+        self.assertEqual(merged_trace["ig_status"], "fail")
+
+        self.store.finish_job(jobs[self.account_a], "published")
+        final = self.store.finalize_task(tid)
+        self.assertEqual(final["final_task_status"], "partial_failed")
+        self.assertEqual(final["http_status"], 200)
+        self.assertEqual(final["error_code"], "avatar_bind_failed")
+        final_account = final["account_results"][0]
+        self.assertEqual(final_account["avatar_update_status"], "failed")
+        self.assertEqual(final_account["bio_update_status"], "updated")
+        self.assertEqual(final_account["completed_steps"], ["bio"])
+
     def test_parallel_run_session_scopes_session_expiry_to_one_account(self):
         tid, jobs = self._task_with_jobs([self.account_a, self.account_b])
         runner = Runner(self.store, Path(self.temp.name) / "runner")

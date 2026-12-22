@@ -251,7 +251,144 @@ class Step5BioSessionAuditTests(unittest.TestCase):
             account_id=acc["id"], limit=100)]
         self.assertTrue(any("аватарка обновлена" in msg for msg in messages),
                         messages)
-        self.assertTrue(any("био обновлено" in msg for msg in messages), messages)
+        self.assertEqual(sum("био обновлено" in msg for msg in messages), 1,
+                         messages)
+
+    def test_profile_worker_does_not_duplicate_engine_bio_step_and_keeps_job_id(self):
+        account = self._account("bio-step-once")
+        preset_id = self.store.add_preset(
+            "bio-step-once", bio_on=1, bio_mode="template",
+            bio_template="bio for {username}")
+        job_id = 77
+        engine = SimpleNamespace(
+            _kraken_bio_update_step_emitted=False,
+            _kraken_bio_update_changed=True,
+            _kraken_bio_update_status="updated")
+        engine.on_step = lambda message, stage="", level="info": \
+            self.store.step(account["id"], message, stage=stage,
+                            job_id=job_id, level=level)
+
+        def change_bio(text, requested_fields=None):
+            self.assertEqual(requested_fields, ("biography",))
+            engine._kraken_bio_update_step_emitted = True
+            engine.on_step(f"био обновлено · {len(text)} симв.", "profile")
+            return True
+
+        engine.change_bio = Mock(side_effect=change_bio)
+        with patch.object(self.runner, "_record_task_outcome") as record_outcome:
+            self.runner._profile_prepare(
+                engine, account, self.store.preset(preset_id), jid=job_id)
+
+        engine.change_bio.assert_called_once()
+        record_outcome.assert_called_once_with(
+            account["id"], completed_steps=["bio"],
+            bio_update_status="updated")
+        rows = self.store.steps(account_id=account["id"], limit=100)
+        messages = [row["message"] for row in rows]
+        bio_rows = [row for row in rows if "био обновлено" in row["message"]]
+        self.assertEqual(len(bio_rows), 1, messages)
+        self.assertEqual(bio_rows[0]["job_id"], job_id)
+
+    def test_unconfirmed_engine_bio_step_is_not_repeated_by_worker(self):
+        account = self._account("bio-unconfirmed-step-once")
+        preset_id = self.store.add_preset(
+            "bio-unconfirmed-step-once", bio_on=1, bio_mode="template",
+            bio_template="requested {username}")
+        client = SimpleNamespace(
+            account_edit=Mock(return_value={
+                "status": "ok", "user": {"biography": "different bio"}}),
+            _invalidate_current_edit_fields_cache=Mock(),
+            _kraken_last_edit_profile_metadata={})
+        engine = ApiEngine.__new__(ApiEngine)
+        engine.cl = client
+        engine._logged_in = True
+        engine.account_name = account["username"]
+        engine.on_step = lambda message, stage="", level="info": \
+            self.store.step(account["id"], message, stage=stage, level=level)
+        engine.save = Mock()
+
+        self.runner._profile_prepare(
+            engine, account, self.store.preset(preset_id), jid=0)
+
+        client.account_edit.assert_called_once()
+        self.assertTrue(engine._kraken_bio_update_step_emitted)
+        messages = [row["message"] for row in self.store.steps(
+            account_id=account["id"], limit=100)]
+        bio_messages = [message for message in messages
+                        if "био" in message.lower()]
+        self.assertEqual(len(bio_messages), 1, messages)
+        self.assertIn("bio_update_status=mismatch", bio_messages[0])
+
+    def test_soft_check_retains_structured_current_user_failure(self):
+        from kraken import http_log
+
+        response = SimpleNamespace(
+            status_code=403, reason="Forbidden",
+            text='{"status":"fail","message":"login_required"}',
+            url="https://i.instagram.com/api/v1/accounts/current_user/",
+            headers={})
+        client = SimpleNamespace(
+            get_current_user=Mock(side_effect=NativeHttpError(response)))
+        engine = ApiEngine.__new__(ApiEngine)
+
+        result = engine.soft_check(client)
+
+        self.assertFalse(result["ok"])
+        self.assertIn("login_required", result["error"])
+        structured_error = engine._kraken_soft_check_error
+        self.assertIsInstance(structured_error, EngineError)
+        self.assertEqual(structured_error.kind, ErrorKind.SESSION)
+        metadata = http_log.task_error_metadata(
+            structured_error, failed_step="current_user")
+        self.assertEqual(metadata["http_status"], 403)
+
+    def test_http_200_avatar_application_failure_keeps_task_diagnostics(self):
+        from kraken import tls
+
+        account = self._account("avatar-http-200-fail")
+        avatar_dir = self.root / "avatar-http-200-fail"
+        avatar_dir.mkdir()
+        avatar = avatar_dir / "avatar.jpg"
+        avatar.write_bytes(b"fake image")
+        task_id = self.store.create_task(0, "avatar HTTP-200 failure", total=1)
+        self.runner._ctx_set("_job_task_id", task_id)
+
+        bind_error = RuntimeError(
+            "Instagram rejected avatar change: request was rejected")
+        bind_error.avatar_update_status = "failed"
+        bind_error.avatar_update_http_status = 200
+        bind_error.avatar_update_reason = "request was rejected"
+        bind_error.avatar_ig_status = "fail"
+        bind_error._kraken_endpoint = (
+            "/api/v1/accounts/change_profile_picture/")
+        client = object.__new__(tls.NativeIosClient)
+        client.private = SimpleNamespace(post=Mock())
+        client.app_id = "test-app"
+        client._kraken_avatar_ig_status = "fail"
+        client.change_profile_picture = Mock(side_effect=bind_error)
+
+        engine = ApiEngine.__new__(ApiEngine)
+        engine._logged_in = True
+        engine.cl = client
+        engine.account_name = account["username"]
+        engine.save = Mock()
+        engine.step = Mock()
+        preset = {
+            "id": 0, "avatar_on": 1, "avatar_folder": str(avatar_dir),
+            "profile_name_on": 0, "bio_on": 0,
+        }
+        with patch("kraken.ios_avatar._image_bytes",
+                   return_value=(b"binary-avatar", "image/jpeg")):
+            self.runner._profile_prepare(engine, account, preset, jid=0)
+
+        result = self.store.task_result(task_id)
+        account_result = result["account_results"][0]
+        self.assertEqual(account_result["http_status"], 200)
+        self.assertEqual(account_result["error_code"], "avatar_update_failed")
+        self.assertEqual(account_result["avatar_update_status"], "failed")
+        self.assertEqual(account_result["ig_status"], "fail")
+        self.assertEqual(account_result["failed_step"], "change_profile_picture")
+        client.change_profile_picture.assert_called_once()
 
     def test_avatar_http_400_continues_remaining_profile_edits(self):
         acc = self._account("avatar-400-profile")

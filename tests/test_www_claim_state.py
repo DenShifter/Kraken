@@ -344,9 +344,7 @@ class WwwClaimStateTests(unittest.TestCase):
 
         client._prepare_avatar_upload()
 
-        self.assertEqual(len(client.private.calls), 1)
-        self.assertEqual(header(client.private.calls[0], "X-IG-WWW-Claim"),
-                         saved)
+        self.assertEqual(client.private.calls, [])
         self.assertEqual(client.state["www_claim"], saved)
         self.assertNotIn("x-ig-www-claim", client.state)
         self.assertEqual(client.headers["X-IG-WWW-Claim"], saved)

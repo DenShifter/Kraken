@@ -552,6 +552,7 @@ def set_profile_picture(client, path: Path, *, token: str = "",
             http_status=200)
         out["avatar_update_status"] = "failed"
         out["avatar_update_reason"] = reason
+        out["avatar_update_http_status"] = 200
         out["error"] = f"Instagram отказал: {reason}"
         say(f"⚠️ аватарка не установлена: {reason[:160]}", "warn")
         return out
@@ -591,6 +592,7 @@ def set_profile_picture(client, path: Path, *, token: str = "",
             http_status=200)
         out["avatar_update_status"] = "failed"
         out["avatar_update_reason"] = reason
+        out["avatar_update_http_status"] = status_code
         out["error"] = f"Instagram отказал: {reason}"
         say(f"⚠️ аватарка не установлена: {reason[:160]}", "warn")
         return out

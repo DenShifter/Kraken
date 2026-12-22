@@ -112,6 +112,11 @@ def make_client(responder, *, locale="en_GB", claim="0"):
     client.private.headers.update(client.headers)
     client._on_state_update = Mock()
     client._save_state = Mock()
+    client._kraken_current_user_live = False
+    client._kraken_current_user_id = ""
+    client._kraken_current_user_username = ""
+    client._kraken_current_user_checked_at = tls.time.time()
+    client._kraken_igt2_refresh_required = False
     return client
 
 
@@ -170,6 +175,129 @@ class IosAvatarRegressionTests(unittest.TestCase):
             self.assertEqual(
                 [call.kwargs.get("auth_mode")
                  for call in upload_post.call_args_list], ["igt2", "igt2"])
+
+    def test_native_multipart_avatar_wire_order_headers_and_optional_csrf(self):
+        client = make_client(lambda method, url, _kwargs: self.fail(
+            f"unexpected request: {method} {url}"))
+        client.private.cookies.set("csrftoken", "CSRF-PRIVATE-TOKEN")
+        captured = []
+        client.request = Mock(side_effect=lambda *args, **kwargs: (
+            captured.append((args, kwargs)) or FakeResponse()))
+        jpeg = b"JPEG-BYTES-PRIVATE"
+
+        client._send_native_avatar_multipart(jpeg, auth_mode="igt2")
+        args, kwargs = captured[-1]
+        body = kwargs["data"]
+        content_type = kwargs["headers"]["Content-Type"]
+        boundary = content_type.split("boundary=", 1)[1]
+        expected = b"".join((
+            f"--{boundary}\r\n".encode("ascii"),
+            b'Content-Disposition: form-data; name="_uid"\r\n\r\n',
+            b"123456\r\n",
+            f"--{boundary}\r\n".encode("ascii"),
+            b'Content-Disposition: form-data; name="_uuid"\r\n\r\n',
+            b"DEVICE-1\r\n",
+            f"--{boundary}\r\n".encode("ascii"),
+            b'Content-Disposition: form-data; name="device_id"\r\n\r\n',
+            b"PHONE-1\r\n",
+            f"--{boundary}\r\n".encode("ascii"),
+            b'Content-Disposition: form-data; name="_csrftoken"\r\n\r\n',
+            b"CSRF-PRIVATE-TOKEN\r\n",
+            f"--{boundary}\r\n".encode("ascii"),
+            b'Content-Disposition: form-data; name="profile_pic"; '
+            b'filename="profile_pic.jpg"\r\n',
+            b"Content-Type: image/jpeg\r\n\r\n",
+            jpeg, b"\r\n",
+            f"--{boundary}--\r\n".encode("ascii"),
+        ))
+        self.assertEqual(args[:2], (
+            "POST", "/api/v1/accounts/change_profile_picture/"))
+        self.assertEqual(body, expected)
+        self.assertEqual(kwargs["_kraken_auth_mode"], "igt2")
+        shape = http_log._request_body_shape(
+            data=body, headers=kwargs["headers"])
+        self.assertEqual(shape["multipart_part_names"], [
+            "_uid", "_uuid", "device_id", "_csrftoken", "profile_pic"])
+        self.assertEqual(shape["multipart_file_content_type"], "image/jpeg")
+        self.assertNotIn("CSRF-PRIVATE-TOKEN", json.dumps(shape))
+        self.assertNotIn("JPEG-BYTES-PRIVATE", json.dumps(shape))
+
+        client.private.cookies.delete("csrftoken")
+        client._send_native_avatar_multipart(jpeg, auth_mode="igt2")
+        _, no_csrf_kwargs = captured[-1]
+        no_csrf_shape = http_log._request_body_shape(
+            data=no_csrf_kwargs["data"], headers=no_csrf_kwargs["headers"])
+        self.assertEqual(no_csrf_shape["multipart_part_names"], [
+            "_uid", "_uuid", "device_id", "profile_pic"])
+
+    def test_avatar_auth_trace_reports_not_sent_instead_of_unknown(self):
+        client = make_client(lambda method, url, _kwargs: self.fail(
+            f"unexpected request: {method} {url}"))
+        client.upload_avatar = Mock(return_value={"status": "ok"})
+        client._call_with_auth_fallback = Mock(
+            side_effect=RuntimeError("avatar bind preflight failed"))
+        old_enabled = http_log.is_trace_enabled()
+        old_sink = http_log._trace_sink
+        records = []
+        http_log.set_trace_enabled(True)
+        http_log.set_trace_sink(lambda _level, line, _task_id=None:
+                                records.append(line))
+        self.addCleanup(http_log.set_trace_enabled, old_enabled)
+        self.addCleanup(http_log.set_trace_sink, old_sink)
+
+        with patch("kraken.tls.time.sleep", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "preflight failed"):
+                client.change_profile_picture(b"binary-jpeg", "NOT-SENT-ID")
+
+        avatar_auth = next(json.loads(line) for line in records
+                           if json.loads(line).get("event") == "native.avatar_auth")
+        self.assertEqual(avatar_auth["bind_auth_mode"], "not_sent")
+        self.assertFalse(avatar_auth["bind_attempted"])
+        self.assertFalse(avatar_auth["auth_mode_matched"])
+
+    def test_avatar_preflight_reuses_live_current_user_within_ttl(self):
+        def respond(method, url, _kwargs):
+            if method == "GET" and "current_user" in url:
+                return FakeResponse({"status": "ok", "user": {
+                    "pk": "123456", "username": "avatar_user"}})
+            self.fail(f"unexpected request: {method} {url}")
+
+        client = make_client(respond)
+        client._kraken_current_user_live = True
+        client._kraken_current_user_id = "123456"
+        client._kraken_current_user_username = "avatar_user"
+        client._kraken_current_user_checked_at = tls.time.time()
+        client._kraken_igt2_refresh_required = False
+
+        client._prepare_avatar_upload()
+        self.assertEqual(client.private.calls, [])
+
+        # An aged proof still triggers one mocked refresh; the TTL is not an
+        # indefinite authorization cache.
+        client._kraken_current_user_checked_at = (
+            tls.time.time() - client.CURRENT_USER_LIVE_TTL_SECONDS - 1)
+        client._prepare_avatar_upload()
+        self.assertEqual(len(client.private.calls), 1)
+        self.assertIn("current_user/?edit=true", client.private.calls[0]["url"])
+
+    def test_soft_check_reuses_fresh_native_current_user_proof(self):
+        client = make_client(lambda method, url, _kwargs: self.fail(
+            f"unexpected request: {method} {url}"))
+        client._kraken_current_user_live = True
+        client._kraken_current_user_id = "123456"
+        client._kraken_current_user_username = "avatar_user"
+        client._kraken_current_user_checked_at = tls.time.time()
+        engine = ApiEngine.__new__(ApiEngine)
+        engine.cl = client
+        engine._kraken_soft_check_error = None
+
+        result = engine.soft_check()
+
+        self.assertEqual(result, {"ok": True,
+                                  "user": {"pk": "123456",
+                                           "username": "avatar_user"},
+                                  "error": ""})
+        self.assertEqual(client.private.calls, [])
 
     def test_cookie_preflight_refreshes_claim_and_rur_before_avatar_posts(self):
         fresh_claim = "hmac.avatar-live-claim"

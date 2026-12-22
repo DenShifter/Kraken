@@ -10,6 +10,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlencode
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -210,6 +211,8 @@ class HttpTraceTests(unittest.TestCase):
                 "Cookie": "sessionid=COOKIE-SECRET; csrftoken=CSRF-SECRET",
                 "ig-u-ds-user-id": "ACCOUNT-PRIVATE-ID",
                 "X-MID": "MID-PRIVATE-ID",
+                "X-IG-Device-ID": "DEVICE-PRIVATE-ID",
+                "X-IG-Family-Device-ID": "FAMILY-DEVICE-PRIVATE-ID",
                 "Content-Type": "application/json",
                 "X-Instagram-Rupload-Params": json.dumps(
                     params, separators=(",", ":")),
@@ -225,6 +228,10 @@ class HttpTraceTests(unittest.TestCase):
         self.assertEqual(row["request_id"], "trace-request-42")
         self.assertEqual(row["auth_mode"], "igt2")
         self.assertEqual(row["request_cookie_names"], ["csrftoken", "sessionid"])
+        self.assertEqual(row["request_header_values"]["x-ig-device-id"],
+                         "present")
+        self.assertEqual(
+            row["request_header_values"]["x-ig-family-device-id"], "present")
         self.assertTrue(row["wire_cookie_header_present"])
         self.assertEqual(row["wire_cookie_names"], ["csrftoken", "sessionid"])
         self.assertEqual(row["jar_cookie_names"], [])
@@ -235,7 +242,9 @@ class HttpTraceTests(unittest.TestCase):
         self.assertEqual(row["xsharing_user_ids_count"], 1)
         self.assertIn("/users/[REDACTED]/", row["url"])
         for secret in ("AUTH-SECRET", "COOKIE-SECRET", "CSRF-SECRET",
-                       "ACCOUNT-PRIVATE-ID", "MID-PRIVATE-ID", "private_user",
+                       "ACCOUNT-PRIVATE-ID", "MID-PRIVATE-ID",
+                       "DEVICE-PRIVATE-ID", "FAMILY-DEVICE-PRIVATE-ID",
+                       "private_user",
                        "private@example.test", "private biography",
                        "PERSONAL-USER-ID", "778899",
                        "URL-API-KEY-SECRET"):
@@ -451,6 +460,36 @@ class HttpTraceTests(unittest.TestCase):
                 "is_blocked": False,
                 "is_daily_limit_blocking": 1,
                 "is_restricted_by_viewer": "true",
+                "has_anonymous_profile_picture": True,
+                "is_business": True,
+                "is_private": 0,
+                "is_verified": 1,
+                "is_verified_by_mv4b": True,
+                "has_legacy_bb_pending_profile_picture_update": "true",
+                "has_mv4b_pending_profile_picture_update": False,
+                "is_mv4b_biz_asset_profile_locked": True,
+                "is_mv4b_max_profile_edit_reached": False,
+                "is_mv4b_application_matured_for_profile_edit": "true",
+                "account_type": 2,
+                "timezone_offset": -21600,
+                "timezone_name": "Europe/Belgrade",
+                "last_seen_timezone": "Europe/Belgrade",
+                "profile_edit_params": {
+                    "biography": "profile bio must not be logged",
+                    "email": "profile@example.test",
+                    "has_anonymous_profile_picture": True,
+                    "is_business": True,
+                    "is_private": False,
+                    "is_verified_by_mv4b": "true",
+                    "has_legacy_bb_pending_profile_picture_update": 1,
+                    "has_mv4b_pending_profile_picture_update": False,
+                    "is_mv4b_biz_asset_profile_locked": True,
+                    "is_mv4b_max_profile_edit_reached": False,
+                    "is_mv4b_application_matured_for_profile_edit": 1,
+                    "account_type": 2,
+                    "last_seen_timezone": "Europe/Belgrade",
+                    "private_internal_flag": "secret-value",
+                },
                 "unrelated_internal_flag": "private-value",
             },
         }
@@ -466,9 +505,114 @@ class HttpTraceTests(unittest.TestCase):
             "is_blocked": False,
             "is_daily_limit_blocking": True,
             "is_restricted_by_viewer": True,
+            "has_anonymous_profile_picture": True,
+            "is_business": True,
+            "is_private": False,
+            "is_verified": True,
+            "is_verified_by_mv4b": True,
+            "has_legacy_bb_pending_profile_picture_update": True,
+            "has_mv4b_pending_profile_picture_update": False,
+            "is_mv4b_biz_asset_profile_locked": True,
+            "is_mv4b_max_profile_edit_reached": False,
+            "is_mv4b_application_matured_for_profile_edit": True,
+            "account_type": 2,
+            "timezone_offset": -21600,
+            "timezone_name": "Europe/Belgrade",
+            "last_seen_timezone": "Europe/Belgrade",
         })
-        for private_value in ("CURRENT-USER-PRIVATE", "private-user-name",
-                              "private-user@example.test", "private-value"):
+        self.assertEqual(summary["profile_edit_params"], {
+            "keys": [
+                "account_type", "biography", "email",
+                "has_anonymous_profile_picture",
+                "has_legacy_bb_pending_profile_picture_update",
+                "has_mv4b_pending_profile_picture_update",
+                "is_business", "is_mv4b_application_matured_for_profile_edit",
+                "is_mv4b_biz_asset_profile_locked",
+                "is_mv4b_max_profile_edit_reached", "is_private",
+                "is_verified_by_mv4b", "last_seen_timezone",
+            ],
+            "boolean_values": [
+                {"key": "has_anonymous_profile_picture", "value": True},
+                {"key": "has_legacy_bb_pending_profile_picture_update",
+                 "value": True},
+                {"key": "has_mv4b_pending_profile_picture_update",
+                 "value": False},
+                {"key": "is_business", "value": True},
+                {"key": "is_mv4b_application_matured_for_profile_edit",
+                 "value": True},
+                {"key": "is_mv4b_biz_asset_profile_locked", "value": True},
+                {"key": "is_mv4b_max_profile_edit_reached", "value": False},
+                {"key": "is_private", "value": False},
+                {"key": "is_verified_by_mv4b", "value": True},
+            ],
+        })
+        for private_value in (
+                "CURRENT-USER-PRIVATE", "private-user-name",
+                "private-user@example.test", "private-value",
+                "profile bio must not be logged", "profile@example.test",
+                "secret-value", "private_internal_flag"):
+            self.assertNotIn(private_value, line)
+
+    def test_signed_body_trace_distinguishes_boolean_from_string_scalar(self):
+        http_log.set_trace_enabled(True)
+        endpoint = "https://i.instagram.com/api/v1/accounts/change_profile_picture/"
+
+        for use_fbuploader, expected_type in ((True, "boolean"),
+                                             ("true", "string")):
+            signed = "SIGNATURE." + json.dumps(
+                {"upload_id": "UPLOAD-TRACE",
+                 "use_fbuploader": use_fbuploader}, separators=(",", ":"))
+            body = urlencode({"signed_body": signed})
+            line = http_log.trace_http_request(
+                "POST", endpoint,
+                headers={"Content-Type":
+                         "application/x-www-form-urlencoded; charset=UTF-8"},
+                data=body)
+            row = json.loads(line)
+            self.assertEqual(
+                row["request_body_safe_values"]["use_fbuploader"], "true")
+            self.assertEqual(
+                row["request_body_safe_value_types"]["use_fbuploader"],
+                expected_type)
+
+    def test_multipart_trace_keeps_only_part_names_and_file_mime(self):
+        http_log.set_trace_enabled(True)
+        boundary = "BOUNDARY-AVATAR-TRACE"
+        body = b"".join((
+            f"--{boundary}\r\n".encode(),
+            b'Content-Disposition: form-data; name="_uid"\r\n\r\n',
+            b"123456-PRIVATE-UID\r\n",
+            f"--{boundary}\r\n".encode(),
+            b'Content-Disposition: form-data; name="_uuid"\r\n\r\n',
+            b"DEVICE-PRIVATE-UUID\r\n",
+            f"--{boundary}\r\n".encode(),
+            b'Content-Disposition: form-data; name="device_id"\r\n\r\n',
+            b"PHONE-PRIVATE-ID\r\n",
+            f"--{boundary}\r\n".encode(),
+            b'Content-Disposition: form-data; name="profile_pic"; '
+            b'filename="private-avatar.jpg"\r\n'
+            b"Content-Type: image/jpeg\r\n\r\n",
+            b"JPEG-PHOTO-BYTES-PRIVATE\r\n",
+            f"--{boundary}\r\n".encode(),
+            b'Content-Disposition: form-data; name="private_internal_field"\r\n\r\n',
+            b"MULTIPART-FIELD-NAME-SECRET\r\n",
+            f"--{boundary}--\r\n".encode(),
+        ))
+        line = http_log.trace_http_request(
+            "POST",
+            "https://i.instagram.com/api/v1/accounts/change_profile_picture/",
+            headers={"Content-Type":
+                     f"multipart/form-data; boundary={boundary}"},
+            data=body)
+        row = json.loads(line)
+        self.assertEqual(row["multipart_part_names"], [
+            "_uid", "_uuid", "device_id", "profile_pic"])
+        self.assertEqual(row["multipart_file_content_type"], "image/jpeg")
+        for private_value in (
+                "123456-PRIVATE-UID", "DEVICE-PRIVATE-UUID",
+                "PHONE-PRIVATE-ID", "private-avatar.jpg",
+                "JPEG-PHOTO-BYTES-PRIVATE", "private_internal_field",
+                "MULTIPART-FIELD-NAME-SECRET"):
             self.assertNotIn(private_value, line)
 
     def test_success_json_is_schema_only_and_error_body_is_full_masked(self):

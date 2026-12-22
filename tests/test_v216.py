@@ -110,6 +110,7 @@ def make_client(tmp, account_extra=None, state=None):
     # Wire-shape checks begin after the login/current_user preflight. The
     # separate Step 8 regression test exercises the required first-POST GET.
     client._kraken_current_user_live = True
+    client._kraken_current_user_checked_at = tls.time.time()
     return client
 
 

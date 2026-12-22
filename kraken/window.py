@@ -187,10 +187,15 @@ def _inject_select_css(win=None) -> None:
 
 def _enable_webview2_context_menu(win=None) -> None:
     """
-    Включить контекстное меню на уровне WebView2 (pythonnet, только Windows).
+    Включить нативное меню WebView2 (pythonnet, только Windows).
 
-    Любая ошибка — не повод падать: страница уже получила CSS с
-    ``user-select:text``, а копирование работает и через Ctrl+C.
+    pywebview ``Window.gui`` — это модуль backend; WinForms-окно хранится в
+    ``Window.native``, WebView2-контрол — в ``native.webview``, настройки — в
+    ``CoreWebView2.Settings``.
+    EdgeChromium backend pywebview связывает это меню с ``debug`` (в релизе
+    выключено), поэтому переопределяем настройку после события ``loaded``,
+    когда CoreWebView2 уже создан. События pywebview вызываются из рабочего
+    потока, поэтому setter выполняется через WinForms ``Control.Invoke``.
     """
     if not sys.platform.startswith("win"):
         return
@@ -198,12 +203,73 @@ def _enable_webview2_context_menu(win=None) -> None:
     if win is None:
         return
     try:
-        settings = win.web_view_controller.Settings
-        settings.AreDefaultContextMenusEnabled = True
+        native = getattr(win, "native", None)
+        control = getattr(native, "webview", None)
+
+        def enable():
+            core = getattr(control, "CoreWebView2", None)
+            settings = getattr(core, "Settings", None)
+            if settings is None:
+                raise RuntimeError("CoreWebView2.Settings ещё не доступен")
+            settings.AreDefaultContextMenusEnabled = True
+
+        invoke = (getattr(control, "Invoke", None)
+                  or getattr(native, "Invoke", None))
+        if callable(invoke):
+            # pywebview's `events.loaded` callback runs on a worker thread;
+            # WebView2 properties must be mutated on the WinForms UI thread.
+            from System import Action
+            invoke(Action(enable))
+        else:
+            raise RuntimeError("WinForms Control.Invoke ещё не доступен")
     except Exception as exc:  # noqa: BLE001
-        # pythonnet не поднялся или контроллёр ещё не готов — не ломаем окно;
-        # WebView2 по умолчанию показывает меню, а CSS сохраняет выделение.
+        # Отдельные renderer/fallback-окна могут не иметь WebView2 API.
+        # Не ломаем окно; в обычном Edge --app нативное меню включено само.
         log.debug("WebView2 default context menu не удалось включить: %s", exc)
+
+
+class _ClipboardBridge:
+    """Windows Clipboard bridge for WebView2 clipboard-permission fallbacks."""
+
+    def __init__(self) -> None:
+        self._window = None
+
+    def _bind_window(self, win) -> None:
+        self._window = win
+
+    def _on_ui_thread(self, callback):
+        if not sys.platform.startswith("win"):
+            raise RuntimeError("Системный буфер pywebview доступен только в Windows")
+        native = getattr(self._window, "native", None)
+        control = getattr(native, "webview", None)
+        invoke = (getattr(control, "Invoke", None)
+                  or getattr(native, "Invoke", None))
+        if not callable(invoke):
+            raise RuntimeError("WinForms UI thread ещё не доступен")
+        from System import Action
+        result = []
+        invoke(Action(lambda: result.append(callback())))
+        return result[0] if result else None
+
+    def read_clipboard_text(self) -> str:
+        """Read plain text from the Windows clipboard on the WinForms STA thread."""
+        from System.Windows.Forms import Clipboard
+        value = self._on_ui_thread(lambda: Clipboard.GetText())
+        return str(value or "")
+
+    def write_clipboard_text(self, text: str) -> bool:
+        """Write plain text to the Windows clipboard on the WinForms STA thread."""
+        from System.Windows.Forms import Clipboard
+        value = str(text or "")
+
+        def write():
+            if value:
+                Clipboard.SetText(value)
+            else:
+                Clipboard.Clear()
+            return True
+
+        return bool(self._on_ui_thread(write))
 
 
 def _active_window():
@@ -244,6 +310,7 @@ def open_pywebview(url: str, text_select: bool = True) -> bool:
         profile = profile_dir()
         profile.mkdir(parents=True, exist_ok=True)
 
+        clipboard_api = _ClipboardBridge()
         win = webview.create_window(
             WINDOW_TITLE,
             url=url,
@@ -253,7 +320,9 @@ def open_pywebview(url: str, text_select: bool = True) -> bool:
             resizable=True,
             confirm_close=False,
             background_color="#0E0F14",
+            js_api=clipboard_api,
         )
+        clipboard_api._bind_window(win)
         if text_select:
             _arm_text_select(win)
         # storage_path — куда WebView2 кладёт профиль; без него pywebview

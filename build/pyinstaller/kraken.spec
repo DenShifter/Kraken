@@ -26,7 +26,8 @@ sys.path.insert(0, ROOT)
 datas, binaries, hiddenimports = collect_all("kraken")
 
 # Exact source revision and release build timestamp are included in the frozen
-# copy so worker logs identify which installed folder started a job.
+# copy so worker logs identify which installed folder started a job. The file
+# is generated immediately before this PyInstaller invocation.
 BUILD_INFO = os.path.join(ROOT, "build", "dist", "kraken_build_info.json")
 if os.path.isfile(BUILD_INFO):
     datas.append((BUILD_INFO, "."))

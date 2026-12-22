@@ -726,6 +726,12 @@ class AuthModeFallbackTests(unittest.TestCase):
         self.assertEqual(trace_row["bind_auth_mode"], "cookie")
         self.assertTrue(trace_row["auth_mode_matched"])
         self.assertTrue(trace_row["has_sessionid"])
+        upload_trace = next(json.loads(line) for line in records
+                            if json.loads(line).get("event")
+                            == "native.avatar_upload_auth")
+        self.assertEqual(upload_trace["upload_auth_mode"], "cookie")
+        self.assertNotIn("bind_auth_mode", upload_trace)
+        self.assertNotIn("auth_mode_matched", upload_trace)
         trace_text = "\n".join(records)
         self.assertNotIn(SESSIONID, trace_text)
         self.assertNotIn("profile-session-cookie", trace_text)
@@ -895,6 +901,7 @@ class AuthModeFallbackTests(unittest.TestCase):
         client, private, _account_id, _token, _session_file = self._make_client(
             respond, with_sessionid=False, name="bool-wire")
         client._kraken_current_user_live = True
+        client._kraken_current_user_checked_at = tls.time.time()
         client.request(
             "POST", "/api/v1/form-test/",
             data={"use_fbuploader": True, "source_type": False},
@@ -1287,8 +1294,10 @@ class AuthModeFallbackTests(unittest.TestCase):
                       "first_name", "full_name", "external_url", "biography"):
             self.assertNotIn(field, payload)
         self.assertEqual(engine._kraken_bio_update_status, "updated")
+        self.assertTrue(engine._kraken_bio_update_step_emitted)
         engine.save.assert_called_once_with()
-        self.assertTrue(any("био обновлено" in step[0] for step in steps))
+        self.assertEqual(sum("био обновлено" in step[0] for step in steps), 1,
+                         steps)
 
         post_call = private.calls[-1]
         wire_request_row = json.loads(http_log.trace_http_request(
