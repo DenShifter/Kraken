@@ -286,7 +286,7 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertIs(sidecar["children_metadata"][0][
             "allow_full_aspect_ratio"], True)
 
-    def test_reels_auth_routing_uses_cookie_for_rupload_and_igt2_for_configure(self):
+    def test_reels_auth_routing_prefers_igt2_for_all_native_steps(self):
         client = make_client(cookies={
             "sessionid": "123456%3Areels-cookie",
             "ds_user_id": "123456",
@@ -306,19 +306,19 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         cover = next(row for row in calls if "/rupload_igphoto/" in row["url"])
         configure = next(row for row in calls
                          if "/media/configure_to_clips/" in row["url"])
-        for upload in (video, cover):
-            self.assertIn("sessionid=123456%3Areels-cookie",
-                          header(upload, "Cookie"))
-            self.assertEqual(header(upload, "Authorization"), "")
-            self.assertEqual(upload["cookies_at_request"], {})
+        technical_cookies = {"csrftoken", "ds_user_id", "mid"}
+        for request in (video, cover, configure):
+            self.assertTrue(header(request, "Authorization").startswith(
+                "Bearer IGT:2:"))
+            self.assertFalse(header(request, "Cookie"))
+            self.assertNotIn("sessionid", request["cookies_at_request"])
+            self.assertEqual(set(request["cookies_at_request"]),
+                             technical_cookies)
         video_params = json.loads(
             header(video, "X-Instagram-Rupload-Params"))
         self.assertEqual(video_params["is_unified_video"], "1")
-        self.assertTrue(header(configure, "Authorization").startswith(
-            "Bearer IGT:2:"))
-        self.assertEqual(header(configure, "Cookie"), "")
-        self.assertEqual(configure["cookies_at_request"], {})
-
+        self.assertFalse(client._kraken_last_request_auth_metadata[
+            "has_sessionid"])
     def test_initial_rupload_cookie_requires_matching_live_identity(self):
         def responder(method, url, _kwargs):
             if method == "GET":
@@ -375,7 +375,9 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertTrue(header(opaque_upload, "Authorization").startswith(
             "Bearer IGT:2:"))
         self.assertEqual(header(opaque_upload, "Cookie"), "")
-        self.assertEqual(opaque_upload["cookies_at_request"], {})
+        self.assertEqual(opaque_upload["cookies_at_request"],
+                         {"ds_user_id": "123456"})
+        self.assertNotIn("sessionid", opaque_upload["cookies_at_request"])
 
         explicit = make_client(
             responder=lambda *_: FakeResponse({"status": "ok"}),
@@ -436,7 +438,9 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertTrue(header(configure, "Authorization").startswith(
             "Bearer IGT:2:"))
         self.assertEqual(header(configure, "Cookie"), "")
-        self.assertEqual(configure["cookies_at_request"], {})
+        self.assertEqual(configure["cookies_at_request"], {
+            "csrftoken": "jar-csrf", "mid": "jar-mid"})
+        self.assertNotIn("sessionid", configure["cookies_at_request"])
         log_output = "\n".join(captured.output)
         self.assertIn("HTTP 200", log_output)
         self.assertIn(f"upload_id={upload_id}", log_output)
@@ -497,6 +501,14 @@ class Step8ReelsPipelineTests(unittest.TestCase):
             return FakeResponse(payload, status=status)
 
         client = make_client(responder=responder)
+        client._kraken_egress_locale_profile = {
+            "resolved_timezone": "America/Los_Angeles",
+            "resolved_timezone_offset": -28800,
+            "timezone_source": "proxy_geo",
+        }
+        # A stale zero in restored state must never win over the resolved task
+        # profile while configure_to_clips is retried and headers are rebuilt.
+        client.state["timezone_offset"] = "0"
         with patch.object(ios_upload.time, "sleep") as sleep:
             result = ios_upload.publish_reels(
                 client, video_bytes=b"one-video-upload",
@@ -519,6 +531,10 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual([json.loads(signed_payload(row)["retry_context"])
                           ["num_step_manual_retry"] for row in configure_calls],
                          [0, 1, 2, 3])
+        self.assertEqual([signed_payload(row)["timezone_offset"]
+                          for row in configure_calls], ["-28800"] * 4)
+        self.assertEqual([header(row, "X-IG-Timezone-Offset")
+                          for row in configure_calls], ["-28800"] * 4)
         self.assertEqual([call.args[0] for call in sleep.call_args_list],
                          [6.0, 10.0, 15.0])
 
@@ -574,7 +590,7 @@ class Step8ReelsPipelineTests(unittest.TestCase):
             self.assertEqual(raised.exception.kind, ErrorKind.THROTTLE)
             self.assertFalse(raised.exception.retryable)
             prepare.assert_called_once()
-            engine.check_session.assert_called_once()
+            engine.check_session.assert_not_called()
             engine.save.assert_not_called()
 
             calls = client.private.calls
@@ -647,8 +663,14 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertEqual(
             [json.loads(signed_payload(row)["retry_context"])
              ["num_step_manual_retry"] for row in configure_calls], [0, 1])
-        self.assertEqual(configure_calls[0]["cookies_at_request"], {})
-        self.assertEqual(configure_calls[1]["cookies_at_request"], {})
+        expected_native_cookies = {
+            "csrftoken": "csrf-control", "mid": "control-mid"}
+        self.assertEqual(configure_calls[0]["cookies_at_request"],
+                         expected_native_cookies)
+        self.assertEqual(configure_calls[1]["cookies_at_request"],
+                         expected_native_cookies)
+        for row in configure_calls:
+            self.assertNotIn("sessionid", row["cookies_at_request"])
         self.assertEqual(header(configure_calls[1], "Cookie"), "")
         self.assertTrue(header(configure_calls[1], "Authorization").startswith(
             "Bearer IGT:2:"))
@@ -942,53 +964,54 @@ class Step8ReelsPipelineTests(unittest.TestCase):
             ios_session.decode_token(decoded_dump["token"])["sessionid"],
             "123456:dump-session")
 
-    def test_sessionid_presence_requires_a_decodable_igt2_token(self):
+    def test_sessionid_allowlist_excludes_auth_cookie(self):
         client = make_client(token="Bearer IGT:2:not-base64-json")
         self.assertFalse(client._has_sessionid_in_token_or_sources())
-        self.assertIn("sessionid", client._native_cookie_allowlist())
-
-    def test_media_rupload_defaults_to_cookie_and_explicit_igt2_is_cookie_free(self):
+        self.assertEqual(client._native_cookie_allowlist(),
+                         frozenset({"mid", "csrftoken", "rur", "ds_user_id"}))
+        self.assertNotIn("sessionid", client._native_cookie_allowlist())
+    def test_media_rupload_uses_igt2_and_strips_sessionid_cookie(self):
         client = make_client(
             cookies={"sessionid": "123456%3Acookie-session", "ig_did": "browser-id",
                      "mid": "native-mid"},
             token=igt2_token({"ds_user_id": "123456"}),
         )
         client.upload_video(
-            "VIDEO-COOKIE-PRIMARY", b"video", "COOKIE-PRIMARY", "waterfall",
+            "VIDEO-IGT2-FIRST", b"video", "IGT2-FIRST", "waterfall",
             {"width": 1080, "height": 1920, "duration_ms": 4000})
         video = client.private.calls[0]
-        self.assertEqual(video["cookies_at_request"], {})
-        self.assertIn("sessionid=123456%3Acookie-session",
-                      header(video, "Cookie"))
-        self.assertEqual(header(video, "Authorization"), "")
+        self.assertEqual(video["cookies_at_request"], {"mid": "native-mid"})
+        self.assertFalse(header(video, "Cookie"))
+        self.assertTrue(header(video, "Authorization").startswith("Bearer IGT:2:"))
+        self.assertNotIn("sessionid", client.private.cookies.get_dict())
 
-        # IGT:2 remains available as an explicit alternate route, and must not
-        # inherit caller Cookie headers or cookies from IosSession's jar.
+        # Caller Cookie arguments/headers cannot override the routed IGT:2 mode.
         client.request(
             "POST", "/rupload_igvideo/COOKIE-HEADER", data=b"video",
             headers={"Cookie": "sessionid=cookie-header; mid=native-mid; "
                                 "ig_did=browser-id"},
-            _kraken_auth_mode="igt2")
+            cookies={"sessionid": "cookie-argument", "mid": "native-mid"},
+            _kraken_auth_mode="cookie")
         sent = client.private.calls[1]
-        self.assertEqual(sent["cookies_at_request"], {})
-        self.assertFalse(any(str(name).strip().lower() == "cookie"
-                             for name in sent["kwargs"]["headers"]))
+        self.assertEqual(sent["cookies_at_request"], {"mid": "native-mid"})
+        self.assertFalse(header(sent, "Cookie"))
         self.assertTrue(header(sent, "Authorization").startswith("Bearer IGT:2:"))
+        self.assertNotIn("sessionid", client._kraken_last_request_auth_metadata[
+            "request_cookie_names"])
 
-        client.upload_photo("PHOTO-COOKIE-PRIMARY", b"jpeg", "PHOTO-COOKIE-PRIMARY")
+        client.upload_photo("PHOTO-IGT2-FIRST", b"jpeg", "PHOTO-IGT2-FIRST")
         photo = client.private.calls[2]
         self.assertIn("/rupload_igphoto/", photo["url"])
-        self.assertEqual(photo["cookies_at_request"], {})
-        self.assertIn("sessionid=123456%3Acookie-session",
-                      header(photo, "Cookie"))
-        self.assertEqual(header(photo, "Authorization"), "")
+        self.assertEqual(photo["cookies_at_request"], {"mid": "native-mid"})
+        self.assertFalse(header(photo, "Cookie"))
+        self.assertTrue(header(photo, "Authorization").startswith("Bearer IGT:2:"))
         client.request("POST", "/rupload_igphoto/EMPTY-COOKIE", data=b"jpeg",
                        headers={"Cookie": ""}, _kraken_auth_mode="igt2")
         empty_cookie = client.private.calls[3]
-        self.assertFalse(any(str(name).strip().lower() == "cookie"
-                             for name in empty_cookie["kwargs"]["headers"]))
-
-    def test_cookie_first_photo_rupload_extracts_token_sessionid_when_cookies_empty(self):
+        self.assertFalse(header(empty_cookie, "Cookie"))
+        self.assertTrue(header(empty_cookie, "Authorization").startswith(
+            "Bearer IGT:2:"))
+    def test_photo_rupload_keeps_token_sessionid_inside_igt2_not_cookie(self):
         token = igt2_token({
             "ds_user_id": "123456",
             "sessionid": "123456:token-session",
@@ -997,14 +1020,17 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         client.account["cookies"] = []
         client.account["cookies_json"] = "[]"
 
-        client.upload_photo("KODA-SID-PHOTO", b"jpeg", "KODA-SID-PHOTO")
+        client.upload_photo("IGT2-SID-PHOTO", b"jpeg", "IGT2-SID-PHOTO")
 
         post = client.private.calls[-1]
         self.assertIn("/rupload_igphoto/", post["url"])
-        self.assertIn("sessionid=123456:token-session", header(post, "Cookie"))
-        self.assertEqual(header(post, "Authorization"), "")
-        self.assertEqual(post["cookies_at_request"], {})
-
+        self.assertFalse(header(post, "Cookie"))
+        self.assertTrue(header(post, "Authorization").startswith("Bearer IGT:2:"))
+        payload = ios_session.decode_token(header(post, "Authorization"))
+        self.assertEqual(payload["sessionid"], "123456:token-session")
+        self.assertNotIn("sessionid", post["cookies_at_request"])
+        self.assertFalse(client._kraken_last_request_auth_metadata[
+            "has_sessionid"])
     def test_rupload_enriches_sessionid_source_then_prunes_duplicate_cookie(self):
         client = make_client(
             cookies={"sessionid": "cookie-only-session", "mid": "native-mid"},
@@ -1038,18 +1064,23 @@ class Step8ReelsPipelineTests(unittest.TestCase):
                    "cookies_at_request": client.private.cookies.get_dict()}
             calls.append(row)
             if method == "GET" and "current_user" in url:
+                # FakeHttpSession does not run requests' Set-Cookie parser;
+                # mirror the cookie jar update the real IosSession performs.
+                client.private.cookies.set("rur", responses["current_user"])
                 return FakeResponse(
                     {"status": "ok", "user": {"pk": "123456"}},
                     headers={"Set-Cookie":
                              f"rur={responses['current_user']}; Path=/; "
                              "Domain=.instagram.com"})
             if method == "POST" and "/rupload_igvideo/" in url:
+                client.private.cookies.set("rur", responses["media"])
                 return FakeResponse(
                     {"status": "ok"},
                     headers={"Set-Cookie":
                              f"rur={responses['media']}; Path=/; "
                              "Domain=.instagram.com"})
             if method == "POST" and "clips/write_seen_state" in url:
+                client.private.cookies.set("rur", responses["seen"])
                 return FakeResponse(
                     {"status": "ok"},
                     headers={"Set-Cookie":
@@ -1076,7 +1107,11 @@ class Step8ReelsPipelineTests(unittest.TestCase):
             _kraken_auth_mode="igt2")
 
         media_call = calls[1]
-        self.assertEqual(media_call["cookies_at_request"], {})
+        self.assertEqual(set(media_call["cookies_at_request"]),
+                         {"ds_user_id", "csrftoken", "mid", "rur"})
+        self.assertEqual(media_call["cookies_at_request"].get("rur"),
+                         "RVA%2CCURRENT-USER")
+        self.assertNotIn("sessionid", media_call["cookies_at_request"])
         self.assertFalse(any(str(key).lower() == "cookie"
                              for key in media_call["kwargs"]["headers"]))
         self.assertEqual(client.headers["ig-u-rur"], "RVA,MEDIA-UPLOAD")
@@ -1088,6 +1123,11 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertIn("/clips/write_seen_state/", seen_call["url"])
         self.assertTrue(header(seen_call, "Authorization").startswith(
             "Bearer IGT:2:"))
+        self.assertEqual(set(seen_call["cookies_at_request"]),
+                         {"ds_user_id", "csrftoken", "mid", "rur"})
+        self.assertNotIn("sessionid", seen_call["cookies_at_request"])
+        self.assertEqual(seen_call["cookies_at_request"].get("rur"),
+                         "RVA%2CMEDIA-UPLOAD")
         self.assertEqual(header(seen_call, "ig-u-rur"), "RVA,MEDIA-UPLOAD")
         self.assertEqual(client.headers["ig-u-rur"], "RVA,SEEN-STATE")
 
@@ -1467,15 +1507,18 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertTrue(header(sent, "Authorization").startswith("Bearer IGT:2:"))
         self.assertNotIn("Cookie", {key.title(): value
                                      for key, value in sent["kwargs"]["headers"].items()})
-        self.assertEqual(sent["cookies_at_request"], {},
-                         "IGT:2 rupload must not send cookies from the jar")
+        self.assertEqual(sent["cookies_at_request"], {
+            "mid": "technical-mid", "csrftoken": "technical-csrf",
+            "rur": "RVA,1", "ds_user_id": "123456"})
+        self.assertNotIn("sessionid", sent["cookies_at_request"],
+                         "IGT:2 rupload must prune sessionid from the jar")
 
         diag_calls = [call for call in records.call_args_list
                       if call.kwargs.get("context")]
         self.assertTrue(diag_calls, "HTTP error should create forced diagnostics")
         context = diag_calls[-1].kwargs["context"]
         self.assertEqual(context["auth_mode"], "igt2")
-        self.assertFalse(context["has_cookie"])
+        self.assertTrue(context["has_cookie"])
         self.assertEqual(context["response_x_fb_debug"], "debug-token-412")
         self.assertEqual(context["response_www_authenticate"], "Bearer realm=ig")
         self.assertEqual(context["response_content_type"], "application/json")
@@ -1496,7 +1539,9 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         self.assertIn(raw_body, joined_logs)
         self.assertIn("has_cookie_sessionid=False", joined_logs)
         self.assertIn("auth_mode=igt2", joined_logs)
-        self.assertIn("Cookie=absent", joined_logs)
+        # The explicit Cookie header is absent; the transport still carries
+        # its allowlisted technical-cookie jar, but never sessionid.
+        self.assertIn("Cookie=present", joined_logs)
         self.assertIn("x-fb-debug=debug-token-412", joined_logs)
         self.assertIn("www-authenticate=Bearer realm=ig", joined_logs)
         self.assertIn("content-type=application/json", joined_logs)
@@ -1628,10 +1673,9 @@ class Step8ReelsPipelineTests(unittest.TestCase):
         failed.private.responder = reissue_cookie_then_fail
         with self.assertRaises(ConnectionError):
             failed.request("GET", "/api/v1/accounts/current_user/")
-        # No sessionid is present in this token or account metadata, so keep
-        # the cookie available to the next native i.instagram.com request.
-        self.assertEqual(failed.private.cookies.get_dict().get("sessionid"),
-                         "unexpected-web-cookie")
+        # Even if a failing IGT:2 transport reintroduces a web sessionid,
+        # prune it before a subsequent native request can inherit it.
+        self.assertNotIn("sessionid", failed.private.cookies.get_dict())
 
     def test_ffmpeg_probe_captures_pixel_format_and_audio_codec(self):
         with tempfile.TemporaryDirectory(prefix="kr-step8-probe-") as tmp:
@@ -1877,37 +1921,24 @@ class Step8ReelsPipelineTests(unittest.TestCase):
                     publish_reels.assert_called_once()
                     engine.save.assert_not_called()
 
-    def test_live_cookie_403_falls_back_to_igt2_for_video_only(self):
-        upload_id = "COOKIE-PRIMARY-403"
+    def test_igt2_rupload_403_is_not_retried_with_cookie(self):
         full_cookie = (
             "sessionid=123456%3Acookie-session; ds_user_id=123456; "
             "csrftoken=full-csrf; mid=full-mid; ig_did=full-ig-did")
-        configure_payload = {
-            "status": "ok", "media_id": "123456_99999",
-            "media_code": "COOKIE-PRIMARY-REEL",
-        }
         seen = []
 
         def responder(method, url, kwargs):
             headers = kwargs.get("headers") or {}
-            has_cookie = any(str(key).lower() == "cookie" and value
-                             for key, value in headers.items())
-            mode = "cookie" if has_cookie else "igt2"
-            seen.append({"method": method, "url": url, "headers": dict(headers),
-                         "kwargs": {"headers": dict(headers)},
-                         "data": kwargs.get("data"), "mode": mode})
+            seen.append({"method": method, "url": url,
+                         "headers": dict(headers),
+                         "cookies_at_request": dict(
+                             client.private.cookies.get_dict())})
             if method == "POST" and "/rupload_igvideo/" in url:
-                if has_cookie:
-                    return FakeResponse(
-                        {"message": "login_required", "status": "fail"},
-                        status=403,
-                        text='{"message":"login_required","status":"fail"}')
-                return FakeResponse({"status": "ok"})
-            if method == "POST" and "/rupload_igphoto/" in url:
-                return FakeResponse({"status": "ok"})
-            if method == "POST" and "/media/configure_to_clips/" in url:
-                return FakeResponse(configure_payload)
-            return FakeResponse()
+                return FakeResponse(
+                    {"message": "login_required", "status": "fail"},
+                    status=403,
+                    text='{"message":"login_required","status":"fail"}')
+            self.fail(f"unexpected retry or later pipeline step: {method} {url}")
 
         client = make_client(
             responder=responder,
@@ -1921,40 +1952,27 @@ class Step8ReelsPipelineTests(unittest.TestCase):
                                "ig-u-rur": "RVA,1"})
         client.private.headers.update(client.headers)
 
-        result = ios_upload.publish_reels(
-            client, video_bytes=b"native-ios-video-bytes",
-            caption="cookie primary", cover_bytes=b"ios-cover-bytes",
-            cover_enabled=True,
-            video_meta={"width": 1080, "height": 1920,
-                        "duration_sec": 4, "duration_ms": 4000},
-            upload_id=upload_id, waterfall_id="ios-waterfall",
-            transcode_wait=(0, 0))
+        with self.assertRaises(tls.NativeHttpError) as raised:
+            ios_upload.publish_reels(
+                client, video_bytes=b"native-ios-video-bytes",
+                caption="igt2 no retry", cover_bytes=b"ios-cover-bytes",
+                cover_enabled=True,
+                video_meta={"width": 1080, "height": 1920,
+                            "duration_sec": 4, "duration_ms": 4000},
+                upload_id="IGT2-403-NO-RETRY", waterfall_id="ios-waterfall",
+                transcode_wait=(0, 0))
 
-        self.assertEqual(result, configure_payload)
-        self.assertEqual([row["mode"] for row in seen],
-                         ["cookie", "igt2", "cookie", "igt2"])
-        video_primary, video_fallback, cover, configure = seen
-        self.assertIn("/rupload_igvideo/", video_primary["url"])
-        self.assertEqual(video_primary["url"], video_fallback["url"])
-        self.assertIn("sessionid=123456%3Acookie-session",
-                      header(video_primary, "Cookie"))
-        self.assertEqual(header(video_primary, "Authorization"), "")
-        self.assertTrue(header(video_fallback, "Authorization").startswith(
-            "Bearer IGT:2:"))
-        self.assertEqual(header(video_fallback, "Cookie"), "")
-        for row in (video_primary, video_fallback):
-            params = json.loads(header(row, "X-Instagram-Rupload-Params"))
-            self.assertEqual(params["is_unified_video"], "1")
-            self.assertEqual(params["upload_id"], upload_id)
-        self.assertIn("sessionid=123456%3Acookie-session",
-                      header(cover, "Cookie"))
-        self.assertEqual(header(cover, "Authorization"), "")
-        self.assertTrue(header(configure, "Authorization").startswith(
-            "Bearer IGT:2:"))
-        self.assertEqual(header(configure, "Cookie"), "")
-        self.assertIn("/media/configure_to_clips/", configure["url"])
+        self.assertEqual(raised.exception.response.status_code, 403)
+        self.assertEqual(len(seen), 1)
+        request = seen[0]
+        self.assertIn("/rupload_igvideo/", request["url"])
+        self.assertTrue(header({"kwargs": {"headers": request["headers"]}},
+                               "Authorization").startswith("Bearer IGT:2:"))
+        self.assertFalse(header({"kwargs": {"headers": request["headers"]}},
+                                "Cookie"))
+        self.assertNotIn("sessionid", request["cookies_at_request"])
+        self.assertEqual(len(client.private.calls), 1)
         self.assertFalse(getattr(client, "_ios_cookie_upload_mode", False))
-
     def test_logout_reason_two_does_not_trigger_auth_mode_retry(self):
         calls = []
 
@@ -1978,103 +1996,88 @@ class Step8ReelsPipelineTests(unittest.TestCase):
 
         self.assertEqual(len(calls), 1)
         self.assertIn("/rupload_igvideo/", calls[0]["url"])
-        self.assertIn("sessionid=123456%3Acookie-session",
-                      header({"kwargs": {"headers": calls[0]["headers"]}},
-                             "Cookie"))
+        request_headers = {"kwargs": {"headers": calls[0]["headers"]}}
+        self.assertTrue(header(request_headers, "Authorization").startswith(
+            "Bearer IGT:2:"))
+        self.assertFalse(header(request_headers, "Cookie"))
 
-    def test_cookie_fallback_requires_matching_live_current_user_identity(self):
+    def test_igt2_rejection_never_retries_after_cookie_identity_changes(self):
         calls = []
-        holder = {}
+        client_ref = {}
 
         def responder(method, url, kwargs):
             calls.append((method, url, dict(kwargs.get("headers") or {})))
             if method == "POST" and "/rupload_igvideo/" in url:
-                holder["client"].private.cookies.set(
+                client_ref["client"].private.cookies.set(
                     "sessionid", "999999%3Aother-account")
-                holder["client"].private.cookies.set("ds_user_id", "999999")
-                # The server supplied a new identity alongside the failed
-                # upload; require a fresh current_user check before Cookie use.
-                holder["client"]._kraken_current_user_checked_at = 0
+                client_ref["client"].private.cookies.set("ds_user_id", "999999")
+                client_ref["client"]._kraken_current_user_checked_at = 0
                 return FakeResponse(
                     {"message": "login_required", "status": "fail"},
                     status=403,
                     text='{"message":"login_required","status":"fail"}')
-            if method == "GET" and "/api/v1/accounts/current_user/" in url:
-                # The live IGT:2 client confirms a different user than the
-                # cookie that appeared on the rejected upload response.
-                return FakeResponse({"user": {"pk": "999999",
-                                                "username": "other-user"}})
-            return FakeResponse()
+            self.fail(f"IGT:2 rejection must not trigger another request: {method} {url}")
 
         client = make_client(
             responder=responder,
             token=igt2_token({"ds_user_id": "123456"}))
-        # The current_user proof is fresh for the upload; the rejected
-        # response invalidates it before any Cookie retry.
-        holder["client"] = client
+        client_ref["client"] = client
 
-        with self.assertRaises(tls.NativeHttpError):
+        with self.assertRaises(tls.NativeHttpError) as raised:
             client.upload_video(
                 "fb_uploader_MISMATCHED-ACCOUNT", b"video",
                 "MISMATCHED-ACCOUNT", "waterfall",
                 {"width": 1080, "height": 1920, "duration_ms": 4000})
 
-        self.assertEqual([method for method, _url, _headers in calls],
-                         ["POST", "GET"])
+        self.assertEqual(raised.exception.response.status_code, 403)
+        self.assertEqual([method for method, _url, _headers in calls], ["POST"])
         self.assertTrue(header({"kwargs": {"headers": calls[0][2]}},
                                "Authorization").startswith("Bearer IGT:2:"))
-        self.assertFalse(any(str(key).lower() == "cookie"
-                             for key in calls[0][2]))
-        self.assertIn("/api/v1/accounts/current_user/", calls[1][1])
-        self.assertTrue(client._kraken_current_user_live)
-        self.assertEqual(client._kraken_current_user_id, "999999")
+        self.assertFalse(header({"kwargs": {"headers": calls[0][2]}}, "Cookie"))
+        self.assertNotIn("sessionid", client.private.cookies.get_dict())
+        self.assertNotIn("ds_user_id", client.private.cookies.get_dict())
         self.assertFalse(getattr(client, "_ios_cookie_upload_mode", False))
-
-    def test_cookie_fallback_skips_when_current_user_is_not_confirmed(self):
+    def test_igt2_rejection_does_not_verify_or_retry_new_cookie(self):
         calls = []
-        holder = {}
+        client_ref = {}
 
         def responder(method, url, kwargs):
             calls.append((method, url, dict(kwargs.get("headers") or {})))
             if method == "POST" and "/rupload_igvideo/" in url:
-                holder["client"].private.cookies.set(
+                client_ref["client"].private.cookies.set(
                     "sessionid", "123456%3Acookie-session")
-                holder["client"].private.cookies.set("ds_user_id", "123456")
-                holder["client"]._kraken_current_user_checked_at = 0
+                client_ref["client"].private.cookies.set("ds_user_id", "123456")
+                client_ref["client"]._kraken_current_user_checked_at = 0
                 return FakeResponse(
                     {"message": "login_required", "status": "fail"},
                     status=403,
                     text='{"message":"login_required","status":"fail"}')
-            if method == "GET" and "/api/v1/accounts/current_user/" in url:
-                return FakeResponse(
-                    {"message": "login_required", "status": "fail"},
-                    status=403,
-                    text='{"message":"login_required","status":"fail"}')
-            return FakeResponse()
+            self.fail(f"IGT:2 rejection must not trigger another request: {method} {url}")
 
         client = make_client(
             responder=responder,
             token=igt2_token({"ds_user_id": "123456"}))
-        # The current_user proof is fresh for the upload; the rejected
-        # response requires a new check before any Cookie retry.
-        holder["client"] = client
+        client_ref["client"] = client
 
-        with self.assertRaises(tls.NativeHttpError):
+        with self.assertRaises(tls.NativeHttpError) as raised:
             client.upload_video(
-                "fb_uploader_UNCONFIRMED-CURRENT-USER", b"video",
-                "UNCONFIRMED-CURRENT-USER", "waterfall",
+                "fb_uploader-COOKIE-APPEARED", b"video",
+                "COOKIE-APPEARED", "waterfall",
                 {"width": 1080, "height": 1920, "duration_ms": 4000})
 
-        self.assertEqual([method for method, _url, _headers in calls],
-                         ["POST", "GET"])
+        self.assertEqual(raised.exception.response.status_code, 403)
+        self.assertEqual([method for method, _url, _headers in calls], ["POST"])
         self.assertTrue(calls[0][1].endswith(
-            "/rupload_igvideo/fb_uploader_UNCONFIRMED-CURRENT-USER"))
-        self.assertIn("/api/v1/accounts/current_user/", calls[1][1])
-        self.assertFalse(client._kraken_current_user_live)
+            "/rupload_igvideo/fb_uploader-COOKIE-APPEARED"))
+        self.assertFalse(any(str(key).lower() == "cookie"
+                             for key in calls[0][2]))
+        self.assertNotIn("sessionid", client.private.cookies.get_dict())
+        self.assertEqual(client.private.cookies.get_dict().get("ds_user_id"),
+                         "123456")
+        self.assertFalse(client._current_user_live_within_ttl())
         self.assertFalse(getattr(client, "_ios_cookie_upload_mode", False))
-        self.assertFalse(any(
-            str(key).lower() == "cookie" for key in calls[0][2]))
-
+        self.assertFalse(client._kraken_last_request_auth_metadata[
+            "has_sessionid"])
     def test_rupload_403_with_live_control_current_user_keeps_account_ok(self):
         compatible = media.Probe(
             width=1080, height=1920, duration=6, vcodec="h264",

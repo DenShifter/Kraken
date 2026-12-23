@@ -107,7 +107,7 @@ class EgressLocaleResolverTests(unittest.TestCase):
         self.assertEqual(automatic["proxy_geo_timezone"], "America/Los_Angeles")
         self.assertEqual(automatic["tz_offset_sec"], -28800)
         self.assertEqual(automatic["resolved_timezone_offset"], -28800)
-        self.assertEqual(automatic["timezone_source"], "geo")
+        self.assertEqual(automatic["timezone_source"], "proxy_geo")
         self.assertFalse(automatic["timezone_mismatch"])
 
         fallback = resolver.resolve({
@@ -121,7 +121,7 @@ class EgressLocaleResolverTests(unittest.TestCase):
         self.assertEqual(fallback["source"], "fallback")
         self.assertIn("GeoIP lookup failed", fallback["warning"])
 
-    def test_imported_ios_meta_timezone_precedes_geo_but_manual_override_wins(self):
+    def test_proxy_geo_timezone_precedes_imported_meta_but_manual_override_wins(self):
         winter = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
         account = {"ios_meta_json": json.dumps({
             "timezone_offset": "-21600"})}
@@ -135,8 +135,8 @@ class EgressLocaleResolverTests(unittest.TestCase):
             session_timezone_offset=overrides["session_timezone_offset"],
             at=winter)
         self.assertEqual(imported["iana_tz"], "Europe/Kyiv")
-        self.assertEqual(imported["tz_offset_sec"], -21600)
-        self.assertEqual(imported["tz_offset_source"], "ios_meta_json")
+        self.assertEqual(imported["tz_offset_sec"], 7200)
+        self.assertEqual(imported["tz_offset_source"], "proxy_geo")
 
         manual = resolver.resolve(
             geo_result("198.51.100.29", "UA", "Europe/Kyiv"),
@@ -157,7 +157,7 @@ class EgressLocaleResolverTests(unittest.TestCase):
         self.assertEqual(zero["tz_offset_sec"], 0)
         self.assertEqual(zero["tz_offset_source"], "manual")
 
-    def test_ios_meta_geo_timezone_conflict_warns_without_manual_override(self):
+    def test_proxy_geo_timezone_wins_over_conflicting_ios_meta(self):
         winter = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
         original_meta = json.dumps({
             "timezone_offset": "-21600",
@@ -174,12 +174,12 @@ class EgressLocaleResolverTests(unittest.TestCase):
                 "session_timezone_offset_raw"],
             at=winter)
 
-        self.assertEqual(profile["timezone_source"], "ios_meta_json")
-        self.assertEqual(profile["resolved_timezone"], "America/Chicago")
-        self.assertEqual(profile["resolved_timezone_offset"], -21600)
+        self.assertEqual(profile["timezone_source"], "proxy_geo")
+        self.assertEqual(profile["resolved_timezone"], "America/Los_Angeles")
+        self.assertEqual(profile["resolved_timezone_offset"], -28800)
         self.assertEqual(profile["proxy_geo_timezone"], "America/Los_Angeles")
-        self.assertTrue(profile["timezone_mismatch"])
-        self.assertIn("ios_meta_json timezone conflicts", profile["warning"])
+        self.assertFalse(profile["timezone_mismatch"])
+        self.assertNotIn("timezone conflicts", profile["warning"])
 
         manual = EgressLocaleResolver().resolve(
             geo_result(iana_tz="America/Los_Angeles"),
@@ -195,6 +195,33 @@ class EgressLocaleResolverTests(unittest.TestCase):
 
         apply_profile_to_account(account, profile)
         self.assertEqual(account["ios_meta_json"], original_meta)
+
+    def test_missing_or_invalid_proxy_timezone_falls_back_to_ios_meta(self):
+        winter = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        account = {"ios_meta_json": json.dumps({
+            "timezone_offset": "-21600",
+            "tz_name": "America/Chicago",
+        })}
+        imported = manual_overrides({}, account)
+        resolver = EgressLocaleResolver()
+
+        for raw_timezone, reason in (("", "missing"),
+                                     ("Mars/Not_A_Zone", "invalid")):
+            with self.subTest(proxy_timezone=raw_timezone or "missing"):
+                profile = resolver.resolve(
+                    geo_result(iana_tz=raw_timezone),
+                    session_timezone=imported["session_timezone"],
+                    session_timezone_offset=imported[
+                        "session_timezone_offset"],
+                    session_timezone_offset_raw=imported[
+                        "session_timezone_offset_raw"],
+                    at=winter)
+                self.assertEqual(profile["timezone_source"], "ios_meta_json")
+                self.assertEqual(profile["resolved_timezone"], "America/Chicago")
+                self.assertEqual(profile["resolved_timezone_offset"], -21600)
+                self.assertFalse(profile["timezone_mismatch"])
+                self.assertIn(reason, profile["timezone_fallback_reason"])
+                self.assertIn("ios_meta_json timezone", profile["warning"])
 
     def test_invalid_offsets_are_rejected_and_resolver_uses_next_source(self):
         invalid = (None, True, False, 3600.0, "3600.0", "nope",
@@ -214,7 +241,7 @@ class EgressLocaleResolverTests(unittest.TestCase):
                     manual_timezone_offset=value,
                     session_timezone_offset=value, at=winter)
                 self.assertEqual(profile["resolved_timezone_offset"], -28800)
-                self.assertEqual(profile["timezone_source"], "geo")
+                self.assertEqual(profile["timezone_source"], "proxy_geo")
                 self.assertIn("invalid manual timezone offset", profile["warning"])
                 self.assertIn("invalid ios_meta_json timezone offset",
                               profile["warning"])
@@ -225,7 +252,8 @@ class EgressLocaleResolverTests(unittest.TestCase):
             geo_result(iana_tz="Not/A_Timezone"), at=winter)
         self.assertEqual(unknown_geo["timezone_source"], "fallback")
         self.assertEqual(unknown_geo["resolved_timezone_offset"], -18000)
-        self.assertIn("unknown or tzdata", unknown_geo["warning"])
+        self.assertIn("proxy_geo IANA timezone is invalid",
+                      unknown_geo["warning"])
 
         resolver = EgressLocaleResolver()
         with patch("kraken.egress_locale.timezone_offset_for_iana",
@@ -234,7 +262,7 @@ class EgressLocaleResolverTests(unittest.TestCase):
             meta_unavailable = resolver.resolve(
                 geo_result(iana_tz="America/Los_Angeles"),
                 session_timezone="America/New_York", at=winter)
-        self.assertEqual(meta_unavailable["timezone_source"], "geo")
+        self.assertEqual(meta_unavailable["timezone_source"], "proxy_geo")
         self.assertEqual(meta_unavailable["resolved_timezone_offset"], -28800)
         self.assertIn("ios_meta_json timezone data unavailable",
                       meta_unavailable["warning"])
@@ -261,11 +289,11 @@ class EgressLocaleResolverTests(unittest.TestCase):
         self.assertEqual(timezone_offset_for_iana("America/New_York", summer), -14400)
         self.assertIsNone(timezone_offset_for_iana("Not/A_Timezone", winter))
 
-    def test_startup_timezone_mismatch_is_warned_and_traced(self):
-        with tempfile.TemporaryDirectory(prefix="kr-egress-mismatch-") as td:
+    def test_startup_proxy_timezone_wins_over_stale_meta_and_is_traced(self):
+        with tempfile.TemporaryDirectory(prefix="kr-egress-proxy-tz-") as td:
             account = {
                 "id": 31,
-                "name": "timezone-mismatch",
+                "name": "timezone-proxy-wins",
                 "ios_meta_json": json.dumps({
                     "timezone_offset": "-21600",
                     "tz_name": "America/Chicago"}),
@@ -294,17 +322,66 @@ class EgressLocaleResolverTests(unittest.TestCase):
                 http_log.set_trace_enabled(old_enabled)
                 http_log.set_trace_sink(old_sink)
 
-            self.assertTrue(profile["timezone_mismatch"])
-            self.assertEqual(events[0][2], "warn")
-            self.assertIn("timezone_mismatch=yes", events[0][0])
-            self.assertIn("timezone conflicts", events[0][0])
+            self.assertEqual(profile["timezone_source"], "proxy_geo")
+            self.assertEqual(profile["resolved_timezone"],
+                             "America/Los_Angeles")
+            self.assertEqual(profile["resolved_timezone_offset"], -28800)
+            self.assertFalse(profile["timezone_mismatch"])
+            self.assertEqual(events[0][2], "info")
+            self.assertIn("timezone_mismatch=no", events[0][0])
+            self.assertNotIn("timezone conflicts", events[0][0])
             level, trace = traces[-1]
-            self.assertEqual(level, "warn")
-            self.assertEqual(trace["resolved_timezone"], "America/Chicago")
-            self.assertEqual(trace["resolved_timezone_offset"], -21600)
-            self.assertEqual(trace["timezone_source"], "ios_meta_json")
-            self.assertEqual(trace["proxy_geo_timezone"], "America/Los_Angeles")
-            self.assertIs(trace["timezone_mismatch"], True)
+            self.assertEqual(level, "info")
+            self.assertEqual(trace["resolved_timezone"],
+                             "America/Los_Angeles")
+            self.assertEqual(trace["resolved_timezone_offset"], -28800)
+            self.assertEqual(trace["timezone_source"], "proxy_geo")
+            self.assertEqual(trace["proxy_geo_timezone"],
+                             "America/Los_Angeles")
+            self.assertIs(trace["timezone_mismatch"], False)
+            self.assertEqual(trace["timezone_fallback_reason"], "")
+
+    def test_session_locale_source_matches_worker_step_source(self):
+        with tempfile.TemporaryDirectory(prefix="kr-egress-locale-source-") as td:
+            account = {"id": 32, "name": "locale-source"}
+            profile = EgressLocaleResolver().resolve(
+                geo_result(), at=datetime(2026, 12, 5, 12,
+                                          tzinfo=timezone.utc))
+            apply_profile_to_account(account, profile)
+            traces = []
+            steps = []
+            old_enabled = http_log.is_trace_enabled()
+            old_sink = http_log._trace_sink
+            http_log.set_trace_sink(
+                lambda level, line, task_id=None:
+                traces.append((level, json.loads(line))))
+            http_log.set_trace_enabled(True)
+            try:
+                client = tls.NativeIosClient(
+                    Path(td) / "session.json", account=account,
+                    proxy="http://proxy.example:8080")
+                engine = ApiEngine(
+                    account, td, "http://proxy.example:8080", {})
+                engine._egress_locale_profile = dict(profile)
+                engine._egress_locale_ready = True
+                engine._egress_locale_logged = False
+                engine.on_step = lambda *args: steps.append(args)
+                engine._log_startup_network_profile(client)
+            finally:
+                http_log.set_trace_enabled(old_enabled)
+                http_log.set_trace_sink(old_sink)
+
+            locale_trace = next(
+                row for _level, row in traces
+                if row.get("event") == "session.locale_timezone")
+            worker_step = next(row for row in steps if row[1] == "network")
+            self.assertEqual(locale_trace["locale_source"],
+                             profile["locale_source"])
+            self.assertEqual(locale_trace["locale_source_detail"],
+                             "proxy_geo.country")
+            self.assertIn(
+                f"locale={profile['locale']} ({locale_trace['locale_source']})",
+                worker_step[0])
 
     def test_geo_cache_is_keyed_by_egress_ip_and_refreshes_on_ip_change(self):
         resolver = EgressLocaleResolver()
@@ -352,7 +429,7 @@ class EgressLocaleResolverTests(unittest.TestCase):
             self.assertIn("; en_US; en;", client.user_agent)
             self.assertEqual(client.state["tz_name"], "America/Los_Angeles")
             self.assertEqual(profile["locale_source"], "geo")
-            self.assertEqual(profile["timezone_source"], "geo")
+            self.assertEqual(profile["timezone_source"], "proxy_geo")
             device = json.loads(client.account["ios_device_json"])
             meta = json.loads(client.account["ios_meta_json"])
             self.assertEqual(device["locale"], "en_US")
@@ -364,8 +441,8 @@ class EgressLocaleResolverTests(unittest.TestCase):
             self.assertEqual(level, "info")
             self.assertIn("egress_ip=172.112.22.17", message)
             self.assertIn("country=US", message)
-            self.assertIn("iana_tz=America/Los_Angeles (geo)", message)
-            self.assertIn("tz_offset_sec=-28800 (geo)", message)
+            self.assertIn("iana_tz=America/Los_Angeles (proxy_geo)", message)
+            self.assertIn("tz_offset_sec=-28800 (proxy_geo)", message)
             self.assertIn("locale=en_US (geo)", message)
             self.assertIn("source=geo", message)
             self.assertNotIn("secret", message)
@@ -471,16 +548,26 @@ class EgressLocaleResolverTests(unittest.TestCase):
                 {"id": 19, "name": "fallback-test"}, td,
                 "http://user:secret@proxy.example:8080", {})
             events = []
+            traces = []
             engine.on_step = lambda *args: events.append(args)
             client = FakeClient()
-
-            with (patch("kraken.egress_locale.timezone_offset_for_iana",
-                        return_value=-18000),
-                  patch("kraken.proxy_precheck.check_proxy", return_value={
-                    "status": "error", "exit_ip": "", "country": "",
-                    "country_code": "", "timezone": "",
-                    "error": "GeoIP provider unavailable"})):
-                profile = engine._log_startup_network_profile(client)
+            old_enabled = http_log.is_trace_enabled()
+            old_sink = http_log._trace_sink
+            http_log.set_trace_sink(
+                lambda level, line, task_id=None:
+                traces.append((level, json.loads(line))))
+            http_log.set_trace_enabled(True)
+            try:
+                with (patch("kraken.egress_locale.timezone_offset_for_iana",
+                            return_value=-18000),
+                      patch("kraken.proxy_precheck.check_proxy", return_value={
+                        "status": "error", "exit_ip": "", "country": "",
+                        "country_code": "", "timezone": "",
+                        "error": "GeoIP provider unavailable"})):
+                    profile = engine._log_startup_network_profile(client)
+            finally:
+                http_log.set_trace_enabled(old_enabled)
+                http_log.set_trace_sink(old_sink)
 
             self.assertEqual(profile["locale"], "en_US")
             self.assertEqual(profile["locale_source"], "fallback")
@@ -493,6 +580,10 @@ class EgressLocaleResolverTests(unittest.TestCase):
             self.assertIn("source=fallback", events[0][0])
             self.assertIn("предупреждение", events[0][0])
             self.assertNotIn("uk_UA", client.user_agent)
+            trace = next(row for _level, row in traces
+                         if row.get("event") == "timezone.resolved")
+            self.assertIn("GeoIP lookup failed",
+                          trace["timezone_fallback_reason"])
 
     def test_resolved_timezone_is_pinned_across_api_media_and_upload_routes(self):
         from kraken import ios_avatar, ios_upload
@@ -680,6 +771,62 @@ class EgressLocaleResolverTests(unittest.TestCase):
             self.assertEqual(
                 json.loads(client.account["ios_meta_json"])["session"][
                     "timezone_offset"], "7200")
+
+            winter = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+            summer = datetime(2026, 7, 5, 12, tzinfo=timezone.utc)
+            zones = (
+                ("America/New_York", -18000, -14400),
+                ("America/Los_Angeles", -28800, -25200),
+            )
+            for zone, winter_offset, summer_offset in zones:
+                for season, instant, expected_offset in (
+                        ("winter", winter, winter_offset),
+                        ("summer", summer, summer_offset)):
+                    with self.subTest(zone=zone, season=season):
+                        profile = EgressLocaleResolver().resolve(
+                            geo_result(iana_tz=zone),
+                            session_timezone="Europe/Kyiv",
+                            session_timezone_offset=7200,
+                            session_timezone_offset_raw="7200",
+                            at=instant)
+                        self.assertEqual(profile["resolved_timezone"], zone)
+                        self.assertEqual(
+                            profile["resolved_timezone_offset"],
+                            expected_offset)
+                        self.assertEqual(profile["timezone_source"], "proxy_geo")
+                        self.assertFalse(profile["timezone_mismatch"])
+
+                        apply_profile_to_client(client, profile)
+                        # Upload preparation and retries can rebuild native
+                        # headers. The task's resolved offset must stay pinned.
+                        client._build_headers()
+                        self.assertEqual(
+                            client.headers["X-IG-Timezone-Offset"],
+                            str(expected_offset))
+                        upload_id = f"TZ-{zone.rsplit('/', 1)[-1]}-{season}"
+                        client.configure_clips(
+                            upload_id, "caption", {
+                                "duration_ms": 1000, "duration_sec": 1,
+                                "width": 720, "height": 1280,
+                            }, force_igt2=True)
+                        call = next(row for row in reversed(transport.calls)
+                                    if "/media/configure_to_clips/" in row["url"]
+                                    and json.loads(parse_qs(
+                                        str(row["kwargs"].get("data") or "")
+                                    ).get("signed_body", [""])[0].split(
+                                        ".", 1)[1]).get("upload_id") == upload_id)
+                        signed = parse_qs(
+                            str(call["kwargs"].get("data") or "")
+                        ).get("signed_body", [""])[0]
+                        body_offset = json.loads(
+                            signed.split(".", 1)[1])["timezone_offset"]
+                        header_offset = next(
+                            str(value) for name, value in
+                            (call["kwargs"].get("headers") or {}).items()
+                            if str(name).lower() == "x-ig-timezone-offset")
+                        self.assertEqual(body_offset, str(expected_offset))
+                        self.assertEqual(header_offset, str(expected_offset))
+                        self.assertEqual(body_offset, header_offset)
 
 
 if __name__ == "__main__":

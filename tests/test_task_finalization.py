@@ -743,6 +743,49 @@ class TaskFinalizationTests(unittest.TestCase):
         self.assertEqual(snapshots[0]["error_code"], "step_exception")
         self.assertEqual(self.store.task_result(tid)["failed_step"], "bio")
 
+    def test_avatar_fail_fast_marks_publish_skipped_before_job_closure(self):
+        tid, jobs = self._task_with_jobs([self.account_a])
+        jid = jobs[self.account_a]
+        self.assertTrue(self.store.claim_job(jid))
+        self.store.set_setting("running", "1")
+        self.store.record_task_outcome(
+            tid, self.account_a,
+            requested_steps=["change_profile_picture", "publish"],
+            job_id=jid)
+
+        failure = EngineError(
+            "avatar update was not confirmed", ErrorKind.UNKNOWN,
+            retryable=False)
+        failure._kraken_stop_task_after_step = True
+        failure._kraken_task_failed_step = "change_profile_picture"
+        failure._kraken_task_error_code = "avatar_update_failed"
+        failure._kraken_skipped_steps = ["remaining_profile", "publish"]
+        failure.avatar_update_status = "failed"
+        failure.avatar_ig_status = "fail"
+
+        runner = Runner.__new__(Runner)
+        runner.store = self.store
+        runner.notifier = None
+        runner._batch_jobs = []
+        runner._ctx_set("_job_task_id", tid)
+        runner._ctx_set("_active_job_id", jid)
+        runner._ctx_set("_active_task_step", "change_profile_picture")
+
+        runner._handle_error(
+            self.store.job(jid), self.store.account(self.account_a),
+            failure, "api")
+
+        result = self.store.task_result(tid)
+        account_result = result["account_results"][0]
+        self.assertEqual(self.store.job(jid)["status"], "failed")
+        self.assertEqual(account_result["failed_step"],
+                         "change_profile_picture")
+        self.assertEqual(account_result["error_code"], "avatar_update_failed")
+        self.assertEqual(account_result["avatar_update_status"], "failed")
+        self.assertEqual(account_result["ig_status"], "fail")
+        self.assertIn("publish", account_result["skipped_steps"])
+        self.assertIn("publish", result["skipped_steps"])
+
     def test_avatar_ig_status_is_allowlisted_and_aggregated(self):
         tid, jobs = self._task_with_jobs([self.account_a])
         jid = jobs[self.account_a]

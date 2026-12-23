@@ -2,10 +2,10 @@
 
 The GeoIP probe itself is supplied by ``proxy_precheck.check_proxy``. This
 module is deliberately network-free: it normalizes/caches that response,
-selects explicit overrides, then an imported iOS timezone, then GeoIP and
-the existing explicit fallback. It can seed the account profile before
-client hydration or apply it to the constructed client before its first
-Instagram request.
+selects explicit overrides, then a valid proxy GeoIP IANA timezone, then
+imported iOS metadata and the existing explicit fallback. It can seed the
+account profile before client hydration or apply it to the constructed client
+before its first Instagram request.
 """
 from __future__ import annotations
 
@@ -317,6 +317,21 @@ class EgressLocaleResolver:
         session_zone_offset = (timezone_offset_for_iana(
             session_timezone_value, at) if session_timezone_value else None)
 
+        manual_zone_usable = bool(
+            manual_timezone_value and manual_zone_offset is not None)
+        manual_override_used = bool(
+            manual_offset_value is not None or manual_zone_usable)
+        session_zone_usable = bool(
+            session_timezone_value and session_zone_offset is not None)
+        session_timezone_usable = bool(
+            session_offset_value is not None or session_zone_usable)
+        if manual_override_used:
+            geo_fallback_target = "explicit manual timezone override retained"
+        elif session_timezone_usable:
+            geo_fallback_target = "falling back to ios_meta_json timezone"
+        else:
+            geo_fallback_target = "using documented timezone fallback"
+
         if manual_locale_value:
             locale = manual_locale_value
             locale_source = "manual"
@@ -330,18 +345,24 @@ class EgressLocaleResolver:
                 locale_source = "fallback"
 
         warning_parts = []
+        timezone_fallback_reason = ""
         if not lookup_ok:
-            warning_parts.append(
-                "GeoIP lookup failed; imported timezone or documented fallback used")
+            timezone_fallback_reason = (
+                "proxy_geo timezone unavailable because GeoIP lookup failed; "
+                f"{geo_fallback_target}")
         elif raw_geo_timezone and not geo_timezone:
-            warning_parts.append(
-                "proxy GeoIP timezone is unknown or tzdata is unavailable; skipped")
+            timezone_fallback_reason = (
+                "proxy_geo IANA timezone is invalid or tzdata is unavailable; "
+                f"{geo_fallback_target}")
         elif geo_timezone and geo_offset is None:
-            warning_parts.append(
-                "proxy GeoIP timezone offset is unavailable; skipped")
+            timezone_fallback_reason = (
+                "proxy_geo timezone offset is unavailable; "
+                f"{geo_fallback_target}")
         elif not geo_timezone:
-            warning_parts.append(
-                "proxy GeoIP timezone missing; imported timezone or fallback used")
+            timezone_fallback_reason = (
+                f"proxy_geo timezone missing; {geo_fallback_target}")
+        if timezone_fallback_reason:
+            warning_parts.append(timezone_fallback_reason)
 
         if manual_locale_raw and not manual_locale_value:
             warning_parts.append("invalid manual locale override ignored")
@@ -369,21 +390,13 @@ class EgressLocaleResolver:
             warning_parts.append(
                 "ios_meta_json timezone data unavailable (unknown zone or tzdata missing); skipped")
 
-        manual_zone_usable = bool(
-            manual_timezone_value and manual_zone_offset is not None)
-        manual_override_used = bool(
-            manual_offset_value is not None or manual_zone_usable)
-        session_zone_usable = bool(
-            session_timezone_value and session_zone_offset is not None)
-        session_timezone_usable = bool(
-            session_offset_value is not None or session_zone_usable)
-
         fallback_timezone = (normalize_iana_timezone(_DEFAULT_TIMEZONE)
                              or _DEFAULT_TIMEZONE or "UTC")
         fallback_offset = timezone_offset_for_iana(fallback_timezone, at)
 
-        # A user-entered integer offset is the most specific manual value.
-        # An explicit IANA manual zone otherwise follows zoneinfo (including DST).
+        # An explicit manual override remains authoritative. Otherwise a
+        # validated proxy IANA zone beats imported session metadata; calculate
+        # its current offset from zoneinfo on every resolve (including DST).
         if manual_override_used:
             timezone_source = "manual"
             if manual_offset_value is not None:
@@ -393,21 +406,20 @@ class EgressLocaleResolver:
             else:
                 offset = manual_zone_offset
                 resolved_timezone = manual_timezone_value
+        elif geo_timezone_usable:
+            timezone_source = "proxy_geo"
+            offset = geo_offset
+            resolved_timezone = geo_timezone
         elif session_timezone_usable:
             timezone_source = "ios_meta_json"
             if session_offset_value is not None:
                 offset = session_offset_value
             else:
                 offset = session_zone_offset
-            # When the imported metadata contains only a fixed offset, retain
-            # an IANA label for diagnostics if GeoIP supplied one; it does not
-            # replace or recalculate the imported offset.
-            resolved_timezone = (session_timezone_value or geo_timezone
-                                 or fallback_timezone)
-        elif geo_timezone_usable:
-            timezone_source = "geo"
-            offset = geo_offset
-            resolved_timezone = geo_timezone
+            # If imported metadata contains only a fixed offset, keep a
+            # neutral IANA label for diagnostics; never derive or replace its
+            # explicit numeric offset from that label.
+            resolved_timezone = (session_timezone_value or fallback_timezone)
         else:
             timezone_source = "fallback"
             resolved_timezone = fallback_timezone
@@ -437,8 +449,8 @@ class EgressLocaleResolver:
         imported_timezone_usable = bool(
             session_timezone_usable)
         timezone_mismatch = False
-        if (not manual_override_used and imported_timezone_usable
-                and geo_timezone_usable):
+        if (timezone_source != "proxy_geo" and not manual_override_used
+                and imported_timezone_usable and geo_timezone_usable):
             timezone_mismatch = bool(
                 (session_timezone_value and geo_timezone
                  and session_timezone_value != geo_timezone)
@@ -457,7 +469,7 @@ class EgressLocaleResolver:
         warning = "; ".join(dict.fromkeys(warning_parts))
         if manual_locale_value or manual_override_used:
             profile_source = "manual"
-        elif locale_source == "geo" or timezone_source == "geo":
+        elif locale_source == "geo" or timezone_source == "proxy_geo":
             profile_source = "geo"
         elif timezone_source == "ios_meta_json":
             profile_source = "ios_meta_json"
@@ -482,6 +494,7 @@ class EgressLocaleResolver:
             "timezone_source": timezone_source,
             "source": profile_source,
             "tz_offset_source": timezone_source,
+            "timezone_fallback_reason": timezone_fallback_reason,
             "warning": warning,
         }
 
@@ -517,9 +530,13 @@ def apply_profile_to_account(account: dict, profile: dict) -> None:
     if not isinstance(account, dict) or not isinstance(profile, dict):
         return
     locale = norm_locale(profile.get("locale")) or DEFAULT_LOCALE
-    timezone_name = (normalize_iana_timezone(profile.get("iana_tz"))
-                     or _DEFAULT_TIMEZONE)
-    offset = validate_timezone_offset_seconds(profile.get("tz_offset_sec"))
+    timezone_name = (normalize_iana_timezone(
+        profile.get("resolved_timezone") or profile.get("iana_tz"))
+        or _DEFAULT_TIMEZONE)
+    offset = validate_timezone_offset_seconds(
+        profile.get("resolved_timezone_offset"))
+    if offset is None:
+        offset = validate_timezone_offset_seconds(profile.get("tz_offset_sec"))
     if offset is None:
         offset = timezone_offset_for_iana(timezone_name) or 0
 
@@ -539,7 +556,8 @@ def apply_profile_to_account(account: dict, profile: dict) -> None:
             "resolved_timezone_offset", "timezone_source",
             "tz_offset_source", "timezone_mismatch",
             "proxy_geo_timezone", "locale", "locale_source", "source",
-            "exit_ip", "country", "country_code", "warning")
+            "exit_ip", "country", "country_code", "timezone_fallback_reason",
+            "warning")
     }
 
 
@@ -548,9 +566,13 @@ def apply_profile_to_client(client, profile: dict) -> None:
     if client is None or not isinstance(profile, dict):
         return
     locale = norm_locale(profile.get("locale")) or DEFAULT_LOCALE
-    timezone_name = (normalize_iana_timezone(profile.get("iana_tz"))
-                     or _DEFAULT_TIMEZONE)
-    offset = validate_timezone_offset_seconds(profile.get("tz_offset_sec"))
+    timezone_name = (normalize_iana_timezone(
+        profile.get("resolved_timezone") or profile.get("iana_tz"))
+        or _DEFAULT_TIMEZONE)
+    offset = validate_timezone_offset_seconds(
+        profile.get("resolved_timezone_offset"))
+    if offset is None:
+        offset = validate_timezone_offset_seconds(profile.get("tz_offset_sec"))
     if offset is None:
         offset = timezone_offset_for_iana(timezone_name) or 0
     headers = {

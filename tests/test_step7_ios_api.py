@@ -157,9 +157,12 @@ class Step7IosApiTests(unittest.TestCase):
                 self.assertEqual(warmup._url(path), expected)
 
         api_transport = FakeHttpSession()
+        api_client = SimpleNamespace(BASE_URL="https://i.instagram.com",
+                                     private=api_transport)
+        api_client.request = lambda method, url, **kwargs: (
+            api_transport.request(method, url, **kwargs))
         engine = ApiEngine.__new__(ApiEngine)
-        engine.cl = SimpleNamespace(BASE_URL="https://i.instagram.com",
-                                    private=api_transport)
+        engine.cl = api_client
         for path in ("feed/timeline/", "tags/example/sections/"):
             engine._ios_native_get(path)
             self.assertEqual(
@@ -218,6 +221,8 @@ class Step7IosApiTests(unittest.TestCase):
             _kraken_ios_uuids={"uuid": "uuid-1", "device_id": "device-1",
                                "phone_id": "phone-1", "ds_user_id": "123456"},
             user_id="123456")
+        client.request = lambda method, url, **kwargs: (
+            transport.request(method, url, **kwargs))
         warmup = IosWarmupEngine(client)
         for endpoint in ("clips/discover/", "clips/write_seen_state/",
                          "media/456/like/"):

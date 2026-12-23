@@ -20,8 +20,9 @@
     (сырой токен никогда не попадает в лог); Cookie, Set-Cookie, WWW-Claim (masked/present и длина),
     ig-set-authorization, signed_body и всё, что похоже на токен, также
     закрыты белым списком заголовков;
-  • тело запроса не логируется (там подписи и куки); тело ответа при ошибке
-    пишется полностью после маскировки секретов;
+  • тело запроса не логируется (там подписи и куки); ошибки кроме HTTP 400
+    сохраняют полное маскированное тело, а HTTP 400 — только allowlisted,
+    PII-минимизированную диагностическую сводку;
   • прокси-DSN очищается от логина/пароля;
   • строка уходит и в файл лога, и в ленту событий программы (вкладка
     «Логи»), откуда её можно скопировать.
@@ -42,7 +43,7 @@ import time
 from datetime import datetime
 from email.message import Message
 from itertools import count
-from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 log = logging.getLogger("kraken.http")
@@ -683,7 +684,8 @@ _TRACE_SAFE_METADATA_KEYS = frozenset({
     "fresh_www_claim_present", "www_claim_length",
     "www_claim_sha256_prefix", "fresh_www_claim_kind",
     "timezone_name", "resolved_timezone", "resolved_timezone_offset",
-    "timezone_source", "proxy_geo_timezone", "timezone_mismatch",
+    "timezone_source", "timezone_fallback_reason", "proxy_geo_timezone",
+    "timezone_mismatch",
     "user_keys", "user_state", "xsharing_user_ids_count",
     "xsharing_user_ids_present", "sessionid_cookie_present",
     "requested_fields", "sent_fields", "skipped_missing_fields",
@@ -2136,6 +2138,150 @@ def change_profile_picture_failure_reason(
         "avatar bind was rejected")
 
 
+
+_SAFE_ENDPOINT_SEGMENTS = frozenset({
+    "api", "v1", "accounts", "current_user", "edit_profile",
+    "change_profile_picture", "media", "configure_to_clips",
+    "rupload_igvideo", "rupload_igphoto", "clips", "discover", "users",
+    "user", "info", "friendships", "create", "destroy", "like", "unlike",
+    "comments", "comment", "feed", "timeline", "stories", "story",
+    "highlights", "highlight", "delete", "publish", "upload",
+    "set_biography", "set_profile_picture", "edit", "update", "account",
+    "profile", "bio", "web", "graphql", "challenge", "checkpoint",
+    "suspended", "login", "logout", "verify", "consent", "two_factor",
+    "security", "seen", "write_seen_state", "direct", "inbox", "search",
+    "activity", "notifications", "account_edit", "profile_info",
+})
+_HTTP_ERROR_TEXT_URL = re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"']+")
+_HTTP_ERROR_TEXT_PHONE = re.compile(
+    r"(?<![A-Za-z0-9])\+?\d[\d .()\-]{5,}\d(?![A-Za-z0-9])")
+_HTTP_ERROR_TEXT_LONG_NUMBER = re.compile(r"(?<!\w)\d{6,}(?!\w)")
+_HTTP_ERROR_TEXT_OPAQUE = re.compile(r"\b[A-Za-z0-9_-]{32,}\b")
+_HTTP_ERROR_TEXT_IDENTITY = re.compile(
+    r"(?i)\b(?P<key>username|user_name|user_id|account_id|pk|"
+    r"email|phone_number|phone|first_name|last_name|full_name|name)\s+is\s+"
+    r"(?P<value>[^\s,;\"']+)")
+
+
+def safe_endpoint_label(url: str) -> str:
+    """Return a path-only route label with dynamic/unknown segments removed."""
+    text = str(url or "").strip()
+    try:
+        parsed = urlsplit(text)
+        path = (parsed.path if parsed.scheme or parsed.netloc else
+                text.split("?", 1)[0].split("#", 1)[0])
+    except (TypeError, ValueError):
+        path = text.split("?", 1)[0].split("#", 1)[0]
+    path = unquote(path or "")
+    trailing = path.endswith("/")
+    segments = []
+    for segment in path.split("/"):
+        if not segment:
+            continue
+        low = segment.strip().lower()
+        segments.append(low if low in _SAFE_ENDPOINT_SEGMENTS else "[redacted]")
+    if not segments:
+        return "/<unknown>"
+    return "/" + "/".join(segments) + ("/" if trailing else "")
+
+
+def safe_endpoint_url(url: str) -> str:
+    """Return the origin plus a sanitized route, without query or fragment."""
+    text = str(url or "").strip()
+    try:
+        parsed = urlsplit(text)
+        if parsed.scheme and parsed.netloc:
+            netloc = parsed.netloc.rsplit("@", 1)[-1]
+            return urlunsplit((parsed.scheme.lower(), netloc,
+                               safe_endpoint_label(text), "", ""))
+    except (TypeError, ValueError):
+        pass
+    return safe_endpoint_label(text)
+
+
+def _safe_http_error_text(value, *, max_length: int = 180):
+    """Scrub free-form allowlisted error text before emitting diagnostics."""
+    text = _safe_response_diagnostic_value(value, max_length=max_length * 2)
+    if not text:
+        return None
+    text = _HTTP_ERROR_TEXT_URL.sub("[URL]", text)
+    text = _HTTP_ERROR_TEXT_IDENTITY.sub(
+        lambda match: f"{match.group('key')} is [REDACTED]", text)
+    text = _HTTP_ERROR_TEXT_PHONE.sub("[REDACTED]", text)
+    text = _HTTP_ERROR_TEXT_LONG_NUMBER.sub("[REDACTED]", text)
+    text = _HTTP_ERROR_TEXT_OPAQUE.sub("[REDACTED]", text)
+    text = " ".join(text.split())
+    if len(text) > max_length:
+        text = text[:max_length] + "…"
+    return text or None
+
+
+def _find_challenge_diagnostic_field(payload, wanted: str):
+    """Search only inside challenge blocks for challenge-specific values."""
+    target = str(wanted or "").strip().lower()
+    seen: set[int] = set()
+
+    def visit(node, depth=0, inside_challenge=False):
+        if depth > 12:
+            return False, None
+        if isinstance(node, dict):
+            identity = id(node)
+            if identity in seen:
+                return False, None
+            seen.add(identity)
+            for key, value in node.items():
+                low = str(key).strip().lower()
+                in_challenge = inside_challenge or low == "challenge"
+                if in_challenge and low == target:
+                    return True, value
+                found, item = visit(value, depth + 1, in_challenge)
+                if found:
+                    return True, item
+        elif isinstance(node, (list, tuple)):
+            for child in node[:32]:
+                found, item = visit(child, depth + 1, inside_challenge)
+                if found:
+                    return True, item
+        return False, None
+
+    return visit(payload)
+
+
+def http_error_diagnostics_summary(body, *, url: str = "",
+                                   http_status: int | None = None) -> dict:
+    """Emit a strict, PII-minimized summary for rejected Instagram requests."""
+    try:
+        status_code = int(http_status or 0)
+    except (TypeError, ValueError):
+        status_code = 0
+    payload = _json_parse(body)
+    result = {
+        "http_status": status_code,
+        "endpoint": safe_endpoint_label(url),
+    }
+    for name in ("status", "error_type", "challenge_type", "message",
+                 "feedback_title"):
+        found, value = _find_error_diagnostic_field(payload, name)
+        if not found and name == "challenge_type":
+            found, value = _find_challenge_diagnostic_field(payload, name)
+        result[name] = _safe_http_error_text(value) if found else None
+
+    found, challenge_path = _find_error_diagnostic_field(
+        payload, "challenge_api_path")
+    if not found:
+        found, challenge_path = _find_challenge_diagnostic_field(
+            payload, "challenge_api_path")
+    if not found:
+        found, challenge_path = _find_challenge_diagnostic_field(
+            payload, "api_path")
+    if not found:
+        found, challenge_path = _find_challenge_diagnostic_field(
+            payload, "url")
+    result["challenge_api_path"] = (
+        safe_endpoint_label(challenge_path) if found and challenge_path else None)
+    return result
+
+
 def response_diagnostics_summary(body, *, url: str = "",
                                 http_status: int | None = None) -> dict | None:
     """Return only allowlisted error diagnostics with credential-safe values."""
@@ -2363,7 +2509,7 @@ def trace_http_response(request_id: str, method: str, requested_url: str, *,
                         http_version=None, elapsed_ms=None,
                         error: str = "", task_id: int | None = None,
                         redact_values=()) -> str:
-    """Record one response; errors keep the full masked body, successes its schema."""
+    """Trace a response: HTTP 400 gets safe diagnostics; other errors stay masked."""
     if not _TRACE_ENABLED:
         return ""
     try:
@@ -2395,15 +2541,25 @@ def trace_http_response(request_id: str, method: str, requested_url: str, *,
     header_summary = _response_header_summary(headers)
     set_header_states = response_set_header_states(
         headers, authorization_before=authorization_before)
-    response_diagnostics = response_diagnostics_summary(
-        body_text, url=response_url, http_status=status_code)
+    response_diagnostics = (
+        http_error_diagnostics_summary(
+            body_text, url=response_url, http_status=status_code)
+        if status_code == 400 else
+        response_diagnostics_summary(
+            body_text, url=response_url, http_status=status_code))
+    trace_requested_url = (safe_endpoint_url(requested_url)
+                           if status_code == 400 else
+                           _trace_url(requested_url,
+                                      redact_values=redact_values))
+    trace_final_url = (safe_endpoint_url(response_url)
+                       if status_code == 400 else
+                       _trace_url(response_url,
+                                  redact_values=redact_values))
     fields = {
         "request_id": str(request_id or ""),
         "method": str(method or "GET").upper(),
-        "requested_url": _trace_url(requested_url,
-                                     redact_values=redact_values),
-        "final_url": _trace_url(response_url,
-                                 redact_values=redact_values),
+        "requested_url": trace_requested_url,
+        "final_url": trace_final_url,
         "status": status_code,
         "http_version": http_version,
         "elapsed_ms": elapsed_ms,
@@ -2421,6 +2577,8 @@ def trace_http_response(request_id: str, method: str, requested_url: str, *,
     if is_current_user:
         current_user_summary = profile_edit_response_summary(
             body_text, url=response_url, http_status=status_code)
+        if status_code == 400:
+            current_user_summary["response_diagnostics"] = response_diagnostics
         current_user_summary["blocking_flags"] = current_user_blocking_flags(
             payload)
         fields["response_body_summary"] = current_user_summary
@@ -2431,21 +2589,31 @@ def trace_http_response(request_id: str, method: str, requested_url: str, *,
                       else requested_url)
         fields["response_body_summary"] = change_profile_picture_response_summary(
             body_text, url=avatar_url, http_status=status_code)
+        if status_code == 400:
+            fields["http_error_diagnostics"] = response_diagnostics
         fields["response_body_policy"] = "avatar_bind_diagnostics_only"
     elif is_profile_edit:
         profile_url = (response_url if is_profile_edit_url(response_url)
                        else requested_url)
-        fields["response_body_summary"] = profile_edit_response_summary(
+        profile_summary = profile_edit_response_summary(
             body_text, url=profile_url, http_status=status_code)
+        if status_code == 400:
+            profile_summary["response_diagnostics"] = response_diagnostics
+        fields["response_body_summary"] = profile_summary
         fields["response_body_policy"] = "profile_values_omitted"
     elif is_photo_rupload:
         fields["response_body_summary"] = rupload_response_summary(
             body_text, request_upload_id=request_upload_id
             or _request_upload_id(headers))
         fields["response_body_policy"] = "rupload_ack_safe_summary"
+    elif is_error and status_code == 400:
+        fields["response_body_summary"] = {
+            "body_kind": "instagram_http_error",
+            "response_diagnostics": response_diagnostics,
+        }
+        fields["response_body_policy"] = "error_diagnostics_only"
     elif is_error:
-        # No maximum length here: the trace file and trace task_log are full
-        # diagnostic sinks, unlike the UI-oriented detail logger.
+        # Other rejected responses retain the established masked-body trace.
         fields["response_body"] = mask_trace_text(
             body_text, redact_values=redact_values)
         if isinstance(payload, (dict, list)):

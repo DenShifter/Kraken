@@ -423,7 +423,7 @@ class HttpLogRedactionTests(unittest.TestCase):
             http_log.set_sink(previous_sink)
 
     @unittest.skipUnless(tls.curl_cffi_available(), "curl_cffi not installed")
-    def test_403_500_auth_fallback_emits_once_per_http_response(self):
+    def test_igt2_403_login_rejection_emits_once_without_cookie_fallback(self):
         previous_enabled = http_log.is_enabled()
         previous_trace = http_log.is_trace_enabled()
         previous_sink = http_log._sink
@@ -437,7 +437,7 @@ class HttpLogRedactionTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="kraken-http-fallback-") as td:
                 store = Store(Path(td) / "state.db")
                 http_log.set_trace_enabled(False)
-                task_id = store.create_task(0, "HTTP auth fallback diagnostics")
+                task_id = store.create_task(0, "HTTP IGT2 rejection diagnostics")
 
                 def sink(level, message):
                     records.append((level, message))
@@ -469,19 +469,16 @@ class HttpLogRedactionTests(unittest.TestCase):
                     mode in {"igt2", "cookie"})
                 client._cookie_auth_matches_live_user = lambda _values: True
 
-                expected = []
-                responses = []
-                for status, message in ((403, "login_required"),
-                                        (500, "internal_server_error")):
-                    marker = f"fallback-response-tail-{status}"
-                    body = json.dumps({
-                        "message": message,
-                        "diagnostic": "x" * 9000,
-                        "tail": marker,
-                    }, separators=(",", ":"))
-                    response = _RawResponse(status, body)
-                    responses.append(response)
-                    expected.append((status, marker))
+                status, message = 403, "login_required"
+                marker = f"fallback-response-tail-{status}"
+                body = json.dumps({
+                    "message": message,
+                    "diagnostic": "x" * 9000,
+                    "tail": marker,
+                }, separators=(",", ":"))
+                response = _RawResponse(status, body)
+                responses = [response]
+                expected = [(status, marker)]
 
                 def respond(_method, url, **_kwargs):
                     response = responses.pop(0)
@@ -509,12 +506,12 @@ class HttpLogRedactionTests(unittest.TestCase):
                         client._call_with_auth_fallback(
                             "POST", endpoint, operation)
 
-                self.assertEqual(attempted_modes, ["igt2", "cookie"])
-                self.assertEqual(len(records), 2)
+                self.assertEqual(attempted_modes, ["igt2"])
+                self.assertEqual(len(records), 1)
                 response_traces = [
                     json.loads(message) for message in traces
                     if json.loads(message).get("event") == "http.response"]
-                self.assertEqual(len(response_traces), 2)
+                self.assertEqual(len(response_traces), 1)
                 for status, marker in expected:
                     matching_records = [line for _level, line in records
                                         if marker in line]
@@ -714,8 +711,9 @@ class HttpLogRedactionTests(unittest.TestCase):
                 self.assertEqual(len(structured), 1)
                 level, line = structured[0]
                 self.assertEqual(level, "warn")
-                self.assertGreater(len(line), 8192)
-                self.assertIn(marker, line)
+                self.assertLess(len(line), 8192)
+                self.assertIn("bad_request", line)
+                self.assertNotIn(marker, line)
                 self.assertNotIn(secret, line)
 
                 response_traces = [
@@ -725,21 +723,25 @@ class HttpLogRedactionTests(unittest.TestCase):
                 trace = response_traces[0]
                 self.assertEqual(trace["status"], 400)
                 self.assertEqual(trace["response_body_policy"],
-                                 "full_masked_error_body")
-                self.assertGreater(len(trace["response_body"]), 8192)
-                self.assertIn(marker, trace["response_body"])
+                                 "error_diagnostics_only")
+                self.assertNotIn("response_body", trace)
+                self.assertEqual(
+                    trace["response_diagnostics"]["message"], "bad_request")
+                self.assertNotIn(marker, json.dumps(trace))
                 self.assertNotIn(secret, json.dumps(trace))
 
                 step_rows = [row for row in store.steps(10)
                              if row["message"].startswith("HTTP 400 ")]
                 self.assertEqual(len(step_rows), 1)
                 self.assertEqual(step_rows[0]["level"], "warn")
-                self.assertEqual(len(step_rows[0]["message"]), 500)
+                self.assertLess(len(step_rows[0]["message"]), 600)
+                self.assertIn("bad_request", step_rows[0]["message"])
                 self.assertNotIn(marker, step_rows[0]["message"])
                 task_steps = [row for row in store.task_logs(task_id)
                               if row["message"].startswith("HTTP 400 ")]
                 self.assertEqual(len(task_steps), 1)
                 self.assertLess(len(task_steps[0]["message"]), 600)
+                self.assertIn("bad_request", task_steps[0]["message"])
                 self.assertNotIn(marker, task_steps[0]["message"])
         finally:
             if client is not None:

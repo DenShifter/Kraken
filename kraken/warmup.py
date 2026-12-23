@@ -108,8 +108,13 @@ class IosWarmupEngine:
         return total
 
     def _get(self, endpoint: str, params: dict | None = None) -> dict:
+        request = getattr(self.cl, "request", None)
+        if not callable(request):
+            raise RuntimeError(
+                "Native iOS warmup requires a client request() transport")
         try:
-            response = self.cl.private.get(self._url(endpoint), params=params or {})
+            response = request("GET", self._url(endpoint),
+                               params=params or {})
         except Exception as exc:
             raise classify_exception(exc) from exc
         self.successful_requests += 1 if response.status_code < 400 else 0
@@ -128,9 +133,9 @@ class IosWarmupEngine:
         `Authorization: Bearer IGT:2:`, строгий
         `Content-Type: application/x-www-form-urlencoded; charset=UTF-8` и тело
         `signed_body=SIGNATURE.<json>`. Раньше здесь был прямой
-        `cl.private.post(data=dict)`: тело уходило обычной формой, без
-        signed_body, и Instagram отвечал 403 login_required — исключение
-        глоталось, и в логе задания не оставалось ни строки.
+        `private.post(data=dict)`: тело уходило обычной формой, без
+        signed_body. NativeIosClient owns both form encoding and auth/cookie
+        routing, so warmup mutations use its public `_form()` boundary.
         """
         payload = dict(data or {})
         try:
@@ -161,9 +166,13 @@ class IosWarmupEngine:
         headers = {"Content-Type": "application/json" if json_body else
                    tls.FORM_CONTENT_TYPE}
         body = json.dumps(payload) if json_body else tls.encode_signed_form(payload)
+        request = getattr(self.cl, "request", None)
+        if not callable(request):
+            raise RuntimeError(
+                "Native iOS warmup requires a client request() transport")
         try:
-            response = self.cl.private.post(
-                self._url(endpoint, version), data=body, headers=headers)
+            response = request("POST", self._url(endpoint, version),
+                               data=body, headers=headers)
         except Exception as exc:
             raise classify_exception(exc) from exc
         finally:

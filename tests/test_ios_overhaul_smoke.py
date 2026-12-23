@@ -883,9 +883,9 @@ def _check_rupload_headers(account: dict) -> None:
     client = tls.NativeIosClient(
         _TMP_ROOT / "session" / "rupload-headers.json", account=account,
         proxy="socks5://user:pass@127.0.0.1:1080")
-    # Model a successful, fresh current_user preflight and an account-bound
-    # cookie set. The source KODA dump also contains a web-only cookie that
-    # must not be used for the native Cookie route.
+    # Model a successful, fresh current_user preflight and a task-local
+    # Cookie-compatibility snapshot. A valid IGT:2 bearer must still win, and
+    # its sessionid must never be copied into the outbound Cookie header.
     client._kraken_current_user_live = True
     client._kraken_current_user_id = "5522113344"
     client._kraken_current_user_checked_at = time.time()
@@ -962,14 +962,19 @@ def _check_rupload_headers(account: dict) -> None:
             assert _header(headers, "X-IG-Timezone-Offset") == "3600", headers
             assert _header(headers, "X-Bloks-Version-Id") == "BLOKS-SMOKE-1", headers
             cookie_header = _header(headers, "Cookie")
-            assert "sessionid=5522113344%3Asmoke-session" in cookie_header, headers
-            assert "ds_user_id=5522113344" in cookie_header, headers
+            assert not cookie_header, headers
+            assert "sessionid" not in cookie_header.lower(), headers
+            assert _header(headers, "Authorization").startswith(
+                "Bearer IGT:2:"), headers
             assert "WEB-SESSION-MUST-NOT-SEND" not in cookie_header, headers
             assert "IGDID-SMOKE" not in cookie_header, headers
-            assert not _header(headers, "Authorization"), headers
-            for name in ("ig-u-ds-user-id", "ig-u-rur", "ig-u-shbid",
-                         "ig-u-shbts"):
-                assert not _header(headers, name), (name, headers)
+            assert _header(headers, "ig-u-ds-user-id") == "5522113344", headers
+            assert _header(headers, "ig-u-rur") == "RVA,1", headers
+            assert _header(headers, "ig-u-shbid") == "123456789", headers
+            assert _header(headers, "ig-u-shbts") == "1700000000", headers
+            cookie_jar = client.private.cookies.get_dict()
+            assert "sessionid" not in cookie_jar, cookie_jar
+            assert set(cookie_jar) <= {"csrftoken", "ds_user_id", "mid", "rur"}, cookie_jar
             assert _header(headers, "X-IG-WWW-Claim") == "hmac.SMOKE-CLAIM", headers
             if label == "video":
                 assert params.get("upload_media_duration_ms") == "8250", params

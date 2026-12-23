@@ -1565,14 +1565,12 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
     Порядок:
       1. `upload_id` = строка миллисекунд, `waterfall_id` = uuid4;
       2. полный бинарный POST видео с Offset=0;
-      3. централизованный auth routing отправляет rupload с account
-         Cookie/sessionid первым только после проверки live current_user и
-         совпадения cookie identity; иначе используется IGT:2 без cookie jar.
-         Смена режима допустима только после HTTP 401/403;
-      4. обложка проходит через тот же проверяемый rupload-маршрут, а
-         configure_to_clips начинает с Bearer IGT:2 и использует Cookie
-         только как fallback на 401/403; cover rupload отправляется только
-         если cover toggle on;
+      3. rupload выбирает Bearer IGT:2, если он доступен; иначе может
+         использовать проверенный same-account Cookie как исходный режим.
+         После ошибки запрос не повторяется с другим auth mode;
+      4. обложка проходит через тот же auth routing, а configure_to_clips
+         также предпочитает Bearer IGT:2 и не переключается на Cookie после
+         ошибки; cover rupload отправляется только если cover toggle on;
       5. GET к rupload возможен только как resume fallback после сетевого обрыва;
       6. пауза транскодинга 4–6 с, затем configure и до трёх ретраев
          с интервалами 6, 10 и 15 с; загрузки видео/обложки не повторяются.
@@ -1661,9 +1659,9 @@ def publish_reels(cl, *, video_bytes: bytes, caption: str, video_meta: dict,
 
     if last is not None:
         # NativeIosClient already applies the centralized IGT:2-first,
-        # cookie-fallback route within each configure call. Keep transcode and
-        # publish retries here, but do not let ApiEngine restart the whole
-        # video/cover chain after the configure outcome becomes ambiguous.
+        # one-mode-per-request policy within each configure call. Keep bounded
+        # transcode/publish retries here, but do not let ApiEngine restart the
+        # whole video/cover chain after the configure outcome becomes ambiguous.
         from .engines.base import EngineError, ErrorKind, classify_exception
         classified = classify_exception(last)
         if (classified.kind == ErrorKind.THROTTLE

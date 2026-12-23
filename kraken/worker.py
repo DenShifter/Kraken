@@ -4060,22 +4060,6 @@ class Runner:
                 or self._profile_csv_needed(preset))
 
     @staticmethod
-    def _is_avatar_bind_http_400(exc: Exception) -> bool:
-        """Whether an avatar's change_profile_picture POST got HTTP 400."""
-        response = getattr(exc, "response", None)
-        try:
-            status = int(getattr(response, "status_code", 0) or 0)
-        except (TypeError, ValueError):
-            status = 0
-        endpoint = (getattr(exc, "_kraken_endpoint", "")
-                    or getattr(exc, "_kraken_request_path", "")
-                    or getattr(response, "url", "")
-                    or getattr(response, "final_url", ""))
-        path = str(endpoint or "").split("?", 1)[0].rstrip("/").lower()
-        return (status == 400 and
-                path.endswith("/api/v1/accounts/change_profile_picture"))
-
-    @staticmethod
     def _profile_http_status(exc: Exception) -> int:
         """Find an HTTP response status through normalized/raw exceptions."""
         pending = [exc]
@@ -4257,38 +4241,89 @@ class Runner:
                 return (value or getattr(engine, "_kraken_avatar_ig_status", None)
                         or None)
 
+            def stop_after_avatar_failure(exc=None):
+                failure = exc or RuntimeError("avatar source is unavailable")
+                if exc is not None:
+                    self._check_profile_stop(exc)
+                failed_step = "change_profile_picture"
+                error_code = "avatar_update_failed"
+                skipped = self._skipped_steps_after(failed_step)
+                ig_status = avatar_ig_status(failure) if exc is not None else None
+                for name, value in (
+                        ("avatar_update_status", "failed"),
+                        ("_kraken_task_failed_step", failed_step),
+                        ("_kraken_task_error_code", error_code),
+                        ("_kraken_skipped_steps", skipped)):
+                    try:
+                        setattr(failure, name, value)
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._record_task_failure(
+                    aid, failure, failed_step=failed_step,
+                    error_code=error_code, skipped_steps=skipped,
+                    avatar_update_status="failed", ig_status=ig_status)
+                try:
+                    from . import http_log
+                    failure_reason = str(getattr(
+                        failure, "avatar_update_reason", "") or failure)
+                    failure_reason = http_log.mask_secrets(
+                        http_log.mask_trace_text(failure_reason),
+                        max_length=180)
+                except Exception:  # noqa: BLE001
+                    failure_reason = "ошибка загрузки аватара"
+                self.store.step(
+                    aid,
+                    "аватарка не обновлена: avatar_update_status=failed · "
+                    f"reason={failure_reason} · "
+                    "подготовка публикации аккаунта остановлена",
+                    stage="profile", level="warn", job_id=jid)
+
+                # Preserve the established account/session/challenge handling.
+                # Other failed avatar requests use the profile fail-fast;
+                # Auth and HTTP 401/403/429 retain their established
+                # session/throttle classification instead of being reclassified.
+                if (classify_exception(failure).kind in self._FATAL_KINDS
+                        or self._profile_http_status(failure) in (401, 403, 429)):
+                    self._reraise_profile_stop(failure)
+
+                wrapped = self._profile_stop_exception(
+                    failed_step, failure, error_code)
+                wrapped.avatar_update_status = "failed"
+                wrapped._kraken_skipped_steps = skipped
+                wrapped._kraken_task_failed_step = failed_step
+                wrapped._kraken_task_error_code = error_code
+                if ig_status:
+                    wrapped.avatar_ig_status = ig_status
+                try:
+                    wrapped.avatar_update_http_status = int(
+                        getattr(failure, "avatar_update_http_status", 0) or
+                        getattr(getattr(failure, "response", None),
+                                "status_code", 0) or 0)
+                except (TypeError, ValueError):
+                    pass
+                raise wrapped from failure
+
             if not folder:
                 reason = "папка с аватарками не задана"
             elif not avatar_path.is_dir():
-                reason = f"папка с аватарками не найдена или не является папкой: {folder}"
+                reason = "папка с аватарками недоступна"
             else:
                 photos = stories.scan_folder(avatar_path).get("photos") or []
                 if photos:
                     path = random.choice(photos)
                 else:
-                    reason = ("в папке нет изображений подходящего формата "
-                              f"(JPG/JPEG/PNG/WEBP): {folder}")
+                    reason = "в папке нет изображений JPG/JPEG/PNG/WEBP"
 
             if not path:
                 self.store.step(aid, f"аватарка не обновлена: {reason}",
                                 stage="profile", level="warn", job_id=jid)
-                self._record_task_failure(
-                    aid, failed_step="change_profile_picture",
-                    error_code="avatar_missing",
-                    avatar_update_status="failed")
+                stop_after_avatar_failure()
             else:
                 try:
                     ok_av = engine.change_avatar(Path(path))
                     if ok_av is False:
-                        self.store.step(
-                            aid, "аватарка не обновлена: клиент вернул отказ; "
-                                 "файл сохранён",
-                            stage="profile", level="warn", job_id=jid)
-                        self._record_task_failure(
-                            aid, failed_step="change_profile_picture",
-                            error_code="avatar_update_failed",
-                            avatar_update_status="failed",
-                            ig_status=avatar_ig_status())
+                        stop_after_avatar_failure(RuntimeError(
+                            "avatar change was rejected by the client"))
                     elif ok_av is None:
                         self.store.step(
                             aid, "аватарка не обновлена: клиент не подтвердил "
@@ -4322,52 +4357,24 @@ class Runner:
                                     stage="profile", level="warn",
                                     job_id=jid)
                 except Exception as exc:  # noqa: BLE001
-                    if self._is_avatar_bind_http_400(exc):
-                        # A rejected avatar bind is non-fatal: do not consume
-                        # later requested profile edits just because this one
-                        # field was rejected. Fatal auth/challenge responses
-                        # still propagate through _reraise_profile_stop.
-                        self._reraise_profile_stop(exc)
-                        from . import http_log
-                        response = getattr(exc, "response", None)
-                        reason = str(getattr(
-                            exc, "avatar_update_reason", "") or "")
-                        if not reason:
-                            reason = http_log.change_profile_picture_failure_reason(
-                                getattr(response, "text", ""),
-                                url=(getattr(exc, "_kraken_endpoint", "")
-                                     or getattr(response, "url", "")),
-                                http_status=400)
-                        reason = http_log.mask_trace_text(reason)[:260]
-                        self._record_task_failure(
-                            aid, exc,
-                            failed_step="change_profile_picture",
-                            error_code="avatar_bind_failed",
-                            avatar_update_status="failed",
-                            ig_status=avatar_ig_status(exc))
-                        self.store.step(
-                            aid,
-                            "аватарка не обновлена: avatar_update_status=failed · "
-                            f"reason={reason or 'HTTP 400'} · остальные "
-                            "изменения профиля продолжаются",
-                            stage="profile", level="warn", job_id=jid)
-                    else:
-                        self._check_profile_stop(exc)
-                        avatar_status = str(getattr(
-                            exc, "avatar_update_status", "failed") or "failed").lower()
-                        if avatar_status not in {"failed", "unconfirmed"}:
-                            avatar_status = "failed"
-                        self._record_task_failure(
-                            aid, exc,
-                            failed_step="change_profile_picture",
-                            error_code=self._profile_failure_code(
-                                "change_profile_picture", avatar_status),
-                            avatar_update_status=avatar_status,
-                            ig_status=avatar_ig_status(exc))
-                        self.store.step(
-                            aid, f"аватарка не обновлена: {str(exc)[:160]}",
-                            stage="profile", level="warn", job_id=jid)
-                        self._reraise_profile_stop(exc)
+                    avatar_status = str(getattr(
+                        exc, "avatar_update_status", "failed") or "failed").lower()
+                    if avatar_status not in {"failed", "unconfirmed"}:
+                        avatar_status = "failed"
+                    if avatar_status == "failed":
+                        stop_after_avatar_failure(exc)
+                    self._check_profile_stop(exc)
+                    self._record_task_failure(
+                        aid, exc,
+                        failed_step="change_profile_picture",
+                        error_code=self._profile_failure_code(
+                            "change_profile_picture", avatar_status),
+                        avatar_update_status=avatar_status,
+                        ig_status=avatar_ig_status(exc))
+                    self.store.step(
+                        aid, "аватарка не обновлена: результат не подтверждён",
+                        stage="profile", level="warn", job_id=jid)
+                    self._reraise_profile_stop(exc)
 
         # ---- 4. имя профиля ----
         if _int_flag(preset.get("profile_name_on")):
@@ -5078,6 +5085,15 @@ class Runner:
         ekind = classified.kind
         retryable = classified.retryable
         text = str(classified)[:500]
+
+        def task_error_attr(name, default=""):
+            for target in (exc, classified, getattr(classified, "raw", None),
+                           getattr(exc, "raw", None)):
+                value = getattr(target, name, None) if target is not None else None
+                if value not in (None, ""):
+                    return value
+            return default
+
         jid = int(job.get("id") or 0)
         try:
             current = self.store.job(jid) if jid else None
@@ -5130,12 +5146,13 @@ class Runner:
         # к бану). Файл сессии не трогаем: пользователь может переимпортировать
         # ту же сессию или вставить новую.
         if ekind == ErrorKind.SESSION:
-            failed_step = (getattr(exc, "_kraken_task_failed_step", "")
-                           or getattr(classified, "_kraken_task_failed_step", "")
+            failed_step = (task_error_attr("_kraken_task_failed_step")
                            or self._ctx_get("_active_task_step") or "publish")
+            error_code = (task_error_attr("_kraken_task_error_code")
+                          or "session_expired")
             self._record_task_failure(
                 acc["id"], classified, failed_step=failed_step,
-                error_code="session_expired", account_status="session_expired",
+                error_code=error_code, account_status="session_expired",
                 session_expired=True,
                 skipped_steps=self._skipped_steps_after(failed_step))
             # Сначала гасим остаток пачки, потом — статус и выключение
@@ -5172,11 +5189,13 @@ class Runner:
             return
 
         if ekind in (ErrorKind.AUTH, ErrorKind.CHALLENGE, ErrorKind.BANNED):
-            failed_step = (getattr(exc, "_kraken_task_failed_step", "")
+            failed_step = (task_error_attr("_kraken_task_failed_step")
                            or self._ctx_get("_active_task_step") or "publish")
+            error_code = (task_error_attr("_kraken_task_error_code")
+                          or "step_exception")
             self._record_task_failure(
                 acc["id"], classified, failed_step=failed_step,
-                error_code="step_exception",
+                error_code=error_code,
                 skipped_steps=self._skipped_steps_after(failed_step))
             # Бан/чекпоинт: пачку дальше не везём. Остаток снимаем ДО
             # статуса «Бан»/«Чекпоинт» и любых пауз — иначе отменённые
@@ -5250,7 +5269,10 @@ class Runner:
                 acc["id"], classified, failed_step=failed_step,
                 error_code=code,
                 skipped_steps=(getattr(exc, "_kraken_skipped_steps", ())
-                               or getattr(classified, "_kraken_skipped_steps", ())))
+                               or getattr(classified, "_kraken_skipped_steps", ())),
+                avatar_update_status=task_error_attr(
+                    "avatar_update_status", None),
+                ig_status=task_error_attr("avatar_ig_status", None))
             self.store.finish_job(job["id"], "failed", error=text, engine=kind)
             self.store.set_status(acc["id"], "error",
                                   f"остановлено после ошибки шага {failed_step}")

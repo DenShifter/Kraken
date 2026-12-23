@@ -275,40 +275,37 @@ class WwwClaimStateTests(unittest.TestCase):
             rebuilt = engine._build()
         self.assertEqual(rebuilt.headers["X-IG-WWW-Claim"], fresh_403)
 
-    def test_edit_profile_igt2_to_cookie_fallback_carries_fresh_claim(self):
+    def test_edit_profile_igt2_failure_does_not_retry_and_keeps_fresh_claim(self):
         account = self.add_account()
-        fresh = "hmac.claim-before-cookie-fallback"
-        responses = [
-            FakeResponse(403, headers={"x-ig-set-www-claim": fresh},
-                         payload={"message": "login_required"}),
-            FakeResponse(200, payload={"status": "ok"}),
-        ]
+        fresh = "hmac.claim-from-igt2-error"
         client = self.make_client(
-            account, lambda _method, _url, _kwargs: responses.pop(0))
+            account,
+            lambda _method, _url, _kwargs: FakeResponse(
+                403, headers={"x-ig-set-www-claim": fresh},
+                payload={"message": "login_required"}))
 
         def send(mode):
-            options = {"_kraken_auth_mode": mode}
-            if mode == "cookie":
-                options["_kraken_cookie_values"] = (
-                    client._route_cookie_values())
             return client.request(
                 "POST", "/api/v1/accounts/edit_profile/",
-                data="signed_body=test", **options)
+                data="signed_body=test", _kraken_auth_mode=mode)
 
-        result = client._call_with_auth_fallback(
-            "POST", "/api/v1/accounts/edit_profile/", send)
-        self.assertEqual(result.json()["status"], "ok")
-        first, second = client.private.calls
-        self.assertTrue(header(first, "Authorization").startswith("Bearer IGT:2:"))
-        self.assertFalse(header(first, "Cookie"))
-        self.assertEqual(header(second, "X-IG-WWW-Claim"), fresh)
-        self.assertFalse(header(second, "Authorization"))
-        self.assertIn("sessionid=", header(second, "Cookie"))
+        with self.assertRaises(tls.NativeHttpError) as raised:
+            client._call_with_auth_fallback(
+                "POST", "/api/v1/accounts/edit_profile/", send)
+
+        self.assertEqual(raised.exception.response.status_code, 403)
+        self.assertEqual(len(client.private.calls), 1)
+        request = client.private.calls[0]
+        self.assertTrue(header(request, "Authorization").startswith(
+            "Bearer IGT:2:"))
+        self.assertFalse(header(request, "Cookie"))
+        self.assertFalse(client._kraken_last_request_auth_metadata[
+            "has_sessionid"])
         self.assertEqual(client.state["www_claim"], fresh)
+        self.assertEqual(client.headers["X-IG-WWW-Claim"], fresh)
         metadata = json.loads(self.store.account(account["id"])["ios_meta_json"])
         self.assertEqual(metadata["www_claim"], fresh)
-
-    def test_avatar_bind_http_400_keeps_cookie_priority_but_saves_valid_claim(self):
+    def test_avatar_bind_http_400_uses_igt2_and_saves_valid_claim(self):
         account = self.add_account()
         fresh = "hmac.claim-from-avatar-400"
         client = self.make_client(account, lambda *_: FakeResponse(
@@ -323,12 +320,16 @@ class WwwClaimStateTests(unittest.TestCase):
                 _kraken_cookie_values=cookies)
 
         self.assertEqual(len(client.private.calls), 1)
-        self.assertIn("sessionid=", header(client.private.calls[0], "Cookie"))
-        self.assertFalse(header(client.private.calls[0], "Authorization"))
+        request = client.private.calls[0]
+        self.assertTrue(header(request, "Authorization").startswith(
+            "Bearer IGT:2:"))
+        self.assertFalse(header(request, "Cookie"))
+        request_auth = client._kraken_last_request_auth_metadata
+        self.assertFalse(request_auth["has_sessionid"])
+        self.assertNotIn("sessionid", request_auth["request_cookie_names"])
         self.assertEqual(client.state["www_claim"], fresh)
         self.assertEqual(client.headers["X-IG-WWW-Claim"], fresh)
         self.assert_persisted_claim(account["id"], client.session_file, fresh)
-
     def test_avatar_preflight_recovers_valid_account_session_claim_after_zero_fallback(self):
         account = self.add_account()
         saved = "hmac.claim-in-account-session"

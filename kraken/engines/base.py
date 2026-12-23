@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from ..session_files import account_session_dir
 
@@ -181,29 +182,47 @@ class BaseEngine(abc.ABC):
 
 
 def _suspended_challenge_url(value: Any) -> str:
-    """Return ``challenge.url`` when it explicitly points at suspension.
+    """Return an explicit challenge/suspension path, never a free-text hit.
 
-    Instagram has used the same ``challenge_required`` message for both a
-    recoverable checkpoint and a permanently suspended account.  The URL in
-    the structured ``challenge`` block is the distinguishing signal.  Accept
-    exception wrappers, response objects, JSON text, and Python-repr dicts so
-    native iOS, legacy API, and upload errors all share one classifier.
+    Instagram can report the same challenge marker for a checkpoint and a
+    suspended account. Only a structured challenge URL/API path whose *path*
+    contains a suspended route is evidence of suspension; query text or an
+    unrelated message that merely says "suspended" is not.
     """
     seen: set[int] = set()
+
+    def suspended_path(candidate: Any) -> str:
+        text = str(candidate or "").strip()
+        if not text:
+            return ""
+        try:
+            path = urlsplit(text).path if "://" in text else text
+        except (TypeError, ValueError):
+            path = text
+        path = unquote(path.split("?", 1)[0].split("#", 1)[0]).lower()
+        if (re.search(r"(?:^|/)accounts/suspended(?:/|$)", path)
+                or re.search(r"(?:^|/)suspended(?:/|$)", path)):
+            return text
+        return ""
 
     def visit(node: Any, depth: int = 0) -> str:
         if depth > 12 or node is None:
             return ""
         if isinstance(node, dict):
-            challenge = next((item for key, item in node.items()
-                              if str(key).lower() == "challenge"), None)
-            if isinstance(challenge, dict):
-                url = next((item for key, item in challenge.items()
-                            if str(key).lower() == "url"), "")
-                url = str(url or "").strip()
-                if "suspended" in url.lower():
-                    return url
-            for child in node.values():
+            for key, child in node.items():
+                key_lower = str(key).strip().lower()
+                if key_lower in {"challenge_api_path", "challenge_url"}:
+                    found = suspended_path(child)
+                    if found:
+                        return found
+                if key_lower == "challenge" and isinstance(child, dict):
+                    for path_key in ("url", "api_path", "challenge_api_path"):
+                        found = suspended_path(next((item for name, item
+                                                     in child.items()
+                                                     if str(name).strip().lower()
+                                                     == path_key), ""))
+                        if found:
+                            return found
                 found = visit(child, depth + 1)
                 if found:
                     return found
@@ -219,7 +238,8 @@ def _suspended_challenge_url(value: Any) -> str:
             if identity in seen:
                 return ""
             seen.add(identity)
-            for attr in ("_kraken_last_json", "raw", "data", "response"):
+            for attr in ("_kraken_last_json", "raw", "data", "response",
+                         "location", "final_url"):
                 try:
                     child = getattr(node, attr, None)
                 except Exception:  # noqa: BLE001
@@ -234,7 +254,7 @@ def _suspended_challenge_url(value: Any) -> str:
             return ""
         if isinstance(node, str):
             text = node.strip()
-            if text.startswith(("{", "[")):
+            if text.startswith(("{", "[", "(")):
                 try:
                     parsed = json.loads(text)
                 except (TypeError, ValueError):
@@ -242,13 +262,19 @@ def _suspended_challenge_url(value: Any) -> str:
                         import ast
                         parsed = ast.literal_eval(text)
                     except (SyntaxError, ValueError):
-                        return ""
-                return visit(parsed, depth + 1)
+                        parsed = None
+                if parsed is not None:
+                    return visit(parsed, depth + 1)
+            # Legacy exceptions sometimes embed the challenge path in a URL
+            # rather than retaining the decoded JSON or response object.
+            for match in re.finditer(
+                    r"(?:https?://[^\s\"'<>]+|/[^\s\"'<>]*)", text,
+                    re.IGNORECASE):
+                found = suspended_path(match.group(0).rstrip(",.;)"))
+                if found:
+                    return found
             return ""
 
-        # NativeHttpError carries a response object rather than its decoded
-        # JSON.  Read only already-buffered response data; this never performs
-        # another request.
         identity = id(node)
         if identity in seen:
             return ""
@@ -288,6 +314,13 @@ def _has_challenge_response(value: Any) -> bool:
                         and str(child or "").strip().lower()
                         == "challenge_required"):
                     return True
+                if (key_lower == "challenge_type"
+                        and str(child or "").strip()):
+                    return True
+                if key_lower == "challenge_api_path":
+                    path = str(child or "").lower().split("?", 1)[0]
+                    if "challenge" in path or "checkpoint" in path:
+                        return True
                 if key_lower == "challenge" and child is not None:
                     return True
                 if visit(child, depth + 1):
@@ -345,6 +378,209 @@ def _has_challenge_response(value: Any) -> bool:
         return False
 
     return visit(value)
+
+
+_SUSPENDED_ERROR_VALUES = frozenset({
+    "account_suspended", "accounts_suspended",
+    "account_is_suspended", "account_was_suspended",
+    "account_has_been_suspended", "your_account_is_suspended",
+    "your_account_was_suspended", "your_account_has_been_suspended",
+    "account_disabled", "account_is_disabled", "account_was_disabled",
+    "your_account_is_disabled", "your_account_was_disabled",
+    "account_deactivated", "account_is_deactivated", "user_suspended",
+    "user_disabled", "user_inactive",
+})
+
+
+def _has_explicit_suspended_response(value: Any) -> bool:
+    """Recognize only a structured suspended marker or suspended route."""
+    if _suspended_challenge_url(value):
+        return True
+    seen: set[int] = set()
+
+    def visit(node: Any, depth: int = 0) -> bool:
+        if depth > 12 or node is None:
+            return False
+        if isinstance(node, dict):
+            for key, child in node.items():
+                key_lower = str(key).strip().lower()
+                if key_lower in {
+                        "status", "error_type", "error_code", "challenge_type",
+                        "message", "reason", "error"}:
+                    if isinstance(child, (str, int)) and not isinstance(child, bool):
+                        normalized = re.sub(
+                            r"[^a-z0-9]+", "_", str(child).strip().lower()
+                        ).strip("_")
+                        if (normalized == "suspended"
+                                and key_lower in {"error_type", "error_code",
+                                                  "challenge_type"}):
+                            return True
+                        if normalized in _SUSPENDED_ERROR_VALUES:
+                            return True
+                if visit(child, depth + 1):
+                    return True
+            return False
+        if isinstance(node, (list, tuple)):
+            return any(visit(child, depth + 1) for child in node[:32])
+        if isinstance(node, BaseException):
+            identity = id(node)
+            if identity in seen:
+                return False
+            seen.add(identity)
+            for attr in ("_kraken_last_json", "raw", "data", "response"):
+                try:
+                    child = getattr(node, attr, None)
+                except Exception:  # noqa: BLE001
+                    child = None
+                if visit(child, depth + 1):
+                    return True
+            return any(visit(child, depth + 1)
+                       for child in (getattr(node, "args", ()) or ()))
+        if isinstance(node, str):
+            text = node.strip()
+            if text.startswith(("{", "[", "(")):
+                try:
+                    parsed = json.loads(text)
+                except (TypeError, ValueError):
+                    try:
+                        import ast
+                        parsed = ast.literal_eval(text)
+                    except (SyntaxError, ValueError):
+                        return False
+                return visit(parsed, depth + 1)
+            # Unstructured exception prose is not proof of a suspended
+            # account, even when it consists of the word "suspended" alone.
+            # Explicit markers are accepted only from parsed response fields.
+            return False
+        identity = id(node)
+        if identity in seen:
+            return False
+        seen.add(identity)
+        try:
+            text = getattr(node, "text", "")
+        except Exception:  # noqa: BLE001
+            text = ""
+        if visit(text, depth + 1):
+            return True
+        try:
+            json_method = getattr(node, "json", None)
+        except Exception:  # noqa: BLE001
+            json_method = None
+        if callable(json_method):
+            try:
+                return visit(json_method(), depth + 1)
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    return visit(value)
+
+
+_RATE_LIMIT_MARKERS = (
+    "feedback_required", "sentry_block", "too many requests", "too_many_requests",
+    "rate limit", "rate_limit", "rate_limited", "try again later",
+)
+
+
+def _has_rate_limit_response(value: Any, *, include_status: bool = True) -> bool:
+    """Detect rate-limit evidence; optionally include an HTTP 429 status."""
+    seen: set[int] = set()
+
+    def visit(node: Any, depth: int = 0) -> bool:
+        if depth > 12 or node is None:
+            return False
+        if isinstance(node, dict):
+            for key, child in node.items():
+                low_key = str(key).strip().lower()
+                if include_status and low_key in {"status_code", "http_status"}:
+                    try:
+                        if int(child) == 429:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
+                if low_key in {
+                        "message", "error_type", "error_code", "feedback_title",
+                        "feedback_message", "reason", "error"}:
+                    if any(marker in str(child or "").lower()
+                           for marker in _RATE_LIMIT_MARKERS):
+                        return True
+                if visit(child, depth + 1):
+                    return True
+            return False
+        if isinstance(node, (list, tuple)):
+            return any(visit(child, depth + 1) for child in node[:32])
+        if isinstance(node, BaseException):
+            identity = id(node)
+            if identity in seen:
+                return False
+            seen.add(identity)
+            response = getattr(node, "response", None)
+            if include_status:
+                try:
+                    if int(getattr(response, "status_code", 0) or 0) == 429:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            for attr in ("_kraken_last_json", "raw", "data", "response"):
+                try:
+                    child = getattr(node, attr, None)
+                except Exception:  # noqa: BLE001
+                    child = None
+                if visit(child, depth + 1):
+                    return True
+            return any(visit(child, depth + 1)
+                       for child in (getattr(node, "args", ()) or ()))
+        if isinstance(node, str):
+            text = node.strip()
+            if text.startswith(("{", "[", "(")):
+                try:
+                    parsed = json.loads(text)
+                except (TypeError, ValueError):
+                    try:
+                        import ast
+                        parsed = ast.literal_eval(text)
+                    except (SyntaxError, ValueError):
+                        parsed = None
+                if parsed is not None:
+                    return visit(parsed, depth + 1)
+            return any(marker in text.lower() for marker in _RATE_LIMIT_MARKERS)
+        identity = id(node)
+        if identity in seen:
+            return False
+        seen.add(identity)
+        try:
+            text = getattr(node, "text", "")
+        except Exception:  # noqa: BLE001
+            text = ""
+        if visit(text, depth + 1):
+            return True
+        try:
+            json_method = getattr(node, "json", None)
+        except Exception:  # noqa: BLE001
+            json_method = None
+        if callable(json_method):
+            try:
+                return visit(json_method(), depth + 1)
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    return visit(value)
+
+
+def _rate_limit_error(raw: Any) -> EngineError:
+    status = 0
+    response = getattr(raw, "response", None)
+    try:
+        status = int(getattr(response, "status_code", 0) or 0)
+    except (TypeError, ValueError):
+        status = 0
+    status_note = f" (HTTP {status})" if status else ""
+    return EngineError(
+        "Instagram временно ограничил запрос"
+        f"{status_note} (rate limit); аккаунт не помечается как заблокированный.",
+        ErrorKind.THROTTLE, retryable=True, raw=raw,
+        short=f"Instagram просит подождать{status_note}")
 
 
 def _banned_suspended_error(raw: Any = None) -> EngineError:
@@ -484,9 +720,14 @@ def classify_exception(exc: Exception) -> EngineError:
     if isinstance(exc, EngineError):
         if exc.kind == ErrorKind.BANNED:
             return exc
-        if _suspended_challenge_url(exc.raw) or \
-                _suspended_challenge_url(str(exc)):
+        if (_suspended_challenge_url(exc.raw)
+                or _has_explicit_suspended_response(exc.raw)
+                or _suspended_challenge_url(str(exc))):
             return _banned_suspended_error(exc.raw or exc)
+        if _has_rate_limit_response(exc.raw, include_status=False):
+            if exc.kind == ErrorKind.THROTTLE and not exc.retryable:
+                return exc
+            return _rate_limit_error(exc.raw or exc)
         if _has_challenge_response(exc.raw):
             return _checkpoint_error(exc.raw, str(exc))
         if exc.kind == ErrorKind.CHALLENGE:
@@ -500,6 +741,13 @@ def classify_exception(exc: Exception) -> EngineError:
             if exc.kind == ErrorKind.SESSION and not exc.retryable:
                 return exc
             return _logout_reason_2_error(exc)
+        if exc.kind == ErrorKind.THROTTLE and not exc.retryable:
+            # A bounded endpoint-specific retry loop has already exhausted
+            # this outcome; preserve its terminal retry policy downstream.
+            return exc
+        if (exc.kind in (ErrorKind.UNKNOWN, ErrorKind.NETWORK, ErrorKind.THROTTLE)
+                and _has_rate_limit_response(exc.raw)):
+            return _rate_limit_error(exc.raw or exc)
         return exc
 
     name = type(exc).__name__
@@ -507,12 +755,17 @@ def classify_exception(exc: Exception) -> EngineError:
     # A structured challenge URL is the most specific signal: if it points
     # at suspension, that wins even when the payload also includes a logout
     # reason or generic checkpoint markers.
-    if _suspended_challenge_url(exc):
+    if (_suspended_challenge_url(exc)
+            or _has_explicit_suspended_response(exc)):
         return _banned_suspended_error(exc)
 
+    # Rate-limit markers must win over an incidental challenge field in the
+    # same HTTP 400 payload. The challenge key alone is not a suspension code.
+    if _has_rate_limit_response(exc, include_status=False):
+        return _rate_limit_error(exc)
+
     # A structured challenge message/block is more specific than a generic
-    # logout reason. Suspended URLs were handled just above; other challenges
-    # remain recoverable checkpoints.
+    # logout reason. Only explicit suspended routes/codes were handled above.
     if _has_challenge_response(exc):
         return _checkpoint_error(exc, str(exc))
 
@@ -673,8 +926,6 @@ def classify_exception(exc: Exception) -> EngineError:
                 f"Аккаунт и сессия целы — до Instagram запрос не дошёл.",
                 ErrorKind.PROXY, retryable=True, raw=exc,
                 short="прокси отказал — нужен другой адрес")
-        if "suspended" in low:
-            return _banned_suspended_error(exc)
         if any(m in low for m in ("challenge_required", "checkpoint_required",
                                   "consent_required", "чекпоинт")):
             return _checkpoint_error(
@@ -685,13 +936,10 @@ def classify_exception(exc: Exception) -> EngineError:
                 f"Сессия не действительна (HTTP {status}): {str(exc)[:220]}",
                 ErrorKind.SESSION, retryable=True, raw=exc,
                 short="сессия истекла — нужен новый вход")
-        if any(m in low for m in ("please wait", "feedback_required",
-                                  "sentry_block", "too many requests",
-                                  "rate limit", "429")):
-            return EngineError(
-                f"Instagram притормозил запрос (HTTP {status}): {str(exc)[:220]}",
-                ErrorKind.THROTTLE, retryable=True, raw=exc,
-                short="Instagram просит подождать")
+        if "please wait" in low:
+            return _rate_limit_error(exc)
+        if status == 429:
+            return _rate_limit_error(exc)
         if status:
             return EngineError(str(exc), ErrorKind.UNKNOWN, retryable=True,
                                raw=exc, short=f"HTTP {status}: запрос отклонён")
@@ -835,8 +1083,11 @@ def classify_exception(exc: Exception) -> EngineError:
             ErrorKind.LOGIN_DELAY, retryable=True, raw=exc,
             short="вход отложен — Instagram просит подождать")
 
-    if "suspended" in text or "accounts/suspended" in text:
+    if _has_explicit_suspended_response(exc):
         return _banned_suspended_error(exc)
+
+    if _has_rate_limit_response(exc):
+        return _rate_limit_error(exc)
 
     if "sentry_block" in text:
         return EngineError(

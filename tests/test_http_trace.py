@@ -116,15 +116,17 @@ class HttpTraceTests(unittest.TestCase):
             "timezone.resolved",
             resolved_timezone="America/Los_Angeles",
             resolved_timezone_offset=-28800,
-            timezone_source="geo",
+            timezone_source="proxy_geo",
+            timezone_fallback_reason="",
             proxy_geo_timezone="America/Los_Angeles",
-            timezone_mismatch=True)
+            timezone_mismatch=False)
         row = json.loads(line)
         self.assertEqual(row["resolved_timezone"], "America/Los_Angeles")
         self.assertEqual(row["resolved_timezone_offset"], -28800)
-        self.assertEqual(row["timezone_source"], "geo")
+        self.assertEqual(row["timezone_source"], "proxy_geo")
+        self.assertEqual(row["timezone_fallback_reason"], "")
         self.assertEqual(row["proxy_geo_timezone"], "America/Los_Angeles")
-        self.assertIs(row["timezone_mismatch"], True)
+        self.assertIs(row["timezone_mismatch"], False)
 
     def test_native_startup_trace_records_session_account_proxy_and_default_origins(self):
         http_log.set_trace_enabled(True)

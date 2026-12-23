@@ -111,6 +111,8 @@ up = sess.calls[0]
 chk("первый запрос — rupload_igphoto",
     "rupload_igphoto" in up["url"], up["url"][:60])
 hdrs = up["kw"]["headers"]
+chk("Content-Length соответствует rupload bytes",
+    hdrs.get("Content-Length") == str(len(up["kw"]["data"])))
 rup = json.loads(hdrs["X-Instagram-Rupload-Params"])
 chk("в Rupload-Params НЕТ retry_context", "retry_context" not in rup, str(rup))
 chk("в Rupload-Params НЕТ xsharing_user_ids",
@@ -184,6 +186,8 @@ res2 = ios_avatar.set_profile_picture(
     FakeClient(bad), img,
     on_step=lambda t, lv="info": steps2.append(t), dump=False)
 chk("неудача → ok=False", res2["ok"] is False, str(res2))
+chk("rupload HTTP error sets avatar_update_status=failed",
+    res2["avatar_update_status"] == "failed", str(res2))
 chk("неудача содержит HTTP-код", "400" in res2["error"], res2["error"])
 chk("неудача записана в лог с ⚠️",
     any("⚠️ аватарка не установлена" in t for t in steps2),
@@ -194,6 +198,8 @@ soft = FakeSession(status=200, payload={"status": "fail",
                                         "message": "try again later"})
 res3 = ios_avatar.set_profile_picture(FakeClient(soft), img, dump=False)
 chk("status=fail тоже считается неудачей", res3["ok"] is False, str(res3))
+chk("rupload status=fail sets avatar_update_status=failed",
+    res3["avatar_update_status"] == "failed", str(res3))
 
 # файла нет — не тихий пропуск, а явная причина
 res4 = ios_avatar.set_profile_picture(FakeClient(FakeSession()),
@@ -202,7 +208,7 @@ chk("нет файла → ok=False с причиной", res4["ok"] is False, r
 
 print()
 print("=" * 74)
-print("4. КАРТИНКА ГОТОВИТСЯ ПОД ПРОФИЛЬ (квадрат 1080)")
+print("4. КАРТИНКА: ASPECT RATIO СОХРАНЯЕТСЯ, EDGE ≤1080")
 print("=" * 74)
 
 from kraken import ios_avatar as ia  # noqa: E402
@@ -210,7 +216,8 @@ data, mime = ia._image_bytes(img)
 chk("отдано JPEG", mime == "image/jpeg", mime)
 import io  # noqa: E402
 out = Image.open(io.BytesIO(data))
-chk("картинка квадратная", out.size[0] == out.size[1], str(out.size))
+chk("исходное соотношение сторон сохранено",
+    out.size[0] * 1200 == out.size[1] * 1600, str(out.size))
 chk("не больше 1080", max(out.size) <= 1080, str(out.size))
 
 print()

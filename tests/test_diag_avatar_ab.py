@@ -266,6 +266,16 @@ class AvatarDiagnosticTests(unittest.TestCase):
                        "WEB-SESSION-SECRET", "SESSION-SECRET", "TOKEN-SECRET"):
             self.assertNotIn(secret, message)
 
+    def test_multipart_boundary_is_random_neutral_hex(self):
+        boundary, body = diag._make_multipart(
+            [("_uid", "10101")], b"diagnostic-jpeg")
+
+        self.assertRegex(boundary, r"^[0-9a-f]{32}$")
+        self.assertNotIn("kraken", boundary.lower())
+        self.assertIn(("--" + boundary + "\r\n").encode("ascii"), body)
+        self.assertTrue(body.endswith(("--" + boundary + "--\r\n")
+                                       .encode("ascii")))
+
     def test_avatar_identity_uses_guid_uuid_and_explicit_device_id(self):
         client = FakeNativeClient()
         self.assertEqual(diag._avatar_identity_fields(client), {

@@ -379,8 +379,14 @@ class Step5BioSessionAuditTests(unittest.TestCase):
         }
         with patch("kraken.ios_avatar._image_bytes",
                    return_value=(b"binary-avatar", "image/jpeg")):
-            self.runner._profile_prepare(engine, account, preset, jid=0)
+            with self.assertRaises(EngineError) as raised:
+                self.runner._profile_prepare(engine, account, preset, jid=0)
 
+        self.assertEqual(raised.exception._kraken_task_failed_step,
+                         "change_profile_picture")
+        self.assertEqual(raised.exception._kraken_task_error_code,
+                         "avatar_update_failed")
+        self.assertIn("publish", raised.exception._kraken_skipped_steps)
         result = self.store.task_result(task_id)
         account_result = result["account_results"][0]
         self.assertEqual(account_result["http_status"], 200)
@@ -388,9 +394,10 @@ class Step5BioSessionAuditTests(unittest.TestCase):
         self.assertEqual(account_result["avatar_update_status"], "failed")
         self.assertEqual(account_result["ig_status"], "fail")
         self.assertEqual(account_result["failed_step"], "change_profile_picture")
+        self.assertIn("publish", account_result["skipped_steps"])
         client.change_profile_picture.assert_called_once()
 
-    def test_avatar_http_400_continues_remaining_profile_edits(self):
+    def test_avatar_http_400_fail_fast_records_skipped_publish(self):
         acc = self._account("avatar-400-profile")
         avatar_dir = self.root / "avatar-400"
         avatar_dir.mkdir()
@@ -418,17 +425,23 @@ class Step5BioSessionAuditTests(unittest.TestCase):
             change_bio=Mock(side_effect=lambda _bio: events.append("bio") or True),
         )
 
-        self.runner._profile_prepare(engine, acc, preset, jid=0)
+        with self.assertRaises(EngineError) as raised:
+            self.runner._profile_prepare(engine, acc, preset, jid=0)
 
         engine.change_avatar.assert_called_once()
-        engine.change_name.assert_called_once_with("New Name")
-        engine.change_bio.assert_called_once_with("new bio")
-        self.assertEqual(events, ["avatar", "name", "bio"])
+        engine.change_name.assert_not_called()
+        engine.change_bio.assert_not_called()
+        self.assertEqual(events, ["avatar"])
+        self.assertEqual(raised.exception._kraken_task_failed_step,
+                         "change_profile_picture")
+        self.assertEqual(raised.exception._kraken_task_error_code,
+                         "avatar_update_failed")
+        self.assertIn("publish", raised.exception._kraken_skipped_steps)
         messages = [row["message"] for row in self.store.steps(
             account_id=acc["id"], limit=100)]
         self.assertTrue(any(
             "avatar_update_status=failed" in message
-            and "остальные изменения профиля продолжаются" in message
+            and "подготовка публикации аккаунта остановлена" in message
             for message in messages), messages)
 
     def test_avatar_http_401_403_429_stop_remaining_profile_edits(self):
@@ -548,25 +561,29 @@ class Step5BioSessionAuditTests(unittest.TestCase):
         choose.assert_called_once_with(5.0, 15.0)
         self.assertEqual(events, ["avatar", ("pause", 9.5), "edit_profile"])
 
-    def test_profile_actions_log_empty_avatar_folder_and_bio_template(self):
+    def test_missing_avatar_source_fails_fast_before_remaining_profile_actions(self):
         acc = self._account("empty-profile")
         preset_id = self.store.add_preset(
             "empty-profile", preset_type="content", avatar_on=1,
             avatar_folder="", bio_on=1, bio_mode="template", bio_template="")
         engine = SimpleNamespace(
             change_avatar=Mock(), change_bio=Mock())
-        self.runner._profile_prepare(
-            engine, acc, self.store.preset(preset_id), jid=0)
+        with self.assertRaises(EngineError) as raised:
+            self.runner._profile_prepare(
+                engine, acc, self.store.preset(preset_id), jid=0)
         engine.change_avatar.assert_not_called()
         engine.change_bio.assert_not_called()
+        self.assertEqual(raised.exception._kraken_task_failed_step,
+                         "change_profile_picture")
+        self.assertIn("publish", raised.exception._kraken_skipped_steps)
         messages = [row["message"] for row in self.store.steps(
             account_id=acc["id"], limit=100)]
-        self.assertTrue(any(
-            "аватарка не обновлена: папка с аватарками не задана" in msg
-            for msg in messages), messages)
-        self.assertTrue(any(
-            "био не обновлено: шаблон био пустой" in msg for msg in messages),
-            messages)
+        self.assertTrue(any("avatar_update_status=failed" in msg
+                            for msg in messages), messages)
+        self.assertTrue(any("папка с аватарками не задана" in msg
+                            for msg in messages), messages)
+        self.assertFalse(any("био не обновлено" in msg for msg in messages),
+                         messages)
 
     def test_zero_string_flags_stay_disabled_across_profile_helpers(self):
         self.assertFalse(presets.flag_is_on("0"))

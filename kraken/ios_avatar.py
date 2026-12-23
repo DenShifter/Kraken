@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 import time
 import uuid
@@ -45,8 +46,18 @@ log = logging.getLogger("kraken.ios_avatar")
 IOS_PHOTO_ENTITY = "image/jpeg"
 
 
+AVATAR_MAX_EDGE = 1080
+AVATAR_MAX_BYTES = 8 * 1024 * 1024
+
+
 def _image_bytes(path: Path) -> tuple[bytes, str]:
-    """Decode, center-crop and encode every avatar as a square JPEG ≤1080."""
+    """Return JPEG bytes, preserving an already-valid JPEG byte-for-byte.
+
+    Images are only normalized when required by the avatar upload contract:
+    non-JPEG inputs need JPEG conversion, and images over Instagram's 1080 px
+    edge / 8 MiB limits need resizing or recompression. Aspect ratio is kept;
+    no avatar-specific crop, filter, noise, or randomized encoding is applied.
+    """
     data = Path(path).read_bytes()
     try:
         from PIL import Image, ImageOps
@@ -57,36 +68,90 @@ def _image_bytes(path: Path) -> tuple[bytes, str]:
     try:
         with Image.open(_io.BytesIO(data)) as source:
             source.load()
-            img = ImageOps.exif_transpose(source).copy()
+            original_format = str(source.format or "unknown").upper()
+            original_width, original_height = source.size
+            if original_width <= 0 or original_height <= 0:
+                raise ValueError("у изображения аватарки некорректный размер")
+
+            # Do not even re-save a compliant JPEG: its bytes, EXIF and other
+            # source metadata remain exactly as selected by the user.
+            passthrough = (
+                original_format == "JPEG"
+                and max(original_width, original_height) <= AVATAR_MAX_EDGE
+                and len(data) <= AVATAR_MAX_BYTES)
+            if passthrough:
+                output = data
+                final_format = "JPEG"
+                final_width, final_height = original_width, original_height
+                converted = False
+                reencoded = False
+                resized = False
+            else:
+                image = ImageOps.exif_transpose(source).copy()
+                resized = False
+                if max(image.size) > AVATAR_MAX_EDGE:
+                    scale = AVATAR_MAX_EDGE / max(image.size)
+                    target = (max(1, round(image.width * scale)),
+                              max(1, round(image.height * scale)))
+                    image = image.resize(target, Image.Resampling.LANCZOS)
+                    resized = True
+
+                # JPEG has no alpha channel. Composite transparent pixels on
+                # white rather than relying on an implicit black background.
+                if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                    rgba = image.convert("RGBA")
+                    rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+                    rgb.paste(rgba, mask=rgba.getchannel("A"))
+                    image = rgb
+                else:
+                    image = image.convert("RGB")
+
+                def encode_jpeg(candidate, quality):
+                    buffer = _io.BytesIO()
+                    candidate.save(buffer, format="JPEG", quality=quality,
+                                   optimize=True, progressive=False)
+                    return buffer.getvalue()
+
+                output = encode_jpeg(image, 90)
+                if len(output) > AVATAR_MAX_BYTES:
+                    for quality in (85, 80, 75, 70):
+                        output = encode_jpeg(image, quality)
+                        if len(output) <= AVATAR_MAX_BYTES:
+                            break
+                # High-entropy photos can exceed the byte cap even at quality
+                # 70. Reduce the longer edge in bounded steps until the upload
+                # contract is met; never silently send an oversized payload.
+                while len(output) > AVATAR_MAX_BYTES and max(image.size) > 1:
+                    ratio = math.sqrt(AVATAR_MAX_BYTES / len(output)) * 0.9
+                    scale = min(0.9, max(0.5, ratio))
+                    target = (max(1, int(image.width * scale)),
+                              max(1, int(image.height * scale)))
+                    if target == image.size:
+                        target = (max(1, image.width - 1),
+                                  max(1, image.height - 1))
+                    image = image.resize(target, Image.Resampling.LANCZOS)
+                    resized = True
+                    output = encode_jpeg(image, 70)
+                if len(output) > AVATAR_MAX_BYTES:
+                    raise ValueError("изображение аватарки превышает лимит 8 MiB")
+                final_format = "JPEG"
+                final_width, final_height = image.size
+                converted = original_format != "JPEG"
+                reencoded = True
+    except ValueError:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"не удалось прочитать изображение аватарки: {exc}") from exc
 
-    w, h = img.size
-    if w <= 0 or h <= 0:
-        raise ValueError("у изображения аватарки некорректный размер")
-    if w != h:
-        side = min(w, h)
-        left = (w - side) // 2
-        top = (h - side) // 2
-        img = img.crop((left, top, left + side, top + side))
-    if max(img.size) > 1080:
-        img = img.resize((1080, 1080), Image.Resampling.LANCZOS)
-
-    # JPEG has no alpha channel; composite transparent PNG/WebP pixels on
-    # white instead of leaving implementation-dependent black transparency.
-    if img.mode in ("RGBA", "LA") or "transparency" in img.info:
-        rgba = img.convert("RGBA")
-        rgb = Image.new("RGB", rgba.size, (255, 255, 255))
-        rgb.paste(rgba, mask=rgba.getchannel("A"))
-        img = rgb
-    else:
-        img = img.convert("RGB")
-
-    buf = _io.BytesIO()
-    quality = random.randint(92, 96)
-    img.save(buf, format="JPEG", quality=quality,
-             optimize=True, progressive=True)
-    return buf.getvalue(), IOS_PHOTO_ENTITY
+    log.info(
+        "avatar image diagnostic: original_format=%s original_dimensions=%dx%d "
+        "original_bytes=%d final_format=%s final_dimensions=%dx%d "
+        "final_bytes=%d converted=%s reencoded=%s resized=%s",
+        original_format, original_width, original_height, len(data),
+        final_format, final_width, final_height, len(output),
+        str(converted).lower(), str(reencoded).lower(),
+        str(resized).lower())
+    return output, IOS_PHOTO_ENTITY
 
 
 def _rupload_params(upload_id: str) -> dict:
@@ -101,46 +166,10 @@ def _rupload_params(upload_id: str) -> dict:
     }
 
 
-def _rupload_login_error(exc: Exception,
-                         endpoint: str = "rupload_igphoto") -> Exception | None:
-    """Normalize a legacy photo-rupload login 403 for post-failure checking."""
-    response = getattr(exc, "response", None)
-    if response is None:
-        return None
-    try:
-        status = int(getattr(response, "status_code", 0) or 0)
-    except (TypeError, ValueError):
-        status = 0
-    if status != 403:
-        return None
-    body = str(getattr(response, "text", "") or "")
-    try:
-        payload = response.json()
-    except Exception:  # noqa: BLE001
-        payload = None
-    try:
-        from .engines.base import is_logout_reason_2
-        if (is_logout_reason_2(body) or is_logout_reason_2(str(exc))
-                or is_logout_reason_2(payload)):
-            return None
-    except Exception:  # noqa: BLE001
-        pass
-    text = f"{exc} {body}".lower()
-    if not any(marker in text for marker in (
-            "login_required", "login required", "user_has_logged_out")):
-        return None
-    error = (exc if isinstance(exc, tls.NativeHttpError)
-             else tls.NativeHttpError(response, str(exc)))
-    try:
-        error._kraken_rupload_endpoint = endpoint
-    except Exception:  # noqa: BLE001
-        pass
-    return error
-
-
 def upload_photo(session, path: Path, *, token: str = "",
                  account: dict | None = None, app_id: str = "",
-                 dump: bool = True) -> str:
+                 dump: bool = True,
+                 _prepared_image: tuple[bytes, str] | None = None) -> str:
     """
     Шаг 1: `rupload_igphoto` нативно. Возвращает upload_id.
 
@@ -154,7 +183,8 @@ def upload_photo(session, path: Path, *, token: str = "",
     if not getattr(session, "proxy", None) and not getattr(session, "proxies", None):
         log.warning("аватарка: у сессии нет явного прокси — идём через транспорт сессии")
     path = Path(path)
-    data, mime = _image_bytes(path)
+    data, mime = _prepared_image or _image_bytes(path)
+    data = bytes(data)
     upload_id = str(int(time.time() * 1000))
     waterfall = str(uuid.uuid4())
     name = f"{upload_id}_0_{random.randint(1000000000, 9999999999)}"
@@ -168,6 +198,7 @@ def upload_photo(session, path: Path, *, token: str = "",
         "X-Entity-Name": name,
         "X-Entity-Length": str(len(data)),
         "Content-Type": "application/octet-stream",
+        "Content-Length": str(len(data)),
         "Accept-Encoding": "gzip",
     }
     app_id = str(app_id or "").strip() or ios.APP_ID_IOS
@@ -224,78 +255,51 @@ def upload_photo(session, path: Path, *, token: str = "",
         except Exception:  # noqa: BLE001
             pass
         raise error
+    try:
+        payload = resp.json()
+    except Exception:  # noqa: BLE001
+        payload = None
+    status = str(payload.get("status") or "").strip().lower() \
+        if isinstance(payload, dict) else ""
+    if status != "ok":
+        raise RuntimeError(
+            "rupload_igphoto did not confirm avatar upload "
+            f"(status={status or 'missing'})")
+    acknowledged_upload_id = payload.get("upload_id")
+    if (acknowledged_upload_id not in (None, "")
+            and str(acknowledged_upload_id) != upload_id):
+        raise RuntimeError(
+            "rupload_igphoto acknowledged a different avatar upload_id")
     return upload_id
 
 
 def upload_photo_via_client(client, path: Path, *, token: str = "",
                             on_step=None, dump: bool = True) -> str:
     """
-    Шаг 1 для аватара через ТУ ЖЕ сессию, что льёт Reels.
+    Upload through a legacy wrapper's existing private iOS transport.
 
-    Почему так, а не своим /rupload_igphoto.
-
-    На живом прогоне: `rupload_igphoto HTTP 403: login_required` на
-    аватарке, и сразу же тот же самый клиент успешно залил Reels через
-    cl.private. Значит дело не в сессии и не в токене — дело в запросе.
-
-    Свой запрос собирался «руками»: X-Entity-Type, Offset, X-Entity-Name,
-    X_FB_PHOTO_WATERFALL_ID и никакого подписанного тела. legacy client для
-    фото делает больше: photo_rupload() кладёт в заголовки
-    rupload-параметры запроса (_uuid, _uid, _csrftoken, _hmac) и
-    отправляет ровно тот набор, который Instagram принимает в этом
-    аккаунте — потому что этот клиент уже авторизован и заливал этим
-    путём обложки.
-
-    Поэтому грузим НАТИВНЫМ методом legacy client на cl.private: один
-    формат заголовков с обложкой Reels, одна авторизация, никакого
-    расхождения.
-
-    Возвращает upload_id (строку). Бросает исключение при отказе.
+    The legacy ``photo_rupload`` helper recompresses the image and applies
+    non-iOS photo parameters. Prepare the bytes once, send the minimal iOS
+    media_type=1 schema on ``client.private``, and require an explicit
+    successful acknowledgement before returning the upload_id.
     """
     path = Path(path)
     data, mime = _image_bytes(path)
     say = on_step or (lambda text, level="info": None)
 
-    # 1) нативный rupload средствами legacy client (тот же, что у обложек)
-    #
-    # ВАЖНО про сигнатуру: photo_rupload(path, upload_id="", to_album,
-    # for_story, resize_mode) возвращает КОРТЕЖ (upload_id, width, height),
-    # а не строку. Прежняя запись «photo_rupload(path, to_story=False)»
-    # упала бы с TypeError: такого параметра нет.
-    try:
-        res = client.photo_rupload(path)
-        upload_id = ""
-        if isinstance(res, (tuple, list)) and res:
-            upload_id = str(res[0] or "")
-        elif res:
-            upload_id = str(res)
-        if upload_id:
-            if dump:
-                say(f"аватарка: фото загружено нативным rupload "
-                    f"(upload_id {upload_id})", "info")
-            return upload_id
-    except Exception as exc:  # noqa: BLE001
-        # A login_required rupload 403 is not a reason to send a second photo
-        # POST. Preserve the response so ApiEngine can run the mandatory
-        # post-failure current_user control GET before session classification.
-        control_error = _rupload_login_error(exc)
-        if control_error is not None:
-            if control_error is exc:
-                raise
-            raise control_error from exc
-        # For non-session/transport failures, keep the existing direct fallback.
-        detail = http_log.mask_secrets(str(exc), max_length=120)
-        say(f"аватарка: нативный rupload не принял фото "
-            f"({detail}) — пробую напрямую", "warn")
-
-    # 2) резерв: свой запрос по тем же правилам, что и у нативного
-    #    (используется, только если photo_rupload недоступен)
+    # Avoid the legacy photo_rupload helper: it always recompresses inputs and
+    # uses Android/moz image_compression values. Reuse the exact prepared bytes
+    # in our iOS media_type=1 rupload request instead.
     session = getattr(client, "private", None)
-    if session is None or not hasattr(session, "post"):
+    if session is None or not callable(getattr(session, "post", None)):
         raise RuntimeError("нет приватной сессии")
-    return upload_photo(session, path, token=token, account=None,
-                        app_id=str(getattr(client, "app_id", "") or ""),
-                        dump=dump)
+    upload_id = upload_photo(
+        session, path, token=token, account=None,
+        app_id=str(getattr(client, "app_id", "") or ""),
+        dump=dump, _prepared_image=(data, mime))
+    if dump:
+        say("аватарка: фото загружено нативным iOS rupload", "info")
+    return upload_id
 
 
 def set_profile_picture(client, path: Path, *, token: str = "",
@@ -445,11 +449,31 @@ def set_profile_picture(client, path: Path, *, token: str = "",
             client, path, token=token, on_step=say, dump=dump)
         out["upload_id"] = upload_id
     except Exception as exc:  # noqa: BLE001
+        response = getattr(exc, "response", None)
+        try:
+            upload_status = int(getattr(response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            upload_status = 0
+        upload_reason = http_log.mask_secrets(str(exc), max_length=260)
+        out["avatar_update_status"] = "failed"
+        out["avatar_update_reason"] = upload_reason
+        out["avatar_update_http_status"] = upload_status
+        ig_status = (getattr(exc, "avatar_ig_status", None)
+                     or getattr(client, "_kraken_avatar_ig_status", None))
+        if ig_status:
+            out["ig_status"] = safe_ig_status(ig_status)
+        try:
+            exc.avatar_update_status = "failed"
+            exc.avatar_update_reason = upload_reason
+            exc.avatar_update_http_status = upload_status
+            if out["ig_status"] is not None:
+                exc.avatar_ig_status = out["ig_status"]
+        except Exception:  # noqa: BLE001
+            pass
         if (raise_native_http_errors
                 and isinstance(exc, tls.NativeHttpError)):
             raise
-        detail = http_log.mask_secrets(str(exc), max_length=320)
-        out["error"] = f"загрузка фото: {detail}"
+        out["error"] = f"загрузка фото: {upload_reason}"
         say(f"⚠️ аватарка не установлена: {out['error'][:160]}", "warn")
         return out
 

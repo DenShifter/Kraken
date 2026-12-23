@@ -1,6 +1,7 @@
 """Regression tests for IGT:2 avatar session preflight and wire ordering."""
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
@@ -137,6 +138,116 @@ def signed_body(call):
 
 
 class IosAvatarRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _encoded_image(image_format, size=(640, 640), mode="RGB", color=None):
+        from PIL import Image
+
+        color = color or ((255, 0, 0, 128) if mode == "RGBA" else (80, 120, 160))
+        image = Image.new(mode, size, color)
+        buffer = io.BytesIO()
+        image.save(buffer, format=image_format, quality=87)
+        return buffer.getvalue()
+
+    def test_compliant_jpeg_is_sent_byte_for_byte_with_safe_diagnostics(self):
+        from PIL import Image
+
+        image = Image.new("RGB", (640, 640), (70, 120, 160))
+        exif = Image.Exif()
+        exif[270] = "private source metadata"
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=87, exif=exif)
+        original = buffer.getvalue()
+
+        with tempfile.TemporaryDirectory(prefix="avatar-jpeg-source-") as td:
+            source = Path(td) / "private-avatar-name.jpg"
+            source.write_bytes(original)
+            with self.assertLogs("kraken.ios_avatar", level="INFO") as captured:
+                result, mime = ios_avatar._image_bytes(source)
+
+        self.assertEqual(result, original)
+        self.assertEqual(mime, "image/jpeg")
+        diagnostic = "\n".join(captured.output)
+        self.assertIn("original_format=JPEG", diagnostic)
+        self.assertIn("final_format=JPEG", diagnostic)
+        self.assertIn("original_dimensions=640x640", diagnostic)
+        self.assertIn("final_dimensions=640x640", diagnostic)
+        self.assertIn(f"original_bytes={len(original)}", diagnostic)
+        self.assertIn(f"final_bytes={len(original)}", diagnostic)
+        self.assertIn("converted=false", diagnostic)
+        self.assertIn("reencoded=false", diagnostic)
+        self.assertNotIn("private-avatar-name.jpg", diagnostic)
+        self.assertNotIn(td, diagnostic)
+
+    def test_non_jpeg_is_converted_to_jpeg_and_diagnostic_is_safe(self):
+        from PIL import Image
+
+        original = self._encoded_image("PNG", (320, 240), mode="RGBA")
+        with tempfile.TemporaryDirectory(prefix="avatar-png-source-") as td:
+            source = Path(td) / "private-avatar-name.png"
+            source.write_bytes(original)
+            with self.assertLogs("kraken.ios_avatar", level="INFO") as captured:
+                result, mime = ios_avatar._image_bytes(source)
+
+        with Image.open(io.BytesIO(result)) as converted:
+            self.assertEqual(converted.format, "JPEG")
+            self.assertEqual(converted.size, (320, 240))
+        self.assertEqual(mime, "image/jpeg")
+        self.assertNotEqual(result, original)
+        diagnostic = "\n".join(captured.output)
+        self.assertIn("original_format=PNG", diagnostic)
+        self.assertIn("final_format=JPEG", diagnostic)
+        self.assertIn("original_dimensions=320x240", diagnostic)
+        self.assertIn("final_dimensions=320x240", diagnostic)
+        self.assertIn("converted=true", diagnostic)
+        self.assertIn("reencoded=true", diagnostic)
+        self.assertNotIn("private-avatar-name.png", diagnostic)
+        self.assertNotIn(td, diagnostic)
+
+    def test_oversized_jpeg_is_normalized_only_for_the_edge_limit(self):
+        from PIL import Image
+
+        original = self._encoded_image("JPEG", (1200, 800))
+        with tempfile.TemporaryDirectory(prefix="avatar-large-source-") as td:
+            source = Path(td) / "large-avatar.jpg"
+            source.write_bytes(original)
+            with self.assertLogs("kraken.ios_avatar", level="INFO") as captured:
+                result, _mime = ios_avatar._image_bytes(source)
+
+        with Image.open(io.BytesIO(result)) as normalized:
+            self.assertEqual(normalized.format, "JPEG")
+            self.assertEqual(normalized.size, (1080, 720))
+        diagnostic = "\n".join(captured.output)
+        self.assertIn("converted=false", diagnostic)
+        self.assertIn("reencoded=true", diagnostic)
+        self.assertIn("resized=true", diagnostic)
+        self.assertNotIn("large-avatar.jpg", diagnostic)
+        self.assertNotIn(td, diagnostic)
+
+    def test_oversized_jpeg_is_reencoded_under_the_byte_limit(self):
+        from PIL import Image
+
+        original = self._encoded_image("JPEG", (640, 640))
+        # Trailing bytes keep the image decodable while forcing the input over
+        # the upload byte limit, exercising byte-limit normalization directly.
+        oversized = original + b"x" * (ios_avatar.AVATAR_MAX_BYTES + 1)
+        with tempfile.TemporaryDirectory(prefix="avatar-byte-limit-") as td:
+            source = Path(td) / "private-large-avatar.jpg"
+            source.write_bytes(oversized)
+            with self.assertLogs("kraken.ios_avatar", level="INFO") as captured:
+                result, _mime = ios_avatar._image_bytes(source)
+
+        with Image.open(io.BytesIO(result)) as normalized:
+            self.assertEqual(normalized.format, "JPEG")
+            self.assertEqual(normalized.size, (640, 640))
+        self.assertLessEqual(len(result), ios_avatar.AVATAR_MAX_BYTES)
+        diagnostic = "\n".join(captured.output)
+        self.assertIn("original_bytes=", diagnostic)
+        self.assertIn("final_bytes=", diagnostic)
+        self.assertIn("converted=false", diagnostic)
+        self.assertIn("reencoded=true", diagnostic)
+        self.assertNotIn("private-large-avatar.jpg", diagnostic)
+        self.assertNotIn(td, diagnostic)
+
     def test_avatar_rupload_accepts_retry_context_and_xsharing_user_ids(self):
         client = make_client(lambda method, url, kwargs: FakeResponse())
         # The schema-only test replaces the transport helper, so model the
@@ -193,6 +304,9 @@ class IosAvatarRegressionTests(unittest.TestCase):
         body = kwargs["data"]
         content_type = kwargs["headers"]["Content-Type"]
         boundary = content_type.split("boundary=", 1)[1]
+        self.assertRegex(boundary, r"^[0-9a-f]{32}$")
+        self.assertNotIn("kraken", boundary.lower())
+        self.assertEqual(kwargs["headers"]["Content-Length"], str(len(body)))
         expected = b"".join((
             f"--{boundary}\r\n".encode("ascii"),
             b'Content-Disposition: form-data; name="_uid"\r\n\r\n',
@@ -233,19 +347,24 @@ class IosAvatarRegressionTests(unittest.TestCase):
         self.assertEqual(no_csrf_shape["multipart_part_names"], [
             "_uid", "_uuid", "device_id", "profile_pic"])
 
-    def test_current_csrf_token_keeps_positional_and_keyword_call_compatibility(self):
+    def test_current_csrf_token_uses_session_then_live_cookie_only(self):
         client = make_client(lambda *_: FakeResponse())
-        client.private.cookies.delete("csrftoken")
+        client.state["csrf"] = "CSRF-SESSION"
+        client.private.cookies.set("csrftoken", "CSRF-LIVE")
+        client._ios_cookie_upload_mode = True
+        client._ios_cookie_upload_cookies = {
+            "csrftoken": "CSRF-LEGACY-UPLOAD"}
 
+        self.assertEqual(client._current_csrf_token(), "CSRF-SESSION")
+        client.state.pop("csrf")
+        self.assertEqual(client._current_csrf_token(), "CSRF-LIVE")
+
+        client.private.cookies.delete("csrftoken")
+        self.assertEqual(client._current_csrf_token(), "")
         self.assertEqual(client._current_csrf_token(
-            {"csrftoken": "CSRF-POSITIONAL"}, legacy_flag=True),
-            "CSRF-POSITIONAL")
+            {"csrftoken": "CSRF-POSITIONAL"}, legacy_flag=True), "")
         self.assertEqual(client._current_csrf_token(
-            fallback_cookies={"csrftoken": "CSRF-KEYWORD"}),
-            "CSRF-KEYWORD")
-        self.assertEqual(client._current_csrf_token(
-            {"csrftoken": "CSRF-FIRST"}, "ignored", extra=True),
-            "CSRF-FIRST")
+            fallback_cookies={"csrftoken": "CSRF-KEYWORD"}), "")
 
     def test_non_ascii_certifi_ca_is_copied_for_curl_cffi(self):
         with tempfile.TemporaryDirectory(prefix="kraken-ca-тест-") as td:
@@ -372,7 +491,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
                                   "error": ""})
         self.assertEqual(client.private.calls, [])
 
-    def test_cookie_preflight_refreshes_claim_and_rur_before_avatar_posts(self):
+    def test_igt2_preflight_refreshes_claim_and_rur_before_avatar_posts(self):
         fresh_claim = "hmac.avatar-live-claim"
         fresh_rur = "RVA,AVATAR-ROUTE"
 
@@ -390,10 +509,10 @@ class IosAvatarRegressionTests(unittest.TestCase):
             self.fail(f"unexpected request: {method} {url}")
 
         client = make_client(respond, locale="en_GB", claim="0")
-        # A Cookie dump may contain only sessionid while the account-bound
-        # ds_user_id/mid/rur are available in the IGT:2 payload. The avatar
-        # path must preserve those values and use the same verified
-        # cookie-first rupload policy as other photo uploads.
+        client.state["csrf"] = "avatar-session-csrf"
+        # A Cookie dump may contain a sessionid, but a valid IGT:2 bearer
+        # wins for native avatar routes. The token's sessionid must stay inside
+        # Authorization and never be emitted as an outbound Cookie.
         avatar_token = ios_session.encode_token({
             "ds_user_id": "123456", "sessionid": "123456:token-session",
             "mid": "MID-TOKEN-AVATAR", "rur": "RVA,TOKEN-AVATAR",
@@ -437,19 +556,20 @@ class IosAvatarRegressionTests(unittest.TestCase):
         self.assertEqual(header(upload, "X-Entity-Type"), "image/jpeg")
         self.assertEqual(header(upload, "X-Entity-Length"),
                          str(len(b"binary-jpeg")))
+        self.assertEqual(header(upload, "Content-Length"),
+                         str(len(upload["kwargs"]["data"])))
+        self.assertEqual(header(upload, "Content-Type"),
+                         "application/octet-stream")
         self.assertEqual(header(upload, "Offset"), "0")
         self.assertEqual(upload["kwargs"]["data"], b"binary-jpeg")
         self.assertEqual(upload["cookies_at_request"], {})
-        cookie_header = header(upload, "Cookie")
-        self.assertIn("sessionid=123456:token-session", cookie_header)
-        self.assertNotIn("cookie-session", cookie_header)
-        self.assertIn("ds_user_id=123456", cookie_header)
-        self.assertIn("mid=MID-TOKEN-AVATAR", cookie_header)
-        self.assertIn("rur=RVA,AVATAR-ROUTE", cookie_header)
-        self.assertEqual(header(upload, "Authorization"), "")
+        self.assertEqual(header(upload, "Cookie"), "")
+        self.assertTrue(header(upload, "Authorization").startswith(
+            "Bearer IGT:2:"))
+        self.assertNotIn("sessionid", upload["cookies_at_request"])
         self.assertEqual(header(upload, "X-MID"), "MID-TOKEN-AVATAR")
-        self.assertEqual(header(upload, "ig-u-ds-user-id"), "")
-        self.assertEqual(header(upload, "ig-u-rur"), "")
+        self.assertEqual(header(upload, "ig-u-ds-user-id"), "123456")
+        self.assertEqual(header(upload, "ig-u-rur"), fresh_rur)
         self.assertEqual(header(upload, "X-IG-Timezone-Offset"), "-21600")
         self.assertEqual(params["upload_id"], "AVATAR-UPLOAD-1")
         self.assertEqual(params["media_type"], "1")
@@ -474,15 +594,24 @@ class IosAvatarRegressionTests(unittest.TestCase):
         changed = calls[2]
         body = signed_body(changed)
         self.assertEqual(body["upload_id"], "AVATAR-UPLOAD-1")
+        self.assertEqual(body["upload_id"], params["upload_id"])
         self.assertIsInstance(body["upload_id"], str)
         self.assertIs(body["use_fbuploader"], True)
+        self.assertEqual(header(changed, "Content-Type"),
+                         tls.FORM_CONTENT_TYPE)
+        self.assertEqual(header(changed, "X-CSRFToken"),
+                         "avatar-session-csrf")
+        self.assertEqual(header(changed, "X-IG-Timezone-Offset"), "-21600")
         changed_authorization = header(changed, "Authorization")
-        self.assertEqual(changed_authorization, "")
-        changed_cookie = header(changed, "Cookie")
-        self.assertIn("sessionid=123456:token-session", changed_cookie)
-        self.assertNotIn("cookie-session", changed_cookie)
+        self.assertTrue(changed_authorization.startswith("Bearer IGT:2:"))
+        self.assertEqual(header(changed, "Cookie"), "")
+        self.assertNotIn("sessionid", changed["cookies_at_request"])
         self.assertEqual(header(changed, "X-IG-WWW-Claim"), fresh_claim)
-        self.assertEqual(header(changed, "ig-u-rur"), "")
+        self.assertEqual(header(changed, "ig-u-rur"), fresh_rur)
+        self.assertEqual(client._kraken_last_avatar_bind_auth_metadata[
+            "upload_auth_mode"], "igt2")
+        self.assertEqual(client._kraken_last_avatar_bind_auth_metadata[
+            "bind_auth_mode"], "igt2")
         self.assertTrue(client._kraken_last_avatar_bind_auth_metadata[
             "auth_mode_matched"])
 
@@ -498,7 +627,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
         geo = {
             "status": "online", "exit_ip": "172.112.22.17",
             "country": "Ukraine", "country_code": "UA",
-            "iana_tz": "Europe/Kyiv", "timezone": "Europe/Kyiv",
+            "iana_tz": "", "timezone": "",
             "error": "",
         }
 
@@ -536,8 +665,8 @@ class IosAvatarRegressionTests(unittest.TestCase):
                     account, Path(td), "http://proxy.example:8080",
                     settings=settings)
                 # A same-account session file can carry a stale egress offset.
-                # Imported metadata wins by default; a manual override wins
-                # over both the imported value and GeoIP when one is set.
+                # With no IANA timezone from this proxy probe, imported iOS
+                # metadata is the fallback; an explicit manual offset wins.
                 engine.session_file.write_text(json.dumps({
                     "authorization": account["ios_token"],
                     "user_id": "123456", "ds_user_id": "123456",
@@ -762,20 +891,19 @@ class IosAvatarRegressionTests(unittest.TestCase):
                       if "/accounts/change_profile_picture/" in call["url"]]
         self.assertEqual(len(bind_calls), 1)
         bind = bind_calls[0]
-        self.assertEqual(header(bind, "Authorization"), "")
-        bind_cookie = header(bind, "Cookie")
-        self.assertIn("sessionid=123456%3Abind-cookie", bind_cookie)
-        self.assertIn("ds_user_id=123456", bind_cookie)
-        self.assertIn("mid=MID-BIND-400", bind_cookie)
-        self.assertIn("rur=RVA,OLD", bind_cookie)
-        self.assertEqual(bind["cookies_at_request"], {})
+        self.assertTrue(header(bind, "Authorization").startswith(
+            "Bearer IGT:2:"))
+        self.assertEqual(header(bind, "Cookie"), "")
+        self.assertNotIn("sessionid", bind["cookies_at_request"])
+        self.assertEqual(bind["cookies_at_request"], {"ds_user_id": "123456"})
         bind_routes = [json.loads(line) for _level, line in traces
                        if json.loads(line).get("event") == "native.auth_route"
                        and json.loads(line).get("route") == "change_profile_picture"]
         self.assertEqual(len(bind_routes), 2, traces)
-        self.assertEqual(bind_routes[0]["auth_mode"], "cookie")
+        self.assertEqual(bind_routes[0]["auth_mode"], "igt2")
+        self.assertFalse(bind_routes[0]["sessionid_cookie_present"])
         self.assertEqual(bind_routes[1]["fallback_reason"],
-                         "fallback_not_eligible_http_400")
+                         "igt2_http_400_no_retry")
 
     def test_confirmed_igt2_avatar_uses_zero_claim_when_current_user_omits_it(self):
         def respond(method, url, kwargs):
@@ -832,7 +960,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
                      if call.args and isinstance(call.args[0], dict)]
         self.assertIn(fresh_claim, persisted)
 
-    def test_generic_photo_rupload_keeps_cookie_first_route(self):
+    def test_generic_photo_rupload_prefers_igt2_over_cookie_state(self):
         client = make_client(lambda *_: FakeResponse({"status": "ok"}))
         client.private.cookies.set("sessionid", "123456%3Ageneric-photo")
         client.private.cookies.set("ds_user_id", "123456")
@@ -850,14 +978,14 @@ class IosAvatarRegressionTests(unittest.TestCase):
         self.assertEqual(result, {"status": "ok"})
         self.assertEqual(len(client.private.calls), 1)
         upload = client.private.calls[0]
-        cookie_header = header(upload, "Cookie")
-        self.assertIn("sessionid=123456%3Ageneric-photo", cookie_header)
-        self.assertIn("ds_user_id=123456", cookie_header)
-        self.assertIn("mid=MID-GENERIC-PHOTO", cookie_header)
-        self.assertIn("rur=RVA,GENERIC-PHOTO", cookie_header)
-        self.assertEqual(header(upload, "Authorization"), "")
+        self.assertTrue(header(upload, "Authorization").startswith(
+            "Bearer IGT:2:"))
+        self.assertEqual(header(upload, "Cookie"), "")
+        self.assertNotIn("sessionid", upload["cookies_at_request"])
+        self.assertEqual(upload["cookies_at_request"],
+                         {"ds_user_id": "123456"})
 
-    def test_avatar_recovers_sessionid_from_igt2_payload_when_cookie_dump_empty(self):
+    def test_avatar_never_emits_igt2_sessionid_as_cookie_when_dump_empty(self):
         fresh_claim = "hmac.avatar-token-cookie"
 
         def respond(method, url, _kwargs):
@@ -908,22 +1036,20 @@ class IosAvatarRegressionTests(unittest.TestCase):
         self.assertEqual(result, {"status": "ok"})
         upload = next(call for call in client.private.calls
                       if "/rupload_igphoto/" in call["url"])
-        cookie_header = header(upload, "Cookie")
-        self.assertIn("sessionid=123456:from-igt2-payload", cookie_header)
-        self.assertIn("ds_user_id=123456", cookie_header)
-        self.assertIn("mid=MID-FRESH-AVATAR", cookie_header)
-        self.assertIn("rur=RVA,FRESH-AVATAR", cookie_header)
-        self.assertEqual(header(upload, "Authorization"), "")
+        self.assertEqual(header(upload, "Cookie"), "")
+        self.assertTrue(header(upload, "Authorization").startswith(
+            "Bearer IGT:2:"))
+        self.assertNotIn("sessionid", upload["cookies_at_request"])
         self.assertEqual(header(upload, "X-MID"), "MID-FRESH-AVATAR")
         self.assertEqual(client.private.cookies.get_dict(), {})
 
         route_rows = [json.loads(line) for _level, line in traces
                       if json.loads(line).get("event") == "native.auth_route"]
         self.assertTrue(route_rows, traces)
-        self.assertEqual(route_rows[0]["auth_mode"], "cookie")
-        self.assertTrue(route_rows[0]["sessionid_cookie_present"])
+        self.assertEqual(route_rows[0]["auth_mode"], "igt2")
+        self.assertFalse(route_rows[0]["sessionid_cookie_present"])
         self.assertEqual(route_rows[0]["fallback_reason"],
-                         "cookie_sessionid_verified")
+                         "valid_igt2_authorization_available")
         self.assertNotIn("from-igt2-payload", "\n".join(
             line for _level, line in traces))
 
@@ -963,6 +1089,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
             with self.subTest(auth_mode=mode, csrf=bool(csrf_token)):
                 counts = {"signed_bind": 0, "multipart_bind": 0}
                 captured = {}
+                wire_order = []
 
                 def respond(method, url, kwargs):
                     if method == "GET" and "current_user" in url:
@@ -975,11 +1102,13 @@ class IosAvatarRegressionTests(unittest.TestCase):
                             {"kwargs": kwargs}, "Content-Type").lower()
                         if content_type.startswith("multipart/form-data;"):
                             counts["multipart_bind"] += 1
+                            wire_order.append("multipart")
                             captured["multipart"] = {
                                 "url": url, "kwargs": kwargs,
                             }
                             return FakeResponse({"status": "ok"})
                         counts["signed_bind"] += 1
+                        wire_order.append("signed")
                         captured["signed"] = {"url": url, "kwargs": kwargs}
                         return FakeResponse({
                             "status": "fail", "message": generic_message})
@@ -991,6 +1120,12 @@ class IosAvatarRegressionTests(unittest.TestCase):
                         "sessionid", "123456:avatar-native-cookie")
                     client.private.cookies.set("ds_user_id", "123456")
                     client.private.cookies.set("csrftoken", csrf_token)
+                    # Exercise Cookie compatibility only when no usable IGT:2
+                    # credential exists; otherwise native IGT:2 must win.
+                    client.account.pop("ios_token", None)
+                    client.state.pop("authorization", None)
+                    client.headers.pop("Authorization", None)
+                    client.private.headers.pop("Authorization", None)
 
                 previous_enabled = http_log.is_trace_enabled()
                 previous_sink = http_log._trace_sink
@@ -999,11 +1134,14 @@ class IosAvatarRegressionTests(unittest.TestCase):
                     lambda level, line, task_id=None: records.append(line))
                 http_log.set_trace_enabled(True)
                 try:
-                    with patch("kraken.tls.time.sleep", return_value=None), \
-                            patch("kraken.tls.random.uniform", return_value=2.0):
+                    with patch("kraken.tls.time.sleep", return_value=None) as wait, \
+                            patch("kraken.tls.random.uniform",
+                                  return_value=2.0) as choose_delay:
                         result = client.change_profile_picture(
                             b"prepared-rgb-jpeg", f"GENERIC-{mode.upper()}",
                             auth_mode=mode)
+                    choose_delay.assert_any_call(2.0, 5.0)
+                    wait.assert_any_call(2.0)
                 finally:
                     http_log.set_trace_enabled(previous_enabled)
                     http_log.set_trace_sink(previous_sink)
@@ -1011,6 +1149,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
                 self.assertEqual(result, {"status": "ok"})
                 self.assertEqual(counts, {"signed_bind": 1,
                                           "multipart_bind": 1})
+                self.assertEqual(wire_order, ["signed", "multipart"])
                 self.assertEqual(client._kraken_last_avatar_bind_auth_metadata[
                     "bind_auth_mode"], mode)
                 self.assertTrue(client._kraken_last_avatar_bind_auth_metadata[
@@ -1035,8 +1174,12 @@ class IosAvatarRegressionTests(unittest.TestCase):
                                       "Content-Type")
                 self.assertTrue(content_type.startswith("multipart/form-data; "))
                 boundary = content_type.split("boundary=", 1)[1]
+                self.assertRegex(boundary, r"^[0-9a-f]{32}$")
+                self.assertNotIn("kraken", boundary.lower())
                 body = multipart["kwargs"]["data"]
                 self.assertIsInstance(body, bytes)
+                self.assertEqual(header({"kwargs": multipart["kwargs"]},
+                                        "Content-Length"), str(len(body)))
                 self.assertIn(b"--" + boundary.encode("ascii") + b"\r\n", body)
                 self.assertIn(
                     b'Content-Disposition: form-data; name="_uid"\r\n\r\n'
@@ -1126,6 +1269,9 @@ class IosAvatarRegressionTests(unittest.TestCase):
                 content_type = header({"kwargs": kwargs}, "Content-Type").lower()
                 if content_type.startswith("multipart/form-data;"):
                     counts["multipart_bind"] += 1
+                    self.assertEqual(header({"kwargs": kwargs},
+                                            "Content-Length"),
+                                     str(len(kwargs["data"])))
                     return FakeResponse(
                         {"status": "fail", "message": "invalid avatar"},
                         status=400)
@@ -1175,7 +1321,8 @@ class IosAvatarRegressionTests(unittest.TestCase):
                  ("checkpoint_required", 200),
                  ("feedback_required", 200),
                  ("login_required", 200),
-                 ("login_required", 403))
+                 ("login_required", 403),
+                 ("invalid image format", 200))
         for marker, http_status in cases:
             with self.subTest(marker=marker, http_status=http_status):
                 def respond(method, url, _kwargs):
@@ -1365,12 +1512,71 @@ class IosAvatarRegressionTests(unittest.TestCase):
 
         self.assertTrue(upload_id)
         self.assertEqual(len(session.calls), 1)
+        legacy.photo_rupload.assert_not_called()
         call = session.calls[0]
+        self.assertEqual(header(call, "Content-Length"),
+                         str(len(call["kwargs"]["data"])))
         params = json.loads(header(call, "X-Instagram-Rupload-Params"))
         self.assertEqual(params["upload_id"], upload_id)
         self.assertEqual(params["media_type"], "1")
         self.assertNotIn("xsharing_user_ids", params)
         self.assertNotIn("retry_context", params)
+
+    def test_private_transport_fallback_does_not_require_legacy_photo_method(self):
+        def respond(_method, _url, _kwargs):
+            return FakeResponse({"status": "ok"})
+
+        with tempfile.TemporaryDirectory(prefix="avatar-private-transport-") as td:
+            source = Path(td) / "avatar.png"
+            source.write_bytes(b"input-placeholder")
+            session = FakeHttpSession(respond)
+            session.headers.update({
+                "Authorization": "Bearer IGT:2:private-transport-token",
+                "X-IG-App-ID": tls.NativeIosClient.APP_ID,
+            })
+            client = SimpleNamespace(
+                private=session, app_id=tls.NativeIosClient.APP_ID,
+                authorization_data={},
+                _kraken_ios_uuids={"uuid": "DEVICE-1",
+                                   "device_id": "DEVICE-1"})
+            engine = ApiEngine.__new__(ApiEngine)
+            engine._logged_in = True
+            engine.cl = client
+            engine.account_name = "avatar-private-transport"
+            engine.save = Mock()
+            engine.step = Mock()
+            with patch("kraken.ios_avatar._image_bytes",
+                       return_value=(b"prepared-jpeg", "image/jpeg")), \
+                    patch("kraken.ios_avatar.time.sleep", return_value=None), \
+                    patch("kraken.ios_avatar.random.uniform", return_value=2.0):
+                self.assertTrue(engine.change_avatar(source))
+
+        self.assertEqual(len(session.calls), 2)
+        params = json.loads(header(
+            session.calls[0], "X-Instagram-Rupload-Params"))
+        bind = signed_body(session.calls[1])
+        self.assertEqual(bind["upload_id"], params["upload_id"])
+        engine.save.assert_called_once()
+
+    def test_manual_rupload_requires_success_status_and_matching_upload_id(self):
+        source = Path("prepared-avatar.jpg")
+        prepared = (b"prepared-jpeg", "image/jpeg")
+        missing_status = FakeHttpSession(
+            lambda *_: FakeResponse({"upload_id": "ignored"}))
+        with self.assertRaisesRegex(RuntimeError, "status=missing"):
+            ios_avatar.upload_photo(
+                missing_status, source, dump=False,
+                _prepared_image=prepared)
+        self.assertEqual(header(missing_status.calls[0], "Content-Length"),
+                         str(len(prepared[0])))
+
+        wrong_id = FakeHttpSession(
+            lambda *_: FakeResponse({
+                "status": "ok", "upload_id": "different-upload"}))
+        with self.assertRaisesRegex(RuntimeError, "different avatar upload_id"):
+            ios_avatar.upload_photo(
+                wrong_id, source, dump=False,
+                _prepared_image=prepared)
 
     def test_legacy_avatar_bind_signed_body_keeps_bool_and_can_omit_flag(self):
         with tempfile.TemporaryDirectory(
@@ -1399,9 +1605,14 @@ class IosAvatarRegressionTests(unittest.TestCase):
                     self.assertTrue(result["ok"], result)
                     self.assertEqual(result["avatar_update_status"], "succeeded")
                     self.assertEqual(result["ig_status"], "ok")
+                    self.assertEqual(len(private.calls), 2)
+                    params = json.loads(header(
+                        private.calls[0], "X-Instagram-Rupload-Params"))
+                    self.assertEqual(header(private.calls[0], "Content-Length"),
+                                     str(len(private.calls[0]["kwargs"]["data"])))
+                    legacy.photo_rupload.assert_not_called()
                     body = signed_body(private.calls[-1])
-                    self.assertEqual(body["upload_id"],
-                                     f"LEGACY-UPLOAD-{index}")
+                    self.assertEqual(body["upload_id"], params["upload_id"])
                     if use_fbuploader is None:
                         self.assertNotIn("use_fbuploader", body)
                     else:
@@ -1468,7 +1679,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
                             for message in messages), messages)
         engine.save.assert_not_called()
 
-    def test_avatar_rupload_falls_back_to_igt2_after_cookie_403(self):
+    def test_avatar_rupload_igt2_403_does_not_retry_with_cookie(self):
         def respond(method, url, _kwargs):
             if method == "GET" and "current_user" in url:
                 return FakeResponse(
@@ -1486,45 +1697,22 @@ class IosAvatarRegressionTests(unittest.TestCase):
         client.headers["X-MID"] = "MID-AVATAR-COOKIE"
         client.private.headers["X-MID"] = "MID-AVATAR-COOKIE"
         client.private.cookies.set("sessionid", "123456%3Ainitial-cookie")
-        old_trace_enabled = http_log.is_trace_enabled()
-        old_trace_sink = http_log._trace_sink
-        traces = []
-        http_log.set_trace_sink(
-            lambda level, line, task_id=None: traces.append((level, line)))
-        http_log.set_trace_enabled(True)
-        try:
-            with self.assertRaises(tls.NativeHttpError):
-                client.change_profile_picture(
-                    b"binary-jpeg", "AVATAR-COOKIE-403")
-        finally:
-            http_log.set_trace_enabled(old_trace_enabled)
-            http_log.set_trace_sink(old_trace_sink)
+        with self.assertRaises(tls.NativeHttpError):
+            client.change_profile_picture(
+                b"binary-jpeg", "AVATAR-COOKIE-403")
 
         calls = client.private.calls
-        self.assertEqual([call["method"] for call in calls],
-                         ["GET", "POST", "POST"])
-        cookie_upload, igt2_upload = calls[1:]
-        self.assertIn("/rupload_igphoto/", cookie_upload["url"])
-        self.assertIn("sessionid=123456%3Ainitial-cookie",
-                      header(cookie_upload, "Cookie"))
-        self.assertIn("ds_user_id=123456", header(cookie_upload, "Cookie"))
-        self.assertIn("mid=MID-AVATAR-COOKIE",
-                      header(cookie_upload, "Cookie"))
-        self.assertEqual(header(cookie_upload, "Authorization"), "")
-        self.assertTrue(header(igt2_upload, "Authorization").startswith(
+        self.assertEqual([call["method"] for call in calls], ["GET", "POST"])
+        upload = calls[1]
+        self.assertIn("/rupload_igphoto/", upload["url"])
+        self.assertTrue(header(upload, "Authorization").startswith(
             "Bearer IGT:2:"))
-        self.assertEqual(header(igt2_upload, "Cookie"), "")
-        route_rows = [json.loads(line) for _level, line in traces
-                      if json.loads(line).get("event") == "native.auth_route"]
-        self.assertGreaterEqual(len(route_rows), 2, traces)
-        self.assertEqual(route_rows[0]["auth_mode"], "cookie")
-        self.assertTrue(route_rows[0]["sessionid_cookie_present"])
-        self.assertEqual(route_rows[1]["auth_mode"], "igt2")
-        self.assertFalse(route_rows[1]["sessionid_cookie_present"])
-        self.assertEqual(route_rows[1]["fallback_reason"], "cookie_http_403")
-        serialized_traces = "\n".join(line for _level, line in traces)
-        self.assertNotIn("initial-cookie", serialized_traces)
-        self.assertNotIn("AVATAR-COOKIE-403", serialized_traces)
+        self.assertEqual(header(upload, "Cookie"), "")
+        self.assertNotIn("sessionid", upload["cookies_at_request"])
+        self.assertEqual(
+            client._kraken_last_request_auth_metadata["auth_mode"], "igt2")
+        self.assertFalse(client._kraken_last_request_auth_metadata[
+            "has_sessionid"])
         self.assertFalse(any("change_profile_picture" in call["url"]
                              for call in calls))
 
@@ -1549,9 +1737,14 @@ class IosAvatarRegressionTests(unittest.TestCase):
         calls = client.private.calls
         self.assertEqual([call["method"] for call in calls], ["GET", "POST"])
         upload = calls[-1]
-        self.assertIn("sessionid=123456%3Alogout-cookie",
-                      header(upload, "Cookie"))
-        self.assertEqual(header(upload, "Authorization"), "")
+        self.assertTrue(header(upload, "Authorization").startswith(
+            "Bearer IGT:2:"))
+        self.assertEqual(header(upload, "Cookie"), "")
+        self.assertNotIn("sessionid", upload["cookies_at_request"])
+        self.assertEqual(
+            client._kraken_last_request_auth_metadata["auth_mode"], "igt2")
+        self.assertFalse(client._kraken_last_request_auth_metadata[
+            "has_sessionid"])
 
     def test_standalone_photo_rupload_403_runs_control_get_before_classification(self):
         import tempfile
@@ -1606,7 +1799,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
             and "saved_claim_summary=real_hmac" in line
             for line in diagnostic), diagnostic)
 
-    def test_avatar_legacy_photo_rupload_fallback_propagates_403_to_control_check(self):
+    def test_avatar_private_rupload_403_propagates_to_control_check(self):
         import tempfile
 
         with tempfile.TemporaryDirectory(prefix="kraken-avatar-fallback-403-") as td:
@@ -1620,7 +1813,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
                 if method == "GET" and "current_user" in url:
                     gets += 1
                     headers = ({"X-IG-Set-Www-Claim": fresh_claim}
-                               if gets == 2 else {})
+                               if gets == 1 else {})
                     return FakeResponse(
                         {"status": "ok", "user": {"pk": "123456"}},
                         headers=headers)
@@ -1642,11 +1835,8 @@ class IosAvatarRegressionTests(unittest.TestCase):
                     self.user_id = native.user_id
                     self.account = native.account
                     self.request = native.request
-
-                def photo_rupload(self, _path):
-                    return native.upload_photo(
-                        "LEGACY-AVATAR-ENTITY", b"binary-jpeg",
-                        "LEGACY-AVATAR-UPLOAD")
+                    self.photo_rupload = Mock(side_effect=AssertionError(
+                        "legacy photo_rupload must not reprocess the image"))
 
             legacy = LegacyAvatarClient()
             engine = ApiEngine.__new__(ApiEngine)
@@ -1662,10 +1852,11 @@ class IosAvatarRegressionTests(unittest.TestCase):
                     engine.change_avatar(source)
 
         self.assertEqual(raised.exception.kind, ErrorKind.PROXY)
+        legacy.photo_rupload.assert_not_called()
         self.assertEqual([call["method"] for call in native.private.calls],
-                         ["GET", "POST", "GET"])
-        self.assertIn("rupload_igphoto", native.private.calls[1]["url"])
-        self.assertIn("current_user", native.private.calls[2]["url"])
+                         ["POST", "GET"])
+        self.assertIn("rupload_igphoto", native.private.calls[0]["url"])
+        self.assertIn("current_user", native.private.calls[1]["url"])
         self.assertTrue(all(call["method"] != "POST"
                             or "rupload_igphoto" in call["url"]
                             for call in native.private.calls))

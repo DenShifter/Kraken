@@ -924,7 +924,9 @@ class ApiEngine(BaseEngine):
             resolved_timezone_offset=profile.get("resolved_timezone_offset"),
             timezone_source=profile.get("timezone_source") or "fallback",
             proxy_geo_timezone=profile.get("proxy_geo_timezone") or "",
-            timezone_mismatch=bool(profile.get("timezone_mismatch")))
+            timezone_mismatch=bool(profile.get("timezone_mismatch")),
+            timezone_fallback_reason=(
+                profile.get("timezone_fallback_reason") or ""))
 
         exit_ip = profile.get("exit_ip") or ""
         self.account["proxy_ip"] = exit_ip
@@ -1445,8 +1447,8 @@ class ApiEngine(BaseEngine):
         pk = str(user.get("pk") or "").strip()
         if pk:
             cl.user_id = pk
-        # NativeIosClient uses this fresh confirmation to decide whether a
-        # single cookie-only video-rupload fallback is safe after a 403.
+        # NativeIosClient uses this account-bound confirmation before routed
+        # POSTs and before any initial Cookie-only compatibility request.
         try:
             cl._kraken_current_user_live = bool(
                 user.get("pk") or user.get("username"))
@@ -1464,7 +1466,7 @@ class ApiEngine(BaseEngine):
             save_state()
 
     def check_session(self) -> bool:
-        """Свежий GET current_user — использовать непосредственно перед rupload."""
+        """Refresh account-bound current_user state after a profile mutation."""
         cl = self.cl
         if cl is None:
             raise EngineError("Native API клиент отсутствует",
@@ -1472,7 +1474,7 @@ class ApiEngine(BaseEngine):
         user = self._validated_current_user(cl)
         self._set_current_user(cl, user)
         self.save()
-        self.step("iOS-сессия повторно подтверждена перед rupload", "login")
+        self.step("iOS-сессия повторно подтверждена после смены аватара", "login")
         return True
 
     def login(self) -> bool:
@@ -1493,8 +1495,8 @@ class ApiEngine(BaseEngine):
         self._logged_in = True
         self.save()
         self.step("iOS-сессия NativeIosClient жива", "login")
-        # Прогрев полезен для сессии, но upload повторно проверяет current_user
-        # уже после локального render/уникализации — прямо перед rupload.
+        # Startup current_user proof is reused by the TTL-guarded NativeIosClient
+        # preflight. Reels do not force another check after local media prep.
         try:
             self._warm_session(self.settings)
         except Exception as exc:  # noqa: BLE001
@@ -1596,25 +1598,30 @@ class ApiEngine(BaseEngine):
         """
         payload = tls.normalize_request_payload(
             dict(payload or {}), encoding="signed_body")
+        form = getattr(self.cl, "_form", None)
+        if callable(form):
+            return form(endpoint, payload)
+        # Compatibility clients still go through their public request method;
+        # never bypass NativeIosClient auth/cookie routing with private.post.
+        request = getattr(self.cl, "request", None)
+        if not callable(request):
+            raise RuntimeError(
+                "Native iOS warmup requires a client request() transport")
+        payload = dict(payload or {})
+        uid = str(getattr(self.cl, "user_id", "") or "").strip()
+        if uid:
+            payload.setdefault("_uid", uid)
+        body = tls.encode_signed_form(payload)
+        url = tls.build_native_api_url(
+            getattr(self.cl, "BASE_URL", "https://i.instagram.com"), endpoint)
+        resp = request(
+            "POST", url, data=body,
+            headers={"Content-Type": tls.FORM_CONTENT_TYPE},
+            timeout=(10, 30))
         try:
-            return self.cl._form(endpoint, payload)
-        except AttributeError:
-            # Compatibility transport for clients without NativeIosClient._form:
-            # keep the same scrubbed signed form and content type.
-            payload = dict(payload or {})
-            uid = str(getattr(self.cl, "user_id", "") or "").strip()
-            if uid:
-                payload.setdefault("_uid", uid)
-            body = tls.encode_signed_form(payload)
-            url = tls.build_native_api_url(
-                getattr(self.cl, "BASE_URL", "https://i.instagram.com"), endpoint)
-            resp = self.cl.private.post(
-                url, data=body, headers={"Content-Type": tls.FORM_CONTENT_TYPE},
-                timeout=(10, 30))
-            try:
-                return resp.json()
-            except Exception:  # noqa: BLE001
-                return {}
+            return resp.json()
+        except Exception:  # noqa: BLE001
+            return {}
 
     def _ios_native_get(self, endpoint, params=None, *, label="",
                         version="v1"):
@@ -1628,8 +1635,12 @@ class ApiEngine(BaseEngine):
         url = tls.build_native_api_url(
             getattr(self.cl, "BASE_URL", "https://i.instagram.com"),
             endpoint, api_version=version)
-        resp = self.cl.private.get(url, params=params or {}, timeout=(10, 30),
-                                   with_signature=False)
+        request = getattr(self.cl, "request", None)
+        if not callable(request):
+            raise RuntimeError(
+                "Native iOS API reads require a client request() transport")
+        resp = request("GET", url, params=params or {}, timeout=(10, 30),
+                       with_signature=False)
         try:
             return resp.json()
         except Exception:  # noqa: BLE001
@@ -1829,7 +1840,7 @@ class ApiEngine(BaseEngine):
 
     @staticmethod
     def _is_rupload_login_rejection(exc: Exception) -> bool:
-        """Only a rupload 403 login_required without logout_reason:2 is probed."""
+        """Probe a rupload 401 or explicit login_required 403 once."""
         if not isinstance(exc, tls.NativeHttpError):
             return False
         response = getattr(exc, "response", None)
@@ -1839,7 +1850,7 @@ class ApiEngine(BaseEngine):
             status = 0
         endpoint = str(getattr(exc, "_kraken_rupload_endpoint", "")
                        or getattr(response, "url", "") or "").lower()
-        if (status != 403
+        if (status not in (401, 403)
                 or not any(marker in endpoint for marker in (
                     "rupload_igvideo", "rupload_igphoto"))):
             return False
@@ -1857,7 +1868,7 @@ class ApiEngine(BaseEngine):
         except Exception:  # noqa: BLE001
             pass
         text = f"{exc} {body}".lower()
-        return any(marker in text for marker in (
+        return status == 401 or any(marker in text for marker in (
             "login_required", "login required", "user_has_logged_out"))
 
     @staticmethod
@@ -2189,7 +2200,16 @@ class ApiEngine(BaseEngine):
             short="edit_profile 403; current_user control GET had no response")
 
     def _control_rupload_session(self, rupload_exc: Exception) -> EngineError:
-        """GET current_user after rupload's 403 before judging session health."""
+        """GET current_user after a rupload 401/login_required rejection."""
+        rupload_response = getattr(rupload_exc, "response", None)
+        try:
+            rupload_status = int(
+                getattr(rupload_response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            rupload_status = 0
+        rupload_signal = (
+            f"HTTP {rupload_status} authentication rejection"
+            if rupload_status in (401, 403) else "login_required rejection")
         path = "/api/v1/accounts/current_user/"
         response = None
         control_status = 0
@@ -2319,7 +2339,7 @@ class ApiEngine(BaseEngine):
         diagnostic = " · ".join(diagnostic_parts)
         log.warning("[%s] %s", self.account_name, diagnostic)
         # Worker keeps `network` stage lines even when verbose task logging is
-        # disabled; this post-403 evidence must remain visible in task_logs.
+        # disabled; this post-rejection evidence must remain visible in task_logs.
         self.step(diagnostic, "network",
                   "info" if confirmed_live else "warn")
 
@@ -2354,7 +2374,7 @@ class ApiEngine(BaseEngine):
         if control_status in (401, 403) or login_required:
             detail = f"HTTP {control_status}" if control_status else "login_required"
             message = (
-                "Native rupload returned HTTP 403 login_required and the "
+                f"Native rupload returned {rupload_signal} and the "
                 f"post-failure control current_user also rejected the session ({detail}).")
             try:
                 from .. import http_log
@@ -2364,7 +2384,7 @@ class ApiEngine(BaseEngine):
                 safe_body = "<control response redacted>"
             log.error("[%s] %s · control response=%s",
                       self.account_name, message, safe_body or "<empty>")
-            self.step("rupload 403 и post-failure current_user "
+            self.step(f"rupload {rupload_signal}: post-failure current_user "
                       f"отклонил сессию ({detail})", "session", "error")
             return EngineError(
                 message, ErrorKind.SESSION, retryable=False,
@@ -2386,7 +2406,7 @@ class ApiEngine(BaseEngine):
 
         if confirmed_live:
             message = (
-                "Native rupload returned HTTP 403 login_required, but the "
+                f"Native rupload returned {rupload_signal}, but the "
                 "post-failure current_user GET confirmed user_state=present "
                 "with HTTP 200; this rupload rejection is not proof that the "
                 "account session expired. Try a rotating-proxy IP change; if "
@@ -2394,9 +2414,9 @@ class ApiEngine(BaseEngine):
                 "datacenter-proxy policy.")
             log.warning("[%s] %s", self.account_name, message)
             self.step(
-                "rupload HTTP 403 login_required, но контрольный GET "
-                "current_user HTTP 200 подтвердил user_state=present; "
-                "сессия жива, 180-минутная пауза по одному rupload 403 не ставится",
+                f"rupload {rupload_signal}, но контрольный GET current_user "
+                "HTTP 200 подтвердил user_state=present; сессия жива, "
+                "180-минутная пауза по одному rupload rejection не ставится",
                 "proxy", "warn")
             return EngineError(
                 message, ErrorKind.PROXY, retryable=True,
@@ -2408,12 +2428,12 @@ class ApiEngine(BaseEngine):
         if control_status == 200:
             detail += " (user.pk отсутствует)"
         message = (
-            "Native rupload returned HTTP 403 login_required, but the "
+            f"Native rupload returned {rupload_signal}, but the "
             f"post-failure current_user check was inconclusive ({detail}); "
             "preserving account status without assuming this was a proxy failure.")
         log.warning("[%s] %s", self.account_name, message)
-        self.step("rupload 403: post-failure current_user не подтвердил "
-                  "истечение сессии — статус аккаунта сохраняется",
+        self.step(f"rupload {rupload_signal}: post-failure current_user не "
+                  "подтвердил истечение сессии — статус аккаунта сохраняется",
                   "network", "warn")
 
         if control_status and control_status != 200:
@@ -2428,13 +2448,13 @@ class ApiEngine(BaseEngine):
             return EngineError(
                 message, ErrorKind.UNKNOWN, retryable=True,
                 raw=rupload_exc,
-                short="rupload 403; current_user 200 without user.pk")
+                short="rupload rejection; current_user 200 without user.pk")
         if control_exception is not None:
             return classify_exception(control_exception)
         return EngineError(
             message, ErrorKind.UNKNOWN, retryable=True,
             raw=rupload_exc,
-            short="rupload 403; current_user control GET had no response")
+            short="rupload rejection; current_user control GET had no response")
 
     def upload(self, video: Path, caption: str,
                thumb: Path | None = None) -> UploadResult:
@@ -2545,17 +2565,18 @@ class ApiEngine(BaseEngine):
                 _acc = dict(self.account or {})
                 network_profile = (getattr(self, "_egress_locale_profile", {})
                                    or {})
-                profile_tz = str(network_profile.get("iana_tz") or "").strip()
+                profile_tz = str(
+                    network_profile.get("resolved_timezone")
+                    or network_profile.get("iana_tz") or "").strip()
                 manual_fixed_offset = (
                     network_profile.get("tz_offset_source") == "manual"
                     and network_profile.get("timezone_source") != "manual")
                 tz_name = ("" if manual_fixed_offset else profile_tz or str(
                     ((_ios_meta.dump_from_account(_acc) or {})
                      .get("ua_profile") or {}).get("tz_name") or ""))
-                # Render/уникализация уже завершены. Проверяем живость
-                # current_user на том же sticky proxy прямо перед rupload,
-                # чтобы между auth check и первым байтом не было паузы FFmpeg.
-                self.check_session()
+                # Reuse the task-start account proof. NativeIosClient refreshes
+                # routing state only when its TTL expires or after a real auth
+                # rejection; do not force current_user once per Reel.
                 result_body = ios_upload.publish_reels(
                     self.cl, video_bytes=raw, caption=caption,
                     video_meta=meta, cover_bytes=cover_raw,
@@ -2646,7 +2667,7 @@ class ApiEngine(BaseEngine):
                     pass
                 if self._is_rupload_login_rejection(exc):
                     # The upload may only be classified as SESSION after a
-                    # fresh post-403 current_user GET, even if an earlier
+                    # fresh post-rejection current_user GET, even if an earlier
                     # preflight did not set the local confirmation flag.
                     last_err = self._control_rupload_session(exc)
                 else:
@@ -2658,7 +2679,7 @@ class ApiEngine(BaseEngine):
                     raise last_err
 
                 if last_err.kind == ErrorKind.SESSION:
-                    # Сессия истекла (HTTP 403 login_required). Перелогиниваться
+                    # Control current_user rejected the session. Перелогиниваться
                     # НЕЛЬЗЯ: у iOS-аккаунта нет пароля — login() просто
                     # пересоберёт тот же клиент с тем же мёртвым токеном, и
                     # пачка поедет по кругу (3 попытки × N роликов), а
@@ -2849,13 +2870,14 @@ class ApiEngine(BaseEngine):
             raise FileNotFoundError(f"файл аватарки не найден: {path}")
 
         from .. import ios_avatar
-        has_avatar_fallback = (
-            getattr(self.cl, "private", None) is not None
-            and callable(getattr(self.cl, "photo_rupload", None)))
+        private_session = getattr(self.cl, "private", None)
+        has_avatar_fallback = callable(
+            getattr(private_session, "post", None))
         if isinstance(self.cl, tls.NativeIosClient) or has_avatar_fallback:
             # NativeIosClient handles both steps directly. A legacy wrapper
-            # with a private transport uses ios_avatar's photo_rupload fallback;
-            # either path preserves a rupload 403 for the post-failure control.
+            # with a private transport uses ios_avatar's manual iOS rupload
+            # and signed bind; both preserve rupload auth rejections for a
+            # post-failure current_user control.
             try:
                 result = ios_avatar.set_profile_picture(
                     self.cl, path, dump=False,
@@ -2922,7 +2944,7 @@ class ApiEngine(BaseEngine):
         else:
             # Keep simple legacy clients that expose only this convenience
             # method compatible, while still checking a response-bearing
-            # rupload 403 before classifying it.
+            # rupload auth rejection before classifying it.
             image_bytes, _mime = ios_avatar._image_bytes(path)
             upload_id = str(int(time.time() * 1000))
             try:

@@ -8,9 +8,9 @@ from unittest.mock import patch
 from kraken import http_log, tls
 
 
-GATEWAY = "http://user:pass@global.rotip.trustsource.live:20000"
-GATEWAY_DNS_IP = "150.107.38.96"
-EXIT_IP = "97.234.8.76"
+GATEWAY = "http://user:pass@gateway.proxy.test:20000"
+GATEWAY_DNS_IP = "192.0.2.10"
+EXIT_IP = "198.51.100.20"
 
 
 class FakeCookies:
@@ -57,7 +57,7 @@ class ProxyExitIpLoggingTests(unittest.TestCase):
                 force=True, exit_ip=EXIT_IP)
 
         for line in (request_line, record_line):
-            self.assertIn("global.rotip.trustsource.live:20000", line)
+            self.assertIn("gateway.proxy.test:20000", line)
             self.assertIn(f"Exit IP {EXIT_IP}", line)
             self.assertNotIn(GATEWAY_DNS_IP, line)
         resolve.assert_not_called()
@@ -83,10 +83,10 @@ class ProxyExitIpLoggingTests(unittest.TestCase):
                 FakeResponse())
 
         self.assertIn("IP прокси=203.0.113.10", live_line)
-        self.assertIn("IP прокси=97.234.8.76", cached_line)
+        self.assertIn("IP прокси=198.51.100.20", cached_line)
         self.assertIn(f"IP прокси={EXIT_IP}", explicit_line)
         for line in (live_line, cached_line, explicit_line):
-            self.assertIn("шлюз прокси=global.rotip.trustsource.live:20000",
+            self.assertIn("шлюз прокси=gateway.proxy.test:20000",
                           line)
             self.assertNotIn(GATEWAY_DNS_IP, line)
             self.assertIn("ig-u-rur=present", line)
@@ -101,7 +101,7 @@ class ProxyExitIpLoggingTests(unittest.TestCase):
                 "GET", "https://i.instagram.com/api/v1/accounts/current_user/",
                 proxy=GATEWAY, force=True)
 
-        self.assertIn("прокси global.rotip.trustsource.live:20000", line)
+        self.assertIn("прокси gateway.proxy.test:20000", line)
         self.assertNotIn("Exit IP", line)
         self.assertNotIn(GATEWAY_DNS_IP, line)
         resolve.assert_not_called()

@@ -802,7 +802,7 @@ def _persisted_auth_state(store, account_id: int, client,
 
 
 def _make_multipart(fields, image_bytes: bytes) -> tuple[str, bytes]:
-    boundary = "----KrakenDiagAvatar" + uuid.uuid4().hex
+    boundary = uuid.uuid4().hex
     boundary_bytes = boundary.encode("ascii")
     chunks = []
     for name, value in fields:
