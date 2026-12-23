@@ -39,12 +39,16 @@ ClientHello не совпадает с iOS-приложением. Отсюда 
 
 from __future__ import annotations
 
+import atexit
 import copy
+import importlib
 import logging
 import json
 import os
 import random
 import re
+import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -834,8 +838,191 @@ class TransportUnavailable(RuntimeError):
     """Отпечаток Safari недоступен. Работать без него НЕЛЬЗЯ."""
 
 
+_CURL_CA_TEMP_COPY_CACHE: dict[str, str] = {}
+_CURL_CA_TEMP_COPY_LOCK = threading.RLock()
+
+
+def _path_is_ascii(path) -> bool:
+    try:
+        return os.fsdecode(os.fspath(path)).isascii()
+    except (TypeError, ValueError, UnicodeError):
+        return False
+
+
+def _windows_ascii_short_path(path: str) -> str:
+    """Return an 8.3 ASCII alias when Windows has one for a Unicode path."""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(32768)
+        get_short_path = ctypes.windll.kernel32.GetShortPathNameW
+        length = get_short_path(path, buffer, len(buffer))
+        if not length or length >= len(buffer):
+            return ""
+        short_path = buffer.value
+        return short_path if short_path.isascii() else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _ascii_temp_directories():
+    candidates = []
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        value = os.environ.get(name)
+        if value:
+            candidates.append(value)
+    try:
+        candidates.append(tempfile.gettempdir())
+    except Exception:  # noqa: BLE001
+        pass
+    if os.name == "nt":
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        drive = (os.path.splitdrive(system_root)[0]
+                 or os.environ.get("SystemDrive", "C:"))
+        candidates.extend((
+            os.path.join(system_root, "Temp"),
+            os.path.join(drive + os.sep, "Temp"),
+            r"C:\Temp",
+        ))
+    else:
+        candidates.extend(("/tmp", "/var/tmp"))
+
+    seen = set()
+    for candidate in candidates:
+        try:
+            path = os.path.abspath(os.path.expanduser(os.fsdecode(candidate)))
+        except (TypeError, ValueError, UnicodeError, OSError):
+            continue
+        paths = (path,) if _path_is_ascii(path) else (_windows_ascii_short_path(path),)
+        for ascii_path in paths:
+            if ascii_path and ascii_path.isascii() and ascii_path not in seen:
+                seen.add(ascii_path)
+                yield ascii_path
+
+
+def _remove_curl_ca_temp_copy(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _copy_cacert_to_ascii_temp(source_path) -> str:
+    """Copy a CA bundle from a Unicode path to an ASCII-only temp path."""
+    source = os.fsdecode(os.fspath(source_path))
+    if not source:
+        raise ValueError("CA bundle path is empty")
+    if _path_is_ascii(source):
+        return source
+
+    with _CURL_CA_TEMP_COPY_LOCK:
+        cached = _CURL_CA_TEMP_COPY_CACHE.get(source, "")
+        if cached and _path_is_ascii(cached) and os.path.isfile(cached):
+            return cached
+        _CURL_CA_TEMP_COPY_CACHE.pop(source, None)
+
+        for directory in _ascii_temp_directories():
+            descriptor = None
+            target_path = ""
+            try:
+                descriptor, target_path = tempfile.mkstemp(
+                    prefix="kraken-cacert-", suffix=".pem", dir=directory)
+                with os.fdopen(descriptor, "wb") as target:
+                    descriptor = None
+                    with open(source, "rb") as bundle:
+                        shutil.copyfileobj(bundle, target)
+                if not _path_is_ascii(target_path):
+                    raise OSError("temporary CA path is not ASCII-only")
+                _CURL_CA_TEMP_COPY_CACHE[source] = target_path
+                atexit.register(_remove_curl_ca_temp_copy, target_path)
+                return target_path
+            except (OSError, ValueError, UnicodeError):
+                if descriptor is not None:
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        pass
+                if target_path:
+                    _remove_curl_ca_temp_copy(target_path)
+
+    raise OSError("could not create an ASCII-only temporary CA bundle") from None
+
+
+def _prepare_curl_ca_bundle() -> bool:
+    """Make curl_cffi's default CA path safe for libcurl's narrow fopen API."""
+    certifi_module = None
+    certifi_path = ""
+    safe_certifi_path = ""
+    source_needs_copy = False
+    try:
+        certifi_module = importlib.import_module("certifi")
+        certifi_path = os.fsdecode(os.fspath(certifi_module.where()))
+        source_needs_copy = bool(certifi_path and not _path_is_ascii(certifi_path))
+    except Exception:  # noqa: BLE001
+        certifi_module = None
+        certifi_path = ""
+
+    if source_needs_copy:
+        try:
+            safe_certifi_path = _copy_cacert_to_ascii_temp(certifi_path)
+        except (OSError, ValueError, UnicodeError):
+            log.warning(
+                "TLS: non-ASCII certifi bundle could not be copied to an "
+                "ASCII-only temporary path")
+        else:
+            try:
+                certifi_module.where = lambda: safe_certifi_path
+            except Exception:  # noqa: BLE001
+                pass
+
+    try:
+        curl_module = importlib.import_module("curl_cffi.curl")
+    except Exception:  # noqa: BLE001
+        # curl_cffi may not be installed yet; certifi.where is already patched
+        # before its first import whenever the copy succeeded.
+        return not source_needs_copy or bool(safe_certifi_path)
+
+    default_path = ""
+    try:
+        default_path = os.fsdecode(os.fspath(
+            getattr(curl_module, "DEFAULT_CACERT", "") or ""))
+    except (TypeError, ValueError, UnicodeError):
+        default_path = ""
+
+    if default_path and not default_path.isascii():
+        try:
+            replacement = _copy_cacert_to_ascii_temp(default_path)
+        except (OSError, ValueError, UnicodeError):
+            replacement = safe_certifi_path
+        if not replacement:
+            log.warning(
+                "TLS: curl_cffi CA bundle could not be copied to an "
+                "ASCII-only temporary path")
+            return False
+        try:
+            # Curl.__init__ reads this module global when it creates a handle.
+            curl_module.DEFAULT_CACERT = replacement
+        except Exception:  # noqa: BLE001
+            return False
+        return True
+
+    if not default_path and safe_certifi_path:
+        try:
+            curl_module.DEFAULT_CACERT = safe_certifi_path
+        except Exception:  # noqa: BLE001
+            return False
+    # A currently active ASCII default is safe even if certifi's optional copy
+    # failed; curl_cffi will use the path above rather than certifi.where().
+    return True
+
+
 def curl_cffi_available() -> bool:
     try:
+        # curl_cffi may consume DEFAULT_CACERT when it creates its first
+        # handle. Prepare the ASCII-safe copy before importing its curl module.
+        if not _prepare_curl_ca_bundle():
+            log.warning("TLS: curl CA bundle path may be unreadable by libcurl")
         import curl_cffi
         return bool(curl_cffi.__version__)
     except Exception:  # noqa: BLE001
@@ -1277,6 +1464,9 @@ class IosSession:
             raise TransportUnavailable(
                 "curl_cffi не установлен — работать без отпечатка Safari "
                 "iOS запрещено (это и есть причина теневых банов)")
+        if verify and not _prepare_curl_ca_bundle():
+            raise TransportUnavailable(
+                "curl CA bundle could not be copied to an ASCII-only path")
         from curl_cffi.requests import Session
         from curl_cffi import CurlHttpVersion
 
@@ -5932,7 +6122,7 @@ class NativeIosClient:
                           type(exc).__name__)
         return payload
 
-    def _current_csrf_token(self, fallback_cookies=None) -> str:
+    def _current_csrf_token(self, *args, **kwargs) -> str:
         """Read the latest csrf cookie, falling back to active cookie auth."""
         jar = getattr(getattr(self, "private", None), "cookies", None)
         values = {}
@@ -5954,7 +6144,11 @@ class NativeIosClient:
         # request-local Cookie header. Use that same set if the transport jar
         # doesn't contain csrftoken, so the CSRF header matches the wire cookie.
         if not csrf:
-            fallback_source = fallback_cookies
+            fallback_source = next((kwargs.get(name) for name in (
+                "fallback_cookies", "cookie_values", "cookies")
+                if kwargs.get(name) is not None), None)
+            if fallback_source is None and args:
+                fallback_source = args[0]
             if fallback_source is None and getattr(
                     self, "_ios_cookie_upload_mode", False):
                 fallback_source = getattr(
@@ -7454,13 +7648,13 @@ class NativeIosClient:
                 "Native avatar multipart fallback requires the bind auth mode")
         native_uid = str(
             self.user_id or self.uuids.get("ds_user_id") or "").strip()
-        device_uuid = str(self.uuids.get("device_id") or "").strip()
-        phone_device_id = str(
-            self.uuids.get("phone_id") or self.uuids.get("device_id") or "").strip()
+        device_uuid = str(
+            self.uuids.get("guid") or self.uuids.get("uuid") or "").strip()
+        device_id = str(self.uuids.get("device_id") or "").strip()
         fields = {
             "_uid": native_uid,
             "_uuid": device_uuid,
-            "device_id": phone_device_id,
+            "device_id": device_id,
         }
         csrf = self._avatar_cookie_jar_csrf_token()
         if csrf:
@@ -7584,14 +7778,14 @@ class NativeIosClient:
         if use_fbuploader is not None:
             payload["use_fbuploader"] = use_fbuploader
         native_uid = str(self.user_id or u.get("ds_user_id") or "").strip()
-        device_uuid = str(u.get("device_id") or "").strip()
-        phone_device_id = str(u.get("phone_id") or u.get("device_id") or "").strip()
+        device_uuid = str(u.get("guid") or u.get("uuid") or "").strip()
+        device_id = str(u.get("device_id") or "").strip()
         if native_uid:
             payload["_uid"] = native_uid
         if device_uuid:
             payload["_uuid"] = device_uuid
-        if phone_device_id:
-            payload["device_id"] = phone_device_id
+        if device_id:
+            payload["device_id"] = device_id
         try:
             from .ios_upload import scrub_payload
             payload = scrub_payload(payload)

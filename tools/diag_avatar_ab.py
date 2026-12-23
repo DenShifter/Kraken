@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Opt-in A–E diagnostics for native and web-style avatar requests.
 
-No request is made unless ``--confirm-live`` is supplied. The user must also
-select an image explicitly (or opt into the generated test image); any
+No request is made unless ``--confirm-live`` is supplied. The user must
+supply a separate copy of ``state.db`` (the configured app database is rejected)
+and select an image explicitly (or opt into the generated test image); any
 successful bind changes the selected account's profile photo. The ordered
-variants stop on challenge/checkpoint, rate-limit/feedback errors, or the first
+variants stop on challenge/checkpoint, feedback/spam, rate limits, or the first
 confirmed bind. One explicit exception lets an IGT:2 ``403 login_required``
-in A/B be recorded before continuing with the selected cookie variants.
+in A/B be recorded before continuing with the selected cookie variants. A web
+CSRF bootstrap and variant E use an isolated ``requests.Session`` and keep
+fresh cookies in memory for this run only.
 
 Output is JSON Lines with an allowlist of fields. Response bodies, account and
 upload IDs, cookie/CSRF values, and authorization tokens are never printed.
@@ -19,13 +22,14 @@ import hmac
 import io
 import json
 import logging
+import os
 import random
 import re
 import sys
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -51,15 +55,92 @@ _SAFE_ERROR_TYPES = frozenset({
 })
 _MESSAGE_LIMIT = 160
 _AVATAR_BIND_PATH = "/api/v1/accounts/change_profile_picture/"
-_WEB_AVATAR_URL = (
-    "https://www.instagram.com/api/v1/web/accounts/"
-    "web_change_profile_picture/"
-)
-_WEB_NATIVE_HEADER_NAMES = frozenset({
-    "authorization", "x-ig-www-claim", "x-mid", "x-ig-device-id",
-    "x-ig-family-device-id", "x-pigeon-session-id",
-    "x-bloks-version-id",
+_WEB_ORIGIN = "https://www.instagram.com"
+_WEB_EDIT_URL = _WEB_ORIGIN + "/accounts/edit/"
+_WEB_AVATAR_URL = _WEB_ORIGIN + _AVATAR_BIND_PATH
+_WEB_AJAX_FALLBACK = "1"
+_PROXY_SCHEMES = frozenset({
+    "http", "https", "socks4", "socks4a", "socks5", "socks5h",
 })
+
+
+def _normalize_proxy(value: str | None) -> str:
+    """Validate and normalize proxy URLs without echoing credential values."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        if "://" in raw:
+            parsed = urlsplit(raw)
+            scheme = parsed.scheme.lower()
+            if (scheme not in _PROXY_SCHEMES or not parsed.hostname
+                    or parsed.path not in ("", "/")
+                    or parsed.query or parsed.fragment):
+                raise ValueError
+            host = parsed.hostname
+            port = parsed.port
+            username = unquote(parsed.username or "")
+            password = unquote(parsed.password or "")
+        else:
+            parts = raw.split(":", 3)
+            if len(parts) == 2:
+                host, raw_port = parts
+                username = password = ""
+            elif len(parts) == 4:
+                host, raw_port, username, password = parts
+            else:
+                raise ValueError
+            scheme = "http"
+            port = int(raw_port)
+            if not host or any(ch.isspace() for ch in host):
+                raise ValueError
+        if (not host or port is None or not 1 <= int(port) <= 65535
+                or any(ch in host for ch in "/\\@?#")):
+            raise ValueError
+        if any(ch.isspace() for ch in username + password):
+            raise ValueError
+        authority_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        auth = ""
+        if username or password:
+            auth = quote(username, safe="")
+            if password or username:
+                auth += ":" + quote(password, safe="")
+            auth += "@"
+        return urlunsplit((scheme, f"{auth}{authority_host}:{int(port)}", "", "", ""))
+    except (TypeError, ValueError, UnicodeError):
+        raise ValueError(
+            "proxy must be host:port:user:pass, http(s)://..., or socks5h://...") from None
+
+
+def _parse_proxy(value: str) -> str:
+    try:
+        return _normalize_proxy(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _proxy_sensitive_values(proxy: str | None) -> tuple[str, ...]:
+    """Return exact proxy credential strings for exception-message redaction."""
+    raw = str(proxy or "").strip()
+    if not raw:
+        return ()
+    values = [raw]
+    try:
+        if "://" not in raw:
+            parts = raw.split(":", 3)
+            if len(parts) == 4:
+                username, password = parts[2], parts[3]
+                values.extend((username, password, f"{username}:{password}"))
+        else:
+            parsed = urlsplit(raw)
+            username = unquote(parsed.username or "")
+            password = unquote(parsed.password or "")
+            values.extend((username, password))
+            if username or password:
+                values.append(f"{username}:{password}")
+    except (TypeError, ValueError):
+        pass
+    return tuple(dict.fromkeys(item for item in values if item))
 
 
 @contextlib.contextmanager
@@ -168,25 +249,53 @@ def _safe_error_type(payload: dict) -> str:
     return aliases.get(value, "other")
 
 
+def _payload_items(payload: dict):
+    """Walk JSON-like response objects while tolerating repeated containers."""
+    stack = [payload]
+    seen = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, dict):
+            for key, value in node.items():
+                yield str(key), value
+                if isinstance(value, (dict, list, tuple)):
+                    stack.append(value)
+        elif isinstance(node, (list, tuple)):
+            stack.extend(value for value in node
+                         if isinstance(value, (dict, list, tuple)))
+
+
 def _payload_text_values(payload: dict) -> tuple[str, ...]:
-    """Return only message-like strings for classification, never for output."""
+    """Return message-like strings from nested response data for classification."""
+    fields = {
+        "message", "error_type", "error", "error_title", "feedback_title",
+        "checkpoint_url", "challenge", "feedback_action", "reason",
+    }
     values = []
-    for key in ("message", "error_type", "error", "error_title"):
-        value = payload.get(key)
-        if isinstance(value, str) and value.strip():
+    for key, value in _payload_items(payload):
+        if (_normalize_error_code(key) in fields
+                and isinstance(value, str) and value.strip()):
             values.append(_normalize_error_code(value))
     return tuple(values)
 
 
 def _payload_has_marker(payload: dict, markers) -> bool:
-    payload = payload if isinstance(payload, dict) else {}
+    normalized_markers = tuple(_normalize_error_code(item) for item in markers)
     values = _payload_text_values(payload)
-    keys = {_normalize_error_code(key) for key in payload}
-    for marker in markers:
-        normalized = _normalize_error_code(marker)
-        if any(normalized in value for value in values):
-            return True
-        if any(normalized in key for key in keys):
+    keys = tuple(_normalize_error_code(key) for key, _value in _payload_items(payload))
+    return any(marker in value for marker in normalized_markers
+               for value in (*values, *keys))
+
+
+def _payload_has_spam_signal(payload: dict) -> bool:
+    for key, value in _payload_items(payload):
+        if _normalize_error_code(key) not in {"spam", "is_spam", "spam_block"}:
+            continue
+        if value is True or (isinstance(value, str)
+                             and value.strip().lower() == "true"):
             return True
     return False
 
@@ -231,6 +340,92 @@ def _sanitize_message(raw: str) -> str:
     if len(text) > _MESSAGE_LIMIT:
         text = text[:_MESSAGE_LIMIT - 1].rstrip() + "…"
     return text
+
+
+def _client_proxy(client) -> str:
+    account = getattr(client, "account", {})
+    account = account if isinstance(account, dict) else {}
+    return str(getattr(client, "_diag_proxy_dsn", "")
+               or account.get("proxy_dsn") or "").strip()
+
+
+def _client_sensitive_values(client, proxy: str = "") -> tuple[str, ...]:
+    values = list(_proxy_sensitive_values(proxy or _client_proxy(client)))
+    account = getattr(client, "account", {})
+    if isinstance(account, dict):
+        for key in ("username", "ios_token", "authorization"):
+            value = str(account.get(key) or "").strip()
+            if len(value) >= 3:
+                values.append(value)
+    csrf = str(getattr(client, "_diag_csrf_token", "") or "").strip()
+    if len(csrf) >= 3:
+        values.append(csrf)
+    web_cookies = getattr(client, "_diag_web_cookie_values", {})
+    if isinstance(web_cookies, dict):
+        values.extend(str(value).strip() for value in web_cookies.values()
+                      if len(str(value or "").strip()) >= 3)
+    for source in (
+            getattr(getattr(client, "private", None), "cookies", None),
+            getattr(client, "headers", None),
+            getattr(getattr(client, "private", None), "headers", None)):
+        try:
+            getter = getattr(source, "get_dict", None)
+            mapping = getter() if callable(getter) else source
+            if isinstance(mapping, dict):
+                values.extend(str(value).strip() for value in mapping.values()
+                              if len(str(value or "").strip()) >= 3)
+        except Exception:  # noqa: BLE001
+            pass
+    getter = getattr(client, "_route_cookie_values", None)
+    if callable(getter):
+        try:
+            mapping = getter()
+            if isinstance(mapping, dict):
+                values.extend(str(value).strip() for value in mapping.values()
+                              if len(str(value or "").strip()) >= 3)
+        except Exception:  # noqa: BLE001
+            pass
+    # Exceptions may include just the token after the Bearer/IGT prefix. Mask
+    # those components as well as the complete header value.
+    for value in tuple(values):
+        text = str(value or "").strip()
+        if text.lower().startswith("bearer "):
+            text = text.split(None, 1)[1].strip()
+            values.append(text)
+        if text.upper().startswith("IGT:2:"):
+            token_body = text.split(":", 2)[2].strip()
+            if len(token_body) >= 3:
+                values.append(token_body)
+    return tuple(dict.fromkeys(value for value in values if value))
+
+
+def _safe_exception_message(exception, client=None, *, proxy="") -> str:
+    """Expose a short exception class/detail after masking proxy/auth secrets."""
+    proxy = str(proxy or getattr(exception, "_diag_proxy_dsn", "") or "")
+    try:
+        name = type(exception).__name__
+    except Exception:  # noqa: BLE001
+        name = "Exception"
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name):
+        name = "Exception"
+    try:
+        raw = str(exception)
+    except Exception:  # noqa: BLE001
+        raw = ""
+    secrets = _client_sensitive_values(client, proxy) if client is not None else (
+        _proxy_sensitive_values(proxy))
+    for secret in sorted(secrets, key=len, reverse=True):
+        raw = raw.replace(secret, "[redacted]")
+    raw = re.sub(
+        r"(?i)(?:https?|socks5h?)://[^\s/@:]+:[^\s/@]+@",
+        "[proxy-auth]@", raw)
+    raw = re.sub(r"(?i)\b(?:proxy_?password|proxy_?username)\b"
+                 r"\s*[:=]\s*\S+", "[redacted]", raw)
+    detail = _sanitize_message(raw[:2048])
+    if detail == "message_omitted":
+        detail = "error detail redacted or unavailable"
+    result = f"{name}: {detail}"
+    return result if len(result) <= _MESSAGE_LIMIT else result[:_MESSAGE_LIMIT - 1] + "…"
 
 
 def _safe_message(payload: dict) -> str:
@@ -291,6 +486,16 @@ def _result_row(client, variant: str, response, returned=None, exception=None,
                 *, auth_mode="none", used_csrf=False, note="") -> dict:
     payload = _response_payload(response, returned, exception)
     safe_message = _safe_message(payload)
+    if exception is not None and safe_message == "message_omitted":
+        safe_message = _safe_exception_message(exception, client)
+    elif safe_message == "message_omitted":
+        reason = str(getattr(response, "reason", "") or "").strip()
+        if reason:
+            safe_message = _sanitize_message(reason)
+        elif _response_status(response):
+            safe_message = f"HTTP response status {_response_status(response)}"
+        else:
+            safe_message = "response detail unavailable"
     if note:
         # All callers pass fixed labels and yes/no/skip values only.
         safe_message = _sanitize_message(f"{note}; {safe_message}")
@@ -320,7 +525,7 @@ def _not_sent_row(variant: str, auth_mode: str, reason: str,
         "body_bytes": 0,
         "ig_status": "not_sent",
         "error_type": "not_sent",
-        "message": str(reason)[:_MESSAGE_LIMIT],
+        "message": _sanitize_message(str(reason))[:_MESSAGE_LIMIT],
         "has_x_fb_debug": False,
         "auth_mode": (auth_mode if auth_mode in _SAFE_AUTH_MODES else "none"),
         "has_sessionid": False,
@@ -456,15 +661,26 @@ def _avatar_identity_fields(client) -> dict | None:
     uuids = uuids if isinstance(uuids, dict) else {}
     user_id = str(getattr(client, "user_id", "")
                   or uuids.get("ds_user_id") or "").strip()
-    # Match the production NativeIosClient helpers: _uuid is device_id;
-    # device_id in the form/multipart body is phone_id, falling back to it.
-    device_uuid = str(uuids.get("device_id") or "").strip()
-    phone_device_id = str(uuids.get("phone_id") or uuids.get("device_id")
-                          or "").strip()
-    if not all((user_id, device_uuid, phone_device_id)):
+    # Keep avatar identity consistent across native, legacy, and diagnostic
+    # payloads: _uuid uses guid/uuid, while device_id stays device_id.
+    device_uuid = str(uuids.get("guid") or uuids.get("uuid") or "").strip()
+    device_id = str(uuids.get("device_id") or "").strip()
+    if not all((user_id, device_uuid, device_id)):
         return None
     return {"_uid": user_id, "_uuid": device_uuid,
-            "device_id": phone_device_id}
+            "device_id": device_id}
+
+
+def _remember_csrf(client, csrf: str) -> bool:
+    """Keep a web-derived CSRF value on this client only, never in session files."""
+    csrf = str(csrf or "").strip()
+    if not csrf:
+        return False
+    try:
+        setattr(client, "_diag_csrf_token", csrf)
+        return str(getattr(client, "_diag_csrf_token", "") or "") == csrf
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _cookie_context(client):
@@ -473,16 +689,24 @@ def _cookie_context(client):
     except Exception:  # noqa: BLE001
         values = {}
     values = dict(values) if isinstance(values, dict) else {}
-    csrf = str(values.get("csrftoken") or "").strip()
+    csrf = str(getattr(client, "_diag_csrf_token", "")
+               or values.get("csrftoken") or "").strip()
     if not csrf:
         getter = getattr(client, "_current_csrf_token", None)
         if callable(getter):
             try:
                 csrf = str(getter(values) or "").strip()
+            except TypeError:
+                # Lightweight test doubles and older clients may expose a
+                # zero-argument helper. Do not patch its signature at runtime.
+                try:
+                    csrf = str(getter() or "").strip()
+                except Exception:  # noqa: BLE001
+                    csrf = ""
             except Exception:  # noqa: BLE001
                 csrf = ""
     if csrf:
-        values.setdefault("csrftoken", csrf)
+        values["csrftoken"] = csrf
     sessionid = str(values.get("sessionid") or "").strip()
     identity_ok = False
     if sessionid:
@@ -512,44 +736,29 @@ def _jar_csrf_token(jar) -> str:
         return ""
 
 
-def _prime_native_csrf_cookie(client, csrf: str) -> bool:
-    """Make a verified account-cookie CSRF value available to the native helper."""
-    csrf = str(csrf or "").strip()
-    jar = getattr(getattr(client, "private", None), "cookies", None)
-    if not csrf or jar is None:
-        return False
-    if _jar_csrf_token(jar) == csrf:
-        return True
-    if isinstance(jar, dict):
-        jar["csrftoken"] = csrf
-    else:
-        # Remove duplicate domain/path variants so the helper reads the exact
-        # CSRF token paired with the verified Cookie header.
+def _remember_web_cookie_values(client, session) -> None:
+    """Retain only in-memory cookie values so later errors can redact them."""
+    jar = getattr(session, "cookies", None)
+    values = {}
+    try:
+        getter = getattr(jar, "get_dict", None)
+        source = getter() if callable(getter) else jar
+        if isinstance(source, dict):
+            values = {str(name): str(value)
+                      for name, value in source.items() if value}
+        elif source is not None:
+            for cookie in source:
+                name = str(getattr(cookie, "name", "") or "").strip()
+                value = str(getattr(cookie, "value", "") or "").strip()
+                if name and value:
+                    values[name] = value
+    except Exception:  # noqa: BLE001
+        pass
+    if values:
         try:
-            for cookie in list(jar):
-                if str(getattr(cookie, "name", "")).lower() == "csrftoken":
-                    try:
-                        jar.clear(cookie.domain, cookie.path, cookie.name)
-                    except Exception:  # noqa: BLE001
-                        pass
+            setattr(client, "_diag_web_cookie_values", values)
         except Exception:  # noqa: BLE001
             pass
-        try:
-            setter = getattr(jar, "set", None)
-            if callable(setter):
-                setter("csrftoken", csrf, domain=".instagram.com", path="/")
-            else:
-                updater = getattr(jar, "update", None)
-                if callable(updater):
-                    updater({"csrftoken": csrf})
-        except Exception:  # noqa: BLE001
-            return False
-    reader = getattr(client, "_avatar_cookie_jar_csrf_token", None)
-    try:
-        observed = (reader() if callable(reader) else _jar_csrf_token(jar))
-        return str(observed or "").strip() == csrf
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _persisted_auth_state(store, account_id: int, client,
@@ -672,12 +881,16 @@ def _send_rupload(client, image_bytes: bytes, image_size: tuple[int, int], *,
 def _send_signed_bind(client, payload: dict, *, auth_mode: str,
                       cookie_values=None, no_cookie=False):
     options = {"_kraken_auth_mode": auth_mode}
+    headers = {}
     if auth_mode == "cookie":
         options["_kraken_cookie_values"] = dict(cookie_values or {})
+        csrf = str((cookie_values or {}).get("csrftoken") or "").strip()
+        if csrf:
+            headers["X-CSRFToken"] = csrf
     if no_cookie:
         options["_kraken_no_cookie"] = True
     return _capture_call(client, lambda: client._form(
-        _AVATAR_BIND_PATH, payload, request_options=options))
+        _AVATAR_BIND_PATH, payload, headers=headers, request_options=options))
 
 
 def _form_value(value) -> str:
@@ -715,93 +928,149 @@ def _send_cookie_multipart(client, path: str, fields, image_bytes: bytes, *,
         _kraken_cookie_values=dict(cookie_values)))
 
 
-def _get_header(mapping, name: str):
-    if mapping is None:
-        return None, None
-    for key in tuple(mapping):
-        if str(key).strip().lower() == name.lower():
-            try:
-                return key, mapping[key]
-            except Exception:  # noqa: BLE001
-                return key, None
-    return None, None
-
-
-def _drop_header(mapping, name: str) -> None:
-    if mapping is None:
+def _set_requests_cookies(session, cookie_values: dict) -> None:
+    jar = getattr(session, "cookies", None)
+    if jar is None:
         return
-    for key in tuple(mapping):
-        low = str(key).strip().lower()
-        if low == name.lower() or (name == "ig-u-*" and low.startswith("ig-u-")):
-            try:
-                mapping.pop(key, None)
-            except Exception:  # noqa: BLE001
-                pass
-
-
-@contextlib.contextmanager
-def _web_header_context(client, web_app_id: str):
-    """Temporarily remove native-only headers from both header collections."""
-    targets = [getattr(client, "headers", None),
-               getattr(getattr(client, "private", None), "headers", None)]
-    snapshots = []
-    for mapping in targets:
-        if mapping is None:
-            snapshots.append(None)
+    for name, value in (cookie_values or {}).items():
+        name, value = str(name).strip(), str(value or "").strip()
+        if not name or not value or any(ch in name + value for ch in "\r\n;"):
             continue
-        saved = []
-        for key in tuple(mapping):
-            low = str(key).strip().lower()
-            if low in _WEB_NATIVE_HEADER_NAMES or low.startswith("ig-u-"):
-                try:
-                    saved.append((low, key, mapping.pop(key)))
-                except Exception:  # noqa: BLE001
-                    pass
-        app_key, app_value = _get_header(mapping, "x-ig-app-id")
-        if app_key is not None:
-            saved.append(("x-ig-app-id", app_key, app_value))
-            _drop_header(mapping, "x-ig-app-id")
+        setter = getattr(jar, "set", None)
+        if callable(setter):
+            setter(name, value, domain=".instagram.com", path="/")
+        else:
+            updater = getattr(jar, "update", None)
+            if callable(updater):
+                updater({name: value})
+
+
+def _new_requests_session(proxy: str, cookie_values=None):
+    """Create a requests-only web session, isolated from NativeIosClient."""
+    import requests
+
+    session = requests.Session()
+    # Use only the selected proxy; do not silently inherit unrelated system
+    # proxies from environment variables.
+    session.trust_env = False
+    session.proxies.clear()
+    if proxy:
+        session.proxies.update({"http": proxy, "https": proxy})
+    _set_requests_cookies(session, cookie_values or {})
+    return session
+
+
+def _jar_cookie_value(jar, name: str) -> str:
+    wanted = str(name or "").strip().lower()
+    try:
+        for cookie in jar:
+            if str(getattr(cookie, "name", "")).strip().lower() == wanted:
+                value = str(getattr(cookie, "value", "") or "").strip()
+                if value:
+                    return value
+    except (TypeError, AttributeError):
+        pass
+    try:
+        getter = getattr(jar, "get", None)
+        value = getter(name) if callable(getter) else None
+        if value:
+            return str(value).strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _web_ajax_value(response) -> str:
+    try:
+        text = str(getattr(response, "text", "") or "")[:2_000_000]
+    except Exception:  # noqa: BLE001
+        text = ""
+    for key in ("rollout_hash", "client_revision"):
+        match = re.search(
+            rf"""["']{key}["']\s*:\s*["']?([A-Za-z0-9_-]+)""",
+            text)
+        if match:
+            return match.group(1)
+    try:
+        payload = response.json()
+        stack = [payload]
+        seen = set()
+        while stack:
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, dict):
+                for key in ("rollout_hash", "client_revision"):
+                    value = node.get(key)
+                    if isinstance(value, (str, int)) and str(value).strip():
+                        return str(value).strip()
+                stack.extend(value for value in node.values()
+                             if isinstance(value, (dict, list, tuple)))
+            elif isinstance(node, (list, tuple)):
+                stack.extend(value for value in node
+                             if isinstance(value, (dict, list, tuple)))
+    except Exception:  # noqa: BLE001
+        pass
+    return _WEB_AJAX_FALLBACK
+
+
+def _fetch_web_context(session):
+    """Read Instagram's web edit page for in-memory CSRF/AJAX context."""
+    try:
+        response = session.get(
+            _WEB_EDIT_URL,
+            headers={
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "same-origin",
+                "Upgrade-Insecure-Requests": "1",
+            },
+            timeout=(10, 25), allow_redirects=True)
+    except Exception as exc:  # noqa: BLE001
+        return getattr(exc, "response", None), "", _WEB_AJAX_FALLBACK, exc
+    csrf = ""
+    if 200 <= _response_status(response) < 300:
+        csrf = _jar_cookie_value(getattr(session, "cookies", None), "csrftoken")
+        if not csrf:
+            csrf = _jar_cookie_value(getattr(response, "cookies", None), "csrftoken")
+    return response, csrf, _web_ajax_value(response), None
+
+
+def _send_requests_web_multipart(session, image_bytes: bytes, *, csrf: str,
+                                 web_ajax: str, cookie_values: dict):
+    """Send E using a standalone requests.Session and only web-host headers."""
+    try:
+        from kraken.ios_session import APP_ID_WEB
+
+        _set_requests_cookies(session, cookie_values)
+        headers = {
+            "Accept": "*/*",
+            "X-CSRFToken": csrf,
+            "X-IG-App-ID": APP_ID_WEB,
+            "X-Instagram-AJAX": str(web_ajax or _WEB_AJAX_FALLBACK),
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": _WEB_ORIGIN,
+            "Referer": _WEB_EDIT_URL,
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        }
+        response = session.post(
+            _WEB_AVATAR_URL,
+            data={"_csrftoken": csrf},
+            files={"profile_pic": ("profile_pic.jpg", bytes(image_bytes), "image/jpeg")},
+            headers=headers, timeout=(10, 35), allow_redirects=True)
         try:
-            mapping["X-IG-App-ID"] = web_app_id
+            response._kraken_request_auth_mode = "cookie"
+            response._kraken_request_has_sessionid = bool(
+                (cookie_values or {}).get("sessionid"))
         except Exception:  # noqa: BLE001
             pass
-        snapshots.append(saved)
-    try:
-        yield
-    finally:
-        for mapping, saved in zip(targets, snapshots):
-            if mapping is None or saved is None:
-                continue
-            for name, key, value in saved:
-                current_key, current_value = _get_header(mapping, name)
-                if name == "x-ig-app-id" and str(current_value or "") == web_app_id:
-                    _drop_header(mapping, name)
-                    current_key = None
-                # Preserve response-state values created during the request;
-                # restore the pre-request value only if no value now exists.
-                if current_key is None:
-                    try:
-                        mapping[key] = value
-                    except Exception:  # noqa: BLE001
-                        pass
-
-
-def _send_web_multipart(client, path: str, fields, image_bytes: bytes, *,
-                        cookie_values: dict, csrf: str, web_app_id: str):
-    boundary, body = _make_multipart(fields, image_bytes)
-    headers = {
-        "Content-Type": f"multipart/form-data; boundary={boundary}",
-        "X-CSRFToken": csrf,
-        "X-IG-App-ID": web_app_id,
-        "Origin": "https://www.instagram.com",
-        "Referer": "https://www.instagram.com/accounts/edit/",
-        "X-Requested-With": "XMLHttpRequest",
-    }
-    with _web_header_context(client, web_app_id):
-        return _capture_call(client, lambda: client.request(
-            "POST", path, data=body, headers=headers,
-            _kraken_auth_mode="cookie",
-            _kraken_cookie_values=dict(cookie_values)))
+        return response, response, None
+    except Exception as exc:  # noqa: BLE001
+        return getattr(exc, "response", None), None, exc
 
 
 def _bind_succeeded(response, returned=None, exception=None) -> bool:
@@ -816,12 +1085,30 @@ def _hard_stop_response(response, returned=None, exception=None) -> bool:
     payload = _response_payload(response, returned, exception)
     return (
         _response_status(response) == 429
+        or _payload_has_spam_signal(payload)
         or _payload_has_marker(payload, (
-            "challenge", "checkpoint", "feedback_required", "feedback",
-            "rate_limit", "rate_limit_error", "too_many_requests",
+            "challenge", "checkpoint", "checkpoint_url", "feedback_required",
+            "feedback", "rate_limit", "rate_limit_error", "too_many_requests",
             "please_wait",
         ))
     )
+
+
+def _emit_response_result(emit, client, variant, response, returned=None,
+                          exception=None, *, auth_mode="none", used_csrf=False,
+                          note="") -> bool:
+    """Emit one redacted result and warn as soon as a safety stop is seen."""
+    _emit(emit, _result_row(
+        client, variant, response, returned, exception,
+        auth_mode=auth_mode, used_csrf=used_csrf, note=note))
+    stopped = _hard_stop_response(response, returned, exception)
+    if stopped:
+        print(
+            "WARNING: Instagram returned a feedback/spam, challenge/checkpoint, "
+            "or rate-limit signal. Stopping immediately; no further avatar "
+            "requests will be sent.",
+            file=sys.stderr, flush=True)
+    return stopped
 
 
 def _is_403_login_required(response, returned=None, exception=None) -> bool:
@@ -960,22 +1247,22 @@ def _load_square_jpeg(image_path: str | None) -> tuple[bytes, tuple[int, int]]:
 
 
 def _run_bio_noop_refresh(client, store, account_id: int, user: dict,
-                          ios_session, *, emit) -> None:
+                          ios_session, *, emit) -> bool:
     """Optionally resend the exact live biography to inspect auth persistence."""
     cookies, csrf, cookie_ok = _cookie_context(client)
     if not cookie_ok or not csrf:
         _emit_not_sent(emit, "preflight.bio_noop", "cookie",
                        "cookie_identity_or_csrf_unavailable")
-        return
+        return False
     if "biography" not in user or not isinstance(user.get("biography"), str):
         _emit_not_sent(emit, "preflight.bio_noop", "cookie",
                        "live_biography_unavailable", used_csrf=True)
-        return
+        return False
     identity = _avatar_identity_fields(client)
     if not identity:
         _emit_not_sent(emit, "preflight.bio_noop", "cookie",
                        "device_identity_unavailable", used_csrf=True)
-        return
+        return False
 
     payload = dict(identity)
     payload["raw_text"] = user["biography"]
@@ -1001,9 +1288,9 @@ def _run_bio_noop_refresh(client, store, account_id: int, user: dict,
     bio_ok = (_response_status(response) in range(200, 300)
               and _safe_ig_status(payload_result) in {"ok", "success"})
     note = f"bio_noop_{'ok' if bio_ok else 'failed'}; {auth_note}"
-    _emit(emit, _result_row(
-        client, "preflight.bio_noop", response, returned, exception,
-        auth_mode="cookie", used_csrf=True, note=note))
+    return _emit_response_result(
+        emit, client, "preflight.bio_noop", response, returned, exception,
+        auth_mode="cookie", used_csrf=True, note=note)
 
 
 def _prepare_avatar_context(client, *, emit) -> bool:
@@ -1013,12 +1300,11 @@ def _prepare_avatar_context(client, *, emit) -> bool:
         return True
     with _quiet_library_output():
         response, returned, exception = _capture_call(client, prepare)
-    if exception is None:
+    if exception is None and not _hard_stop_response(response, returned, exception):
         return True
-    # Never print the exception, which can contain request diagnostics.
-    _emit(emit, _result_row(
-        client, "preflight.avatar_context", response, returned, exception,
-        auth_mode="igt2", note="avatar_context_preparation_failed"))
+    _emit_response_result(
+        emit, client, "preflight.avatar_context", response, returned, exception,
+        auth_mode="igt2", note="avatar_context_preparation_failed")
     return False
 
 
@@ -1041,10 +1327,12 @@ def _run_variant_a(client, image_bytes, image_size, identity, ios_session, *, em
             client, image_bytes, image_size, auth_mode="igt2")
     has_sid = _request_auth_facts(client, upload_response, "igt2")[1]
     acknowledged = bool(acknowledged and not has_sid)
-    _emit(emit, _result_row(
-        client, "A1.igt2_rupload", upload_response, upload_returned,
+    safety_stop = _emit_response_result(
+        emit, client, "A1.igt2_rupload", upload_response, upload_returned,
         upload_exception, auth_mode="igt2",
-        note="unexpected_sessionid" if has_sid else ""))
+        note="unexpected_sessionid" if has_sid else "")
+    if safety_stop:
+        return False, False, False
 
     if _is_403_login_required(upload_response, upload_returned,
                              upload_exception):
@@ -1061,7 +1349,7 @@ def _run_variant_a(client, image_bytes, image_size, identity, ios_session, *, em
     payload = dict(identity)
     payload.update({"upload_id": upload_id, "use_fbuploader": True})
     try:
-        csrf = str(client._current_csrf_token() or "").strip()
+        csrf = _cookie_context(client)[1]
     except Exception:  # noqa: BLE001
         csrf = ""
     with _quiet_library_output():
@@ -1069,10 +1357,12 @@ def _run_variant_a(client, image_bytes, image_size, identity, ios_session, *, em
             client, payload, auth_mode="igt2", no_cookie=True)
     has_sid = _request_auth_facts(client, response, "igt2")[1]
     success = _bind_succeeded(response, returned, exception) and not has_sid
-    _emit(emit, _result_row(
-        client, "A2.igt2_signed_body", response, returned, exception,
+    safety_stop = _emit_response_result(
+        emit, client, "A2.igt2_signed_body", response, returned, exception,
         auth_mode="igt2", used_csrf=bool(csrf),
-        note="unexpected_sessionid" if has_sid else ""))
+        note="unexpected_sessionid" if has_sid else "")
+    if safety_stop:
+        return False, False, False
     if success:
         return True, False, False
     if _is_403_login_required(response, returned, exception):
@@ -1091,19 +1381,19 @@ def _run_variant_b(client, image_bytes, identity, ios_session, *, emit):
                        "device_identity_unavailable")
         return False, True, False
 
-    _cookies, csrf, cookie_ok = _cookie_context(client)
-    if cookie_ok and csrf:
-        _prime_native_csrf_cookie(client, csrf)
+    _cookies, _csrf, _cookie_ok = _cookie_context(client)
     jar_csrf = _jar_csrf_token(
         getattr(getattr(client, "private", None), "cookies", None))
     with _quiet_library_output():
         response, returned, exception = _capture_call(
             client, lambda: client._send_native_avatar_multipart(
                 image_bytes, auth_mode="igt2"))
-    _emit(emit, _result_row(
-        client, "B.igt2_native_multipart", response, returned, exception,
+    safety_stop = _emit_response_result(
+        emit, client, "B.igt2_native_multipart", response, returned, exception,
         auth_mode="igt2", used_csrf=bool(jar_csrf),
-        note="fresh_igt2_selected"))
+        note="fresh_igt2_selected")
+    if safety_stop:
+        return False, False, False
     if _bind_succeeded(response, returned, exception):
         return True, False, False
     if _is_403_login_required(response, returned, exception):
@@ -1131,9 +1421,11 @@ def _run_variant_c(client, image_bytes, image_size, identity, *, emit):
                 cookie_values=cookies, csrf=csrf)
         if acknowledged:
             upload_id = candidate_id
-        _emit(emit, _result_row(
-            client, "C1.cookie_rupload", response, returned, exception,
-            auth_mode="cookie", used_csrf=True))
+        safety_stop = _emit_response_result(
+            emit, client, "C1.cookie_rupload", response, returned, exception,
+            auth_mode="cookie", used_csrf=True)
+        if safety_stop:
+            return False, False
         if (not acknowledged
                 and not _safe_to_try_next_variant(response, returned, exception)):
             return False, False
@@ -1163,9 +1455,11 @@ def _run_variant_c(client, image_bytes, image_size, identity, *, emit):
     with _quiet_library_output():
         response, returned, exception = _send_signed_bind(
             client, bind_payload, auth_mode="cookie", cookie_values=cookies)
-    _emit(emit, _result_row(
-        client, "C2.cookie_signed_body", response, returned, exception,
-        auth_mode="cookie", used_csrf=True))
+    safety_stop = _emit_response_result(
+        emit, client, "C2.cookie_signed_body", response, returned, exception,
+        auth_mode="cookie", used_csrf=True)
+    if safety_stop:
+        return False, False
     if _bind_succeeded(response, returned, exception):
         return True, False
     if not _safe_to_try_next_variant(response, returned, exception):
@@ -1174,9 +1468,11 @@ def _run_variant_c(client, image_bytes, image_size, identity, *, emit):
     with _quiet_library_output():
         response, returned, exception = _send_plain_cookie_bind(
             client, bind_payload, cookies, csrf)
-    _emit(emit, _result_row(
-        client, "C3.cookie_plain_form", response, returned, exception,
-        auth_mode="cookie", used_csrf=True))
+    safety_stop = _emit_response_result(
+        emit, client, "C3.cookie_plain_form", response, returned, exception,
+        auth_mode="cookie", used_csrf=True)
+    if safety_stop:
+        return False, False
     if _bind_succeeded(response, returned, exception):
         return True, False
     return False, _safe_to_try_next_variant(response, returned, exception)
@@ -1199,31 +1495,51 @@ def _run_variant_d(client, image_bytes, identity, *, emit):
         response, returned, exception = _send_cookie_multipart(
             client, _AVATAR_BIND_PATH, fields, image_bytes,
             cookie_values=cookies, csrf=csrf)
-    _emit(emit, _result_row(
-        client, "D.cookie_native_multipart", response, returned, exception,
-        auth_mode="cookie", used_csrf=True))
+    safety_stop = _emit_response_result(
+        emit, client, "D.cookie_native_multipart", response, returned, exception,
+        auth_mode="cookie", used_csrf=True)
+    if safety_stop:
+        return False, False
     if _bind_succeeded(response, returned, exception):
         return True, False
     return False, _safe_to_try_next_variant(response, returned, exception)
 
 
-def _run_variant_e(client, image_bytes, *, emit):
-    """Run the web-style multipart probe over the configured native transport."""
+def _run_variant_e(client, image_bytes, *, emit, web_session=None,
+                   web_ajax=_WEB_AJAX_FALLBACK):
+    """Run E through requests.Session with independent Instagram web headers."""
     cookies, csrf, cookie_ok = _cookie_context(client)
     if not cookie_ok or not csrf:
         _emit_not_sent(emit, "E.web_multipart", "cookie",
                        "cookie_identity_or_csrf_unavailable")
         return False
-    from kraken.ios_session import APP_ID_WEB
-    fields = [("_csrftoken", csrf)]
+    cookies["csrftoken"] = csrf
+    created_session = web_session is None
+    if created_session:
+        try:
+            web_session = _new_requests_session(_client_proxy(client), cookies)
+        except Exception as exc:  # noqa: BLE001
+            row = _not_sent_row(
+                "E.web_multipart", "cookie",
+                _safe_exception_message(exc, client))
+            _emit(emit, row)
+            return False
+    _set_requests_cookies(web_session, cookies)
+    _remember_web_cookie_values(client, web_session)
     with _quiet_library_output():
-        response, returned, exception = _send_web_multipart(
-            client, _WEB_AVATAR_URL, fields, image_bytes,
-            cookie_values=cookies, csrf=csrf, web_app_id=APP_ID_WEB)
-    _emit(emit, _result_row(
-        client, "E.web_multipart", response, returned, exception,
-        auth_mode="cookie", used_csrf=True))
-    return _bind_succeeded(response, returned, exception)
+        response, returned, exception = _send_requests_web_multipart(
+            web_session, image_bytes, csrf=csrf, web_ajax=web_ajax,
+            cookie_values=cookies)
+    _remember_web_cookie_values(client, web_session)
+    safety_stop = _emit_response_result(
+        emit, client, "E.web_multipart", response, returned, exception,
+        auth_mode="cookie", used_csrf=True)
+    if created_session:
+        try:
+            web_session.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return False if safety_stop else _bind_succeeded(response, returned, exception)
 
 
 def _normalize_variants(variants) -> tuple[str, ...]:
@@ -1253,101 +1569,184 @@ def _parse_variants(value: str) -> tuple[str, ...]:
 def run_diagnostics(client, store, account_id: int, image_bytes: bytes,
                     image_size: tuple[int, int], *, emit=None,
                     refresh_bio_auth: bool = False,
-                    variants=_VARIANTS) -> bool:
+                    variants=_VARIANTS, proxy: str = "") -> bool:
     """Run selected A–E variants; return True only for a confirmed bind."""
     from kraken import ios_session
 
     selected = _normalize_variants(variants)
-    with _quiet_library_output():
-        current_response, current_payload, current_exception = _capture_call(
-            client, client.get_current_user)
-    current_payload = _response_payload(
-        current_response, current_payload, current_exception)
-    user = current_payload.get("user")
-    current_ok = (
-        200 <= _response_status(current_response) < 300
-        and isinstance(user, dict)
-        and bool(user.get("pk") or user.get("id") or user.get("username")))
-    _emit(emit, _result_row(
-        client, "preflight.current_user", current_response,
-        current_payload, current_exception, auth_mode="igt2",
-        note=("current_user_confirmed" if current_ok
-              else "current_user_preflight_failed")))
-    if not current_ok:
+    web_session = None
+    web_ajax = _WEB_AJAX_FALLBACK
+    web_proxy = str(proxy or _client_proxy(client) or "").strip()
+    try:
+        with _quiet_library_output():
+            current_response, current_payload, current_exception = _capture_call(
+                client, client.get_current_user)
+        current_payload = _response_payload(
+            current_response, current_payload, current_exception)
+        user = current_payload.get("user")
+        current_ok = (
+            200 <= _response_status(current_response) < 300
+            and isinstance(user, dict)
+            and bool(user.get("pk") or user.get("id") or user.get("username")))
+        current_stopped = _emit_response_result(
+            emit, client, "preflight.current_user", current_response,
+            current_payload, current_exception, auth_mode="igt2",
+            note=("current_user_confirmed" if current_ok
+                  else "current_user_preflight_failed"))
+        if current_stopped or not current_ok:
+            return False
+
+        cookies, csrf, cookie_ok = _cookie_context(client)
+        if not _same_account(client, user, cookies):
+            _emit_not_sent(emit, "preflight.account_identity", "none",
+                           "account_identity_unverified")
+            return False
+
+        cookie_variants = set(selected).intersection({"B", "C", "D", "E"})
+        need_web_context = bool("E" in selected or (cookie_variants and not csrf))
+        if need_web_context and cookie_ok:
+            try:
+                web_session = _new_requests_session(web_proxy, cookies)
+            except Exception as exc:  # noqa: BLE001
+                _emit(emit, _not_sent_row(
+                    "preflight.web_context", "cookie",
+                    _safe_exception_message(exc, client, proxy=web_proxy)))
+                return False
+            _remember_web_cookie_values(client, web_session)
+            with _quiet_library_output():
+                web_response, fetched_csrf, web_ajax, web_exception = (
+                    _fetch_web_context(web_session))
+            _remember_web_cookie_values(client, web_session)
+            if fetched_csrf:
+                csrf = fetched_csrf
+                cookies["csrftoken"] = csrf
+                _remember_csrf(client, csrf)
+            web_note = ("web_context_loaded" if
+                        200 <= _response_status(web_response) < 300
+                        else "web_context_fetch_failed")
+            if fetched_csrf:
+                web_note += "; csrf=present"
+            elif not csrf:
+                web_note += "; csrf=missing"
+            web_stopped = _emit_response_result(
+                emit, client, "preflight.web_context", web_response,
+                None, web_exception, auth_mode="cookie",
+                used_csrf=bool(csrf), note=web_note)
+            if web_stopped:
+                return False
+
+        if refresh_bio_auth and _run_bio_noop_refresh(
+                client, store, int(account_id), user, ios_session, emit=emit):
+            return False
+        if not _prepare_avatar_context(client, emit=emit):
+            return False
+
+        identity = _avatar_identity_fields(client)
+        skip_remaining_igt2 = False
+        if "A" in selected:
+            success, may_continue, rejected_igt2 = _run_variant_a(
+                client, image_bytes, image_size, identity, ios_session,
+                emit=emit)
+            if success:
+                return True
+            if not may_continue:
+                return False
+            skip_remaining_igt2 = rejected_igt2
+
+        if "B" in selected and not skip_remaining_igt2:
+            success, may_continue, rejected_igt2 = _run_variant_b(
+                client, image_bytes, identity, ios_session, emit=emit)
+            if success:
+                return True
+            if not may_continue:
+                return False
+            skip_remaining_igt2 = rejected_igt2
+
+        if "C" in selected:
+            success, may_continue = _run_variant_c(
+                client, image_bytes, image_size, identity, emit=emit)
+            if success:
+                return True
+            if not may_continue:
+                return False
+
+        if "D" in selected:
+            success, may_continue = _run_variant_d(
+                client, image_bytes, identity, emit=emit)
+            if success:
+                return True
+            if not may_continue:
+                return False
+
+        if "E" in selected and _run_variant_e(
+                client, image_bytes, emit=emit, web_session=web_session,
+                web_ajax=web_ajax):
+            return True
         return False
-
-    cookies, _csrf, _cookie_ok = _cookie_context(client)
-    if not _same_account(client, user, cookies):
-        _emit_not_sent(emit, "preflight.account_identity", "none",
-                       "account_identity_unverified")
-        return False
-
-    if refresh_bio_auth:
-        _run_bio_noop_refresh(
-            client, store, int(account_id), user, ios_session, emit=emit)
-    if not _prepare_avatar_context(client, emit=emit):
-        return False
-
-    identity = _avatar_identity_fields(client)
-    skip_remaining_igt2 = False
-    if "A" in selected:
-        success, may_continue, rejected_igt2 = _run_variant_a(
-            client, image_bytes, image_size, identity, ios_session, emit=emit)
-        if success:
-            return True
-        if not may_continue:
-            return False
-        skip_remaining_igt2 = rejected_igt2
-
-    if "B" in selected and not skip_remaining_igt2:
-        success, may_continue, rejected_igt2 = _run_variant_b(
-            client, image_bytes, identity, ios_session, emit=emit)
-        if success:
-            return True
-        if not may_continue:
-            return False
-        skip_remaining_igt2 = rejected_igt2
-
-    if "C" in selected:
-        success, may_continue = _run_variant_c(
-            client, image_bytes, image_size, identity, emit=emit)
-        if success:
-            return True
-        if not may_continue:
-            return False
-
-    if "D" in selected:
-        success, may_continue = _run_variant_d(
-            client, image_bytes, identity, emit=emit)
-        if success:
-            return True
-        if not may_continue:
-            return False
-
-    if "E" in selected and _run_variant_e(
-            client, image_bytes, emit=emit):
-        return True
-    return False
+    finally:
+        if web_session is not None:
+            try:
+                web_session.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
-def _load_store_and_client(account_id: int, db_path=None):
-    from kraken.paths import DATA_DIR
+def _live_database_paths() -> tuple[Path, ...]:
+    """Return configured app databases that must never be used for diagnostics."""
+    from kraken.paths import DATA_DIR, PROG_DIR
+
+    return tuple(Path(root) / "state.db" for root in (DATA_DIR, PROG_DIR))
+
+
+def _ensure_separate_database_copy(selected_db: Path) -> None:
+    """Refuse the configured live database, including symlink/hardlink aliases."""
+    selected_db = Path(selected_db).expanduser().resolve()
+    for live_db in _live_database_paths():
+        live_db = Path(live_db).expanduser()
+        try:
+            if selected_db == live_db.resolve():
+                raise ValueError(
+                    "diagnostics require a separate copy of state.db; "
+                    "the configured live database cannot be used")
+            if live_db.is_file() and os.path.samefile(selected_db, live_db):
+                raise ValueError(
+                    "diagnostics require a separate copy of state.db; "
+                    "the configured live database cannot be used")
+        except OSError:
+            # Path resolution can fail for an absent/moved candidate; continue
+            # checking the other configured live location.
+            continue
+
+
+def _load_store_and_client(account_id: int, db_path=None, proxy_override=""):
     from kraken.store import Store
     from kraken import tls
     from kraken.session_files import account_session_dir
 
-    selected_db = (Path(db_path).expanduser() if db_path
-                   else DATA_DIR / "state.db")
-    selected_data_dir = selected_db.parent if db_path else DATA_DIR
+    if not db_path:
+        raise ValueError("a copy of state.db must be supplied with --db")
+    selected_db = Path(db_path).expanduser()
+    if not selected_db.is_file():
+        raise FileNotFoundError("the --db copy does not exist")
+    selected_db = selected_db.resolve()
+    _ensure_separate_database_copy(selected_db)
+    selected_data_dir = selected_db.parent
     store = Store(selected_db)
     client = None
+    proxy = str(proxy_override or "").strip()
     try:
-        account = store.account(int(account_id))
-        if not account:
+        stored_account = store.account(int(account_id))
+        if not stored_account:
             raise LookupError("account_not_found")
-        proxy = str(account.get("proxy_dsn") or "").strip()
-        if not proxy:
-            raise RuntimeError("account_proxy_missing")
+        # Use a local copy so proxy override never changes the Store row or DB.
+        account = dict(stored_account)
+        proxy_candidate = str(proxy or account.get("proxy_dsn") or "").strip()
+        if not proxy_candidate:
+            raise RuntimeError(
+                "account has no proxy; pass --proxy or set KRAKEN_TEST_PROXY")
+        proxy = proxy_candidate
+        proxy = _normalize_proxy(proxy)
+        account["proxy_dsn"] = proxy
         settings = store.settings()
         strict = (
             str(account.get("platform") or "ios").strip().lower() == "ios"
@@ -1357,10 +1756,18 @@ def _load_store_and_client(account_id: int, db_path=None):
                         / "session.json")
         client = tls.NativeIosClient(
             session_file, account, proxy=proxy, strict_fingerprint=strict)
+        try:
+            client._diag_proxy_dsn = proxy
+        except Exception:  # noqa: BLE001
+            pass
         if not tls.ensure_transport(client, proxy=proxy):
-            raise RuntimeError("native_transport_unavailable")
+            raise RuntimeError("native transport unavailable")
         return store, client
-    except Exception:
+    except Exception as exc:
+        try:
+            exc._diag_proxy_dsn = proxy
+        except Exception:  # noqa: BLE001
+            pass
         if client is not None:
             try:
                 client.private.close()
@@ -1379,8 +1786,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--account-id", type=int, required=True,
                         help="numeric account row ID from the selected state.db")
     parser.add_argument(
-        "--db", type=Path, default=None,
-        help="path to the Windows state.db (default: application data/state.db)")
+        "--db", type=Path, required=True,
+        help="path to a separate existing COPY of state.db; configured live DB is rejected")
+    parser.add_argument(
+        "--proxy", type=_parse_proxy, default=os.environ.get("KRAKEN_TEST_PROXY", ""),
+        metavar="PROXY",
+        help="in-memory proxy override (or KRAKEN_TEST_PROXY); credentials are never logged")
     parser.add_argument(
         "--variants", type=_parse_variants, default=_VARIANTS,
         metavar="A,B,C,D,E",
@@ -1405,6 +1816,10 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    try:
+        args.proxy = _normalize_proxy(args.proxy)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.account_id <= 0:
         parser.error("--account-id must be a positive integer")
     if not args.confirm_live:
@@ -1425,18 +1840,22 @@ def main(argv=None) -> int:
             "'py -m pip install Pillow', or supply a JPEG no larger than "
             "1080x1080.", file=sys.stderr)
         return 2
-    except Exception:  # noqa: BLE001
-        _emit(None, _not_sent_row("setup.image", "none", "image_unavailable"))
+    except Exception as exc:  # noqa: BLE001
+        _emit(None, _not_sent_row(
+            "setup.image", "none", _safe_exception_message(exc, proxy=args.proxy)))
         return 2
 
     try:
         with _quiet_library_output():
-            store, client = _load_store_and_client(args.account_id, args.db)
+            store, client = _load_store_and_client(
+                args.account_id, args.db, proxy_override=args.proxy)
     except LookupError:
         _emit(None, _not_sent_row("setup.account", "none", "account_not_found"))
         return 2
-    except Exception:  # noqa: BLE001
-        _emit(None, _not_sent_row("setup.client", "none", "client_setup_failed"))
+    except Exception as exc:  # noqa: BLE001
+        _emit(None, _not_sent_row(
+            "setup.client", "none",
+            _safe_exception_message(exc, proxy=args.proxy)))
         return 2
 
     def emit_json(row):
@@ -1451,11 +1870,12 @@ def main(argv=None) -> int:
             succeeded = run_diagnostics(
                 client, store, args.account_id, image_bytes, image_size,
                 emit=emit_json, refresh_bio_auth=args.refresh_bio_auth,
-                variants=args.variants)
+                variants=args.variants, proxy=args.proxy)
             return 0 if succeeded else 1
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             _emit(None, _not_sent_row(
-                "diagnostic.aborted", "none", "diagnostic_failed"))
+                "diagnostic.aborted", "none",
+                _safe_exception_message(exc, client, proxy=args.proxy)))
             return 2
     finally:
         with _quiet_library_output():

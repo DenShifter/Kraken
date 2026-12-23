@@ -6,7 +6,7 @@ kraken/ios_avatar.py — установка аватарки ЧИСТЫМ iOS-п
 `cl.account_change_picture()` внутри legacy client делает так:
 
     upload_id, _, _ = self.photo_rupload(Path(path))     # rupload_igphoto
-    self.native request("accounts/change_profile_picture/", ...)
+    self.private_request("accounts/change_profile_picture/", ...)
 
 Legacy-клиент добавляет к фото-rupload Android-поля. Нативный
 `NativeIosClient.upload_avatar()` использует iOS-схему и допускает поля
@@ -489,8 +489,9 @@ def set_profile_picture(client, path: Path, *, token: str = "",
                         uuids[key] = str(value)
                 log.debug("аватарка: uuids взяты из токена (%s)",
                           ", ".join(sorted(from_tok)))
-        if uuids.get("uuid"):
-            body["_uuid"] = str(uuids["uuid"])
+        avatar_uuid = uuids.get("guid") or uuids.get("uuid")
+        if avatar_uuid:
+            body["_uuid"] = str(avatar_uuid)
         if uuids.get("device_id"):
             body["device_id"] = str(uuids["device_id"])
     except Exception as exc:  # noqa: BLE001
@@ -507,7 +508,11 @@ def set_profile_picture(client, path: Path, *, token: str = "",
             pass
         # Native request forms signed_body + urlencode. Direct fallback does
         # the same explicitly instead of sending a plain Python dict.
-        request = getattr(client, "native request", None)
+        # instagrapi's signed native form path is private_request(); some
+        # KRAKEN wrappers expose the equivalent explicitly as native_request().
+        request = getattr(client, "private_request", None)
+        if not callable(request):
+            request = getattr(client, "native_request", None)
         if callable(request):
             resp = request("accounts/change_profile_picture/", data=body,
                            with_signature=True)

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from threading import RLock
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from urllib.parse import parse_qs
 from unittest.mock import Mock, patch
 
@@ -179,6 +179,9 @@ class IosAvatarRegressionTests(unittest.TestCase):
     def test_native_multipart_avatar_wire_order_headers_and_optional_csrf(self):
         client = make_client(lambda method, url, _kwargs: self.fail(
             f"unexpected request: {method} {url}"))
+        client.uuids.update({"guid": "AVATAR-GUID", "uuid": "AVATAR-UUID",
+                             "device_id": "AVATAR-DEVICE",
+                             "phone_id": "AVATAR-PHONE"})
         client.private.cookies.set("csrftoken", "CSRF-PRIVATE-TOKEN")
         captured = []
         client.request = Mock(side_effect=lambda *args, **kwargs: (
@@ -196,10 +199,10 @@ class IosAvatarRegressionTests(unittest.TestCase):
             b"123456\r\n",
             f"--{boundary}\r\n".encode("ascii"),
             b'Content-Disposition: form-data; name="_uuid"\r\n\r\n',
-            b"DEVICE-1\r\n",
+            b"AVATAR-GUID\r\n",
             f"--{boundary}\r\n".encode("ascii"),
             b'Content-Disposition: form-data; name="device_id"\r\n\r\n',
-            b"PHONE-1\r\n",
+            b"AVATAR-DEVICE\r\n",
             f"--{boundary}\r\n".encode("ascii"),
             b'Content-Disposition: form-data; name="_csrftoken"\r\n\r\n',
             b"CSRF-PRIVATE-TOKEN\r\n",
@@ -229,6 +232,76 @@ class IosAvatarRegressionTests(unittest.TestCase):
             data=no_csrf_kwargs["data"], headers=no_csrf_kwargs["headers"])
         self.assertEqual(no_csrf_shape["multipart_part_names"], [
             "_uid", "_uuid", "device_id", "profile_pic"])
+
+    def test_current_csrf_token_keeps_positional_and_keyword_call_compatibility(self):
+        client = make_client(lambda *_: FakeResponse())
+        client.private.cookies.delete("csrftoken")
+
+        self.assertEqual(client._current_csrf_token(
+            {"csrftoken": "CSRF-POSITIONAL"}, legacy_flag=True),
+            "CSRF-POSITIONAL")
+        self.assertEqual(client._current_csrf_token(
+            fallback_cookies={"csrftoken": "CSRF-KEYWORD"}),
+            "CSRF-KEYWORD")
+        self.assertEqual(client._current_csrf_token(
+            {"csrftoken": "CSRF-FIRST"}, "ignored", extra=True),
+            "CSRF-FIRST")
+
+    def test_non_ascii_certifi_ca_is_copied_for_curl_cffi(self):
+        with tempfile.TemporaryDirectory(prefix="kraken-ca-тест-") as td:
+            source = Path(td) / "cacert.pem"
+            source.write_bytes(b"offline CA fixture")
+            certifi_module = ModuleType("certifi")
+            certifi_module.where = lambda: str(source)
+            curl_package = ModuleType("curl_cffi")
+            curl_package.__path__ = []
+            curl_module = ModuleType("curl_cffi.curl")
+            curl_module.DEFAULT_CACERT = str(source)
+            safe_path = ""
+
+            with patch.dict(sys.modules, {
+                    "certifi": certifi_module,
+                    "curl_cffi": curl_package,
+                    "curl_cffi.curl": curl_module}):
+                self.assertTrue(tls._prepare_curl_ca_bundle())
+                safe_path = certifi_module.where()
+                self.assertTrue(safe_path.isascii(), safe_path)
+                self.assertEqual(Path(safe_path).read_bytes(),
+                                 b"offline CA fixture")
+                self.assertEqual(curl_module.DEFAULT_CACERT, safe_path)
+
+            if safe_path:
+                Path(safe_path).unlink(missing_ok=True)
+
+    def test_avatar_signed_bind_uses_guid_and_device_id_fields(self):
+        def respond(method, url, _kwargs):
+            if method == "GET" and "/accounts/current_user/" in url:
+                return FakeResponse({"status": "ok",
+                                     "user": {"pk": "123456"}})
+            if method == "POST":
+                return FakeResponse({"status": "ok"})
+            self.fail(f"unexpected request: {method} {url}")
+
+        client = make_client(respond)
+        client.uuids.update({"guid": "BIND-GUID", "uuid": "BIND-UUID",
+                             "device_id": "BIND-DEVICE",
+                             "phone_id": "BIND-PHONE"})
+        client._kraken_current_user_live = True
+        client._kraken_current_user_id = "123456"
+        client._kraken_current_user_checked_at = tls.time.time()
+        with patch.object(client, "upload_avatar", return_value={
+                "status": "ok", "upload_id": "BIND-UPLOAD"}), \
+                patch("kraken.tls.time.sleep"), \
+                patch("kraken.tls.random.uniform", return_value=1.0):
+            result = client.change_profile_picture(b"jpeg", "BIND-UPLOAD")
+
+        self.assertEqual(result, {"status": "ok"})
+        bind = next(call for call in client.private.calls
+                    if call["method"] == "POST"
+                    and "/accounts/change_profile_picture/" in call["url"])
+        payload = signed_body(bind)
+        self.assertEqual(payload["_uuid"], "BIND-GUID")
+        self.assertEqual(payload["device_id"], "BIND-DEVICE")
 
     def test_avatar_auth_trace_reports_not_sent_instead_of_unknown(self):
         client = make_client(lambda method, url, _kwargs: self.fail(
@@ -603,7 +676,8 @@ class IosAvatarRegressionTests(unittest.TestCase):
         client = SimpleNamespace(
             private=session, app_id=tls.NativeIosClient.APP_ID,
             photo_rupload=Mock(), authorization_data={},
-            _kraken_ios_uuids={"uuid": "LEGACY-UUID",
+            _kraken_ios_uuids={"guid": "LEGACY-GUID",
+                               "uuid": "LEGACY-UUID",
                                "device_id": "LEGACY-DEVICE"})
 
         with patch.object(ios_avatar, "upload_photo_via_client",
@@ -620,6 +694,35 @@ class IosAvatarRegressionTests(unittest.TestCase):
                           ["signed_body"][0].split(".", 1)[1])
         self.assertIs(body["use_fbuploader"], True)
         self.assertEqual(body["upload_id"], "LEGACY-AVATAR-ID")
+        self.assertEqual(body["_uuid"], "LEGACY-GUID")
+        self.assertEqual(body["device_id"], "LEGACY-DEVICE")
+
+    def test_legacy_avatar_bind_uses_private_request_when_available(self):
+        session = FakeHttpSession(lambda *_: FakeResponse({"status": "ok"}))
+        private_request = Mock(return_value=FakeResponse({"status": "ok"}))
+        client = SimpleNamespace(
+            private=session, app_id=tls.NativeIosClient.APP_ID,
+            authorization_data={}, private_request=private_request,
+            _kraken_ios_uuids={
+                "guid": "NATIVE-GUID", "uuid": "NATIVE-UUID",
+                "device_id": "NATIVE-DEVICE"})
+
+        with patch.object(ios_avatar, "upload_photo_via_client",
+                          return_value="NATIVE-UPLOAD-ID"), \
+                patch("kraken.ios_avatar.time.sleep"), \
+                patch("kraken.ios_avatar.random.uniform", return_value=0.0):
+            result = ios_avatar.set_profile_picture(
+                client, Path("legacy-avatar.jpg"), dump=False)
+
+        self.assertTrue(result["ok"], result)
+        private_request.assert_called_once()
+        args, kwargs = private_request.call_args
+        self.assertEqual(args, ("accounts/change_profile_picture/",))
+        self.assertTrue(kwargs["with_signature"])
+        self.assertEqual(kwargs["data"]["_uuid"], "NATIVE-GUID")
+        self.assertEqual(kwargs["data"]["device_id"], "NATIVE-DEVICE")
+        self.assertEqual(kwargs["data"]["upload_id"], "NATIVE-UPLOAD-ID")
+        self.assertEqual(session.calls, [])
 
     def test_bind_400_is_not_retried_with_another_auth_mode(self):
         def respond(method, url, _kwargs):
@@ -943,7 +1046,7 @@ class IosAvatarRegressionTests(unittest.TestCase):
                     b"DEVICE-1\r\n", body)
                 self.assertIn(
                     b'Content-Disposition: form-data; name="device_id"\r\n\r\n'
-                    b"PHONE-1\r\n", body)
+                    b"DEVICE-1\r\n", body)
                 self.assertIn(
                     b'Content-Disposition: form-data; name="profile_pic"; '
                     b'filename="profile_pic.jpg"\r\n'
