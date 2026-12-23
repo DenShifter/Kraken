@@ -97,6 +97,8 @@ from kraken.process import no_console_kwargs  # noqa: E402
 # Пути определяем до остального кода: в сборке KRAKEN.exe данные лежат
 # не рядом с кодом, а в %LOCALAPPDATA%\\KRAKEN (см. kraken/paths.py).
 from kraken.paths import DATA_DIR, PROG_DIR, ensure_dirs, migrate_legacy_data  # noqa: E402
+from kraken.port_picker import (reserve_fallback_listener,
+                                reserve_listener_socket)  # noqa: E402
 
 
 DEFAULT_PORT = 8000
@@ -209,24 +211,14 @@ _console_safe()
 # ---------------------------------------------------------------- порт
 
 def port_free(port: int, _tries: int = 3) -> bool:
-    """
-    Можно ли слушать этот порт. Именно bind на 0.0.0.0, как сам сервер.
-
-    SO_REUSEADDR обязателен: после остановки сервера порт остаётся в
-    состоянии TIME_WAIT и bind без этой опции падает, хотя порт уже
-    свободен. Из-за этого программа после каждого перезапуска уезжала
-    на 8001 вместо 8000. Плюс пара повторов — процесс может ещё умирать.
-    """
+    """Проверить возможность слушать порт тем же способом, что сервер."""
     for i in range(_tries):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                s.bind((HOST, port))
-                return True
-            except OSError:
-                if i == _tries - 1:
-                    return False
-                time.sleep(0.7)
+        listener = reserve_listener_socket(HOST, port)
+        if listener is not None:
+            listener.close()
+            return True
+        if i < _tries - 1:
+            time.sleep(0.7)
     return False
 
 
@@ -323,10 +315,11 @@ def ask(prompt: str, default: str = "") -> str:
         return default
 
 
-def pick_port() -> tuple[int, str]:
-    """Выбрать порт. Возвращает (порт, пояснение для пользователя)."""
-    if port_free(DEFAULT_PORT):
-        return DEFAULT_PORT, ""
+def pick_port() -> tuple[int, str, socket.socket | None]:
+    """Выбрать и сразу зарезервировать порт; вернуть (порт, заметка, socket)."""
+    listener = reserve_listener_socket(HOST, DEFAULT_PORT)
+    if listener is not None:
+        return DEFAULT_PORT, "", listener
 
     pids = who_holds(DEFAULT_PORT)
     names = {p: proc_name(p) for p in pids}
@@ -349,29 +342,33 @@ def pick_port() -> tuple[int, str]:
                     kill_pid(p)
                 for _ in range(20):
                     time.sleep(0.25)
-                    if port_free(DEFAULT_PORT):
-                        print("  ✅ Порт 8000 освобождён")
-                        return DEFAULT_PORT, ""
+                    listener = reserve_listener_socket(HOST, DEFAULT_PORT)
+                    if listener is not None:
+                        print("  ✅ Порт 8000 освобождён и зарезервирован")
+                        return DEFAULT_PORT, "", listener
                 print("  Не вышло закрыть — беру другой порт.")
         else:
             print()
             print("  Это НЕ KRAKEN — чужую программу трогать не буду.")
     else:
-        print("  Не удалось определить, кто держит порт (часто так бывает")
-        print("  из-за зарезервированных портов Windows или антивируса).")
+        print("  Не удалось определить, кто держит порт (возможны системные")
+        print("  резервы Windows, WSL/Hyper-V или правила антивируса).")
 
-    # главное: не сдаёмся, а берём следующий свободный порт
-    for port in range(DEFAULT_PORT + 1, DEFAULT_PORT + 30):
-        if port_free(port):
-            print()
-            print(f"  ✅ Запускаюсь на свободном порту {port} — работать будет так же")
-            print(f"     Откроется: http://localhost:{port}")
-            print(f"     Это не ошибка: порт {DEFAULT_PORT} занят другой программой")
-            return port, ""
+    # Сначала пробуем привычные соседние порты, затем просим ОС выбрать
+    # любой доступный ephemeral-порт. Сокет остаётся зарезервированным и
+    # передаётся Uvicorn, поэтому проверка не теряет порт в гонке.
+    listener, port = reserve_fallback_listener(
+        HOST, DEFAULT_PORT + 1, preferred_count=29)
+    if listener is not None:
+        print()
+        print(f"  ✅ Порт {DEFAULT_PORT} занят/недоступен — запускаюсь на {port}")
+        print(f"     Откроется: http://localhost:{port}")
+        return port, "", listener
 
     print()
-    print("  Свободных портов не нашлось вообще. Перезагрузи компьютер.")
-    return 0, "нет свободных портов"
+    print("  Не удалось зарезервировать ни один TCP-порт.")
+    print("  Проверь правила Windows/антивируса и сетевые резервирования.")
+    return 0, "нет свободных портов", None
 
 
 # ------------------------------------------------------------ окно / браузер
@@ -599,8 +596,8 @@ def main() -> int:
         return _selfcheck_report(problem)
     _env_report()
 
-    port, note = pick_port()
-    if not port:
+    port, note, listener = pick_port()
+    if not port or listener is None:
         print("\n  Запуск невозможен.")
         ask("  Нажми Enter, чтобы закрыть...")
         return 1
@@ -680,8 +677,9 @@ def main() -> int:
     # Сервер — в отдельном потоке: нативное окно (pywebview) блокирует
     # главный поток на всё время своей жизни, и запустить его после
     # server.run() невозможно.
-    server_thread = threading.Thread(target=server.run, name="kraken-server",
-                                     daemon=True)
+    server_thread = threading.Thread(
+        target=server.run, kwargs={"sockets": [listener]},
+        name="kraken-server", daemon=True)
     server_thread.start()
 
     handle = None
@@ -704,6 +702,10 @@ def main() -> int:
     finally:
         _stop_server(server)
         server_thread.join(timeout=5)
+        try:
+            listener.close()
+        except OSError:
+            pass
     return 0
 
 
